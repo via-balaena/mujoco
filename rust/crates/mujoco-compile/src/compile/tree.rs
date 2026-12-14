@@ -118,6 +118,8 @@ pub struct CompiledBody {
     pub subtreedofs: usize,
     pub bvh: BodyBvh,
     pub inertia_adjusted: bool,
+    pub pending_mpos: Vec<(String, [f64; 3])>,
+    pub pending_mquat: Vec<(String, [f64; 4])>,
 }
 
 /// Compiled joint record.
@@ -151,6 +153,8 @@ pub struct CompiledJoint {
     pub userdata: Vec<f64>,
     pub qposadr: usize,
     pub dofadr: usize,
+    pub pending_qpos: Vec<(String, Vec<f64>)>,
+    pub pending_qvel: Vec<(String, Vec<f64>)>,
 }
 
 /// Compiled geom record.
@@ -494,6 +498,15 @@ pub fn compile_tree(
     vfs: Option<&MjVfs>,
     compile_textures: bool,
 ) -> Result<CompiledTree, SpecError> {
+    compile_tree_inner(spec, vfs, compile_textures, true)
+}
+
+fn compile_tree_inner(
+    spec: &MjSpec,
+    vfs: Option<&MjVfs>,
+    compile_textures: bool,
+    validate_topology: bool,
+) -> Result<CompiledTree, SpecError> {
     check_tree_depth(&spec.world)?;
 
     if !spec.world.joints.is_empty() {
@@ -596,7 +609,7 @@ pub fn compile_tree(
                 .strip_path()
                 .to_owned()
         } else {
-            return Err(SpecError::new("texture must have a name or file"));
+            String::new()
         };
         texture_names.push(name);
     }
@@ -762,13 +775,14 @@ pub fn compile_tree(
             )
         };
 
+        let inertia = raw.suggested_inertia.unwrap_or(m.inertia);
         let compiled = compile_mesh(&MeshCompileInput {
             name: assets.mesh_names[mi].clone(),
             raw,
             refpos: m.refpos,
             refquat: m.refquat,
             scale: m.scale,
-            inertia: m.inertia,
+            inertia,
             smoothnormal: m.smoothnormal,
             needhull: mesh_needhull[mi],
             needsdf: mesh_needsdf[mi],
@@ -1077,6 +1091,16 @@ pub fn compile_tree(
                 SpecError::new(format!("error '{e}' in body '{}' inertia alt", bspec.name))
             })?;
         }
+        if let Some(fidx) = bspec.iframe
+            && is_defined(ipos[0])
+            && let Some(&(fpos, fquat)) = my_frames.get(fidx)
+        {
+            let mut p = fpos;
+            let mut q = fquat;
+            frame_accum(&mut p, &mut q, ipos, iquat);
+            ipos = p;
+            iquat = q;
+        }
 
         // Compile all geoms belonging to this body.
         let mut geom_ids = Vec::with_capacity(bspec.geoms.len());
@@ -1250,13 +1274,13 @@ pub fn compile_tree(
                 bspec.name
             )));
         }
-        if cnt_free > 0 && parentid != 0 {
+        if validate_topology && cnt_free > 0 && parentid != 0 {
             return Err(SpecError::new(format!(
                 "free joint can only be used on top level in body '{}'",
                 bspec.name
             )));
         }
-        if bspec.mocap && (dofnum > 0 || parentid != 0) {
+        if validate_topology && bspec.mocap && (dofnum > 0 || parentid != 0) {
             return Err(SpecError::new(format!(
                 "mocap body '{}' is not a fixed child of world",
                 bspec.name
@@ -1354,6 +1378,8 @@ pub fn compile_tree(
             subtreedofs: 0,
             bvh,
             inertia_adjusted,
+            pending_mpos: bspec.pending_mpos.clone(),
+            pending_mquat: bspec.pending_mquat.clone(),
         });
     }
 
@@ -1405,7 +1431,7 @@ pub fn resolve_tree_inertials(
     spec: &MjSpec,
     vfs: Option<&MjVfs>,
 ) -> Result<ResolvedTreeInertials, SpecError> {
-    let tree = compile_tree(spec, vfs, false)?;
+    let tree = compile_tree_inner(spec, vfs, false, false)?;
     let bodies = tree
         .bodies
         .iter()
@@ -2407,6 +2433,8 @@ fn compile_joint(
         userdata,
         qposadr: 0,
         dofadr: 0,
+        pending_qpos: jspec.pending_qpos.clone(),
+        pending_qvel: jspec.pending_qvel.clone(),
     })
 }
 

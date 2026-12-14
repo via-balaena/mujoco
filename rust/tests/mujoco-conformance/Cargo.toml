@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+extensions = ["mujoco/extensions"]
+
 [dependencies]
 mujoco = { workspace = true, features = ["qhull"] }
 mujoco-types = { workspace = true }

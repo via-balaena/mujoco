@@ -2293,6 +2293,75 @@ fn copy_objects(
     for (i, key) in spec.keys.iter().enumerate() {
         m.key_time[i] = f64_to_real(key.time);
 
+        if let Some(tag) = &key.pending_tag {
+            for k in 0..nq {
+                m.key_qpos[i * nq + k] = m.qpos0[k];
+            }
+            for j in &tree.joints {
+                if let Some((_, vals)) = j.pending_qpos.iter().find(|(t, _)| t == tag) {
+                    let cnt = vals.len().min(j.kind.nq());
+                    for k in 0..cnt {
+                        m.key_qpos[i * nq + j.qposadr + k] = f64_to_real(vals[k]);
+                    }
+                }
+                if let Some((_, vals)) = j.pending_qvel.iter().find(|(t, _)| t == tag) {
+                    let cnt = vals.len().min(j.kind.nv());
+                    for k in 0..cnt {
+                        m.key_qvel[i * nv + j.dofadr + k] = f64_to_real(vals[k]);
+                    }
+                }
+            }
+            for (ai, a) in objs.actuators.iter().enumerate() {
+                if let Some((_, vals)) = a.pending_act.iter().find(|(t, _)| t == tag) {
+                    let adr = m.actuator_actadr[ai];
+                    let dim = m.actuator_actnum[ai].max(0) as usize;
+                    if adr >= 0 {
+                        let cnt = vals.len().min(dim);
+                        for k in 0..cnt {
+                            m.key_act[i * na + adr as usize + k] = f64_to_real(vals[k]);
+                        }
+                    }
+                }
+                if let Some((_, vals)) = a.pending_ctrl.iter().find(|(t, _)| t == tag) {
+                    let adr = m.actuator_ctrladr[ai];
+                    let dim = m.actuator_ctrlnum[ai].max(0) as usize;
+                    if adr >= 0 {
+                        let cnt = vals.len().min(dim);
+                        for k in 0..cnt {
+                            m.key_ctrl[i * nu + adr as usize + k] = f64_to_real(vals[k]);
+                        }
+                    }
+                }
+            }
+            if nmocap > 0 {
+                for b in &tree.bodies {
+                    let mid = m.body_mocapid[b.id];
+                    if mid >= 0 {
+                        let mu = mid as usize;
+                        if let Some((_, pos)) = b.pending_mpos.iter().find(|(t, _)| t == tag) {
+                            for k in 0..3 {
+                                m.key_mpos[i * 3 * nmocap + 3 * mu + k] = f64_to_real(pos[k]);
+                            }
+                        } else {
+                            m.key_mpos[i * 3 * nmocap + 3 * mu..i * 3 * nmocap + 3 * (mu + 1)]
+                                .copy_from_slice(&m.body_pos[3 * b.id..3 * (b.id + 1)]);
+                        }
+                        if let Some((_, quat)) = b.pending_mquat.iter().find(|(t, _)| t == tag) {
+                            let mut q = *quat;
+                            norm_vec(&mut q);
+                            for k in 0..4 {
+                                m.key_mquat[i * 4 * nmocap + 4 * mu + k] = f64_to_real(q[k]);
+                            }
+                        } else {
+                            m.key_mquat[i * 4 * nmocap + 4 * mu..i * 4 * nmocap + 4 * (mu + 1)]
+                                .copy_from_slice(&m.body_quat[4 * b.id..4 * (b.id + 1)]);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         if key.qpos.is_empty() {
             for k in 0..nq {
                 m.key_qpos[i * nq + k] = m.qpos0[k];

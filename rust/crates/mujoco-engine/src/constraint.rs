@@ -1410,7 +1410,57 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     }
                 }
             }
-            Ok(EqualityType::FlexVert | EqualityType::Distance) | Err(_) => {
+            #[cfg(feature = "extensions")]
+            Ok(EqualityType::Distance) => {
+                let g1 = idx(id0);
+                let g2 = idx(id1);
+                let b1 = idx(model.geom_bodyid[g1]);
+                let b2 = idx(model.geom_bodyid[g2]);
+                let p1 = slice3(&data.geom_xpos, 3 * g1);
+                let p2 = slice3(&data.geom_xpos, 3 * g2);
+                let dif = sub3(&p1, &p2);
+                let dist = crate::math::norm3(&dif);
+                let normal = if dist > MJ_MINVAL {
+                    [dif[0] / dist, dif[1] / dist, dif[2] / dist]
+                } else {
+                    [1.0 as Real, 0.0 as Real, 0.0 as Real]
+                };
+                cpos[0] = dist - eq_data[0];
+
+                let chain_opt = if sparse {
+                    Some(chain.as_mut_slice())
+                } else {
+                    None
+                };
+                nv_chain = jac_dif_pair(
+                    model,
+                    data,
+                    chain_opt,
+                    b2,
+                    b1,
+                    &p2,
+                    &p1,
+                    Some(&mut jac1),
+                    Some(&mut jac0),
+                    Some(&mut jacdif),
+                    None,
+                    None,
+                    None,
+                    sparse,
+                    false,
+                );
+                for k in 0..nv_chain {
+                    jac0[k] = normal[0] * jacdif[k]
+                        + normal[1] * jacdif[nv_chain + k]
+                        + normal[2] * jacdif[2 * nv_chain + k];
+                }
+                size = 1;
+            }
+            #[cfg(not(feature = "extensions"))]
+            Ok(EqualityType::Distance) => {
+                panic!("invalid equality constraint type {}", model.eq_type[i]);
+            }
+            Ok(EqualityType::FlexVert) | Err(_) => {
                 panic!("invalid equality constraint type {}", model.eq_type[i]);
             }
         }
@@ -3117,7 +3167,19 @@ fn diag_approx(model: &MjModel, data: &mut MjData, con_diag: Option<&[Real]>) {
                         i += 1;
                     }
                 }
-                Ok(EqualityType::FlexVert | EqualityType::Distance) | Err(_) => {
+                #[cfg(feature = "extensions")]
+                Ok(EqualityType::Distance) => {
+                    let b1 = idx(model.geom_bodyid[idx(model.eq_obj1id[id])]);
+                    let b2 = idx(model.geom_bodyid[idx(model.eq_obj2id[id])]);
+                    data.efc_diagA[i] =
+                        model.body_invweight0[2 * b1] + model.body_invweight0[2 * b2];
+                    i += 1;
+                }
+                #[cfg(not(feature = "extensions"))]
+                Ok(EqualityType::Distance) => {
+                    panic!("unknown constraint type {}", model.eq_type[id]);
+                }
+                Ok(EqualityType::FlexVert) | Err(_) => {
                     panic!("unknown constraint type {}", model.eq_type[id]);
                 }
             },
@@ -4041,7 +4103,37 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                     nv_chain = size * cell_nv;
                 }
             }
-            Ok(EqualityType::FlexVert | EqualityType::Distance) | Err(_) => {
+            #[cfg(feature = "extensions")]
+            Ok(EqualityType::Distance) => {
+                size = 1;
+                if sparse {
+                    let b1 = idx(model.geom_bodyid[idx(id0)]);
+                    let b2 = idx(model.geom_bodyid[idx(id1)]);
+                    let zero3 = [0.0 as Real; 3];
+                    nv_chain = jac_dif_pair(
+                        model,
+                        data,
+                        Some(&mut chain),
+                        b2,
+                        b1,
+                        &zero3,
+                        &zero3,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        false,
+                    );
+                }
+            }
+            #[cfg(not(feature = "extensions"))]
+            Ok(EqualityType::Distance) => {
+                panic!("unknown constraint type {eq_type}");
+            }
+            Ok(EqualityType::FlexVert) | Err(_) => {
                 panic!("unknown constraint type {eq_type}");
             }
         }

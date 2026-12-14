@@ -156,6 +156,8 @@ pub struct CompiledActuator {
     pub interp: i32,
     pub delay: f64,
     pub userdata: Vec<f64>,
+    pub pending_act: Vec<(String, Vec<f64>)>,
+    pub pending_ctrl: Vec<(String, Vec<f64>)>,
 }
 
 /// Compiled sensor (`mjCSensor`).
@@ -1404,6 +1406,8 @@ pub(crate) fn compile_objects(
             interp: a.interp,
             delay: a.delay,
             userdata,
+            pending_act: a.pending_act.clone(),
+            pending_ctrl: a.pending_ctrl.clone(),
         });
     }
 

@@ -14,12 +14,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use mujoco_types::{MJ_MINVAL, ObjType, SensorType, SleepPolicy, TrnType, WrapType, real_to_f64};
+use mujoco_types::{
+    CtrlChart, DynType, GainType, MJ_MINVAL, MjOption, MjVisual, ObjType, SensorType, SleepPolicy,
+    TrnType, WrapType, ctrl_input, real_to_f64,
+};
 
 use crate::compile::resolve_tree_inertials;
 use crate::spec::{
     ActuatorSpec, BodySpec, CameraSpec, Conflict, EqualitySpec, FlexSpec, FrameSpec, GeomSpec,
-    InertiaFromGeom, JointSpec, LightSpec, MAX_TREE_DEPTH, MaterialSpec, MeshSpec, MjSpec,
+    InertiaFromGeom, JointSpec, KeySpec, LightSpec, MAX_TREE_DEPTH, MaterialSpec, MeshSpec, MjSpec,
     Orientation, OrientationType, PairSpec, SiteSpec, TendonSpec, TextureSpec, USER_EPS,
     frame_accum, global_inertia, is_defined, offcenter_inertia, resolve_orientation,
 };
@@ -312,12 +315,8 @@ pub fn namespace_body_tree(root: &mut BodySpec, prefix: &str, suffix: &str, rena
 /// Format `<replicate>` suffix matching `xml_native_reader.cc:UpdateString`.
 #[must_use]
 pub fn replicate_suffix(separator: &str, count: usize, index: usize) -> String {
-    if count <= 1 {
-        return format!("{separator}{index}");
-    }
-    let max_idx = count - 1;
     let mut width = 1_usize;
-    let mut v = max_idx;
+    let mut v = count;
     while v >= 10 {
         v /= 10;
         width += 1;
@@ -488,6 +487,777 @@ pub fn find_body_mut<'a>(world: &'a mut BodySpec, name: &str) -> Option<&'a mut 
     Some(cur)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergePolicy {
+    Min,
+    Max,
+    Error,
+}
+
+struct ConflictResolver<'a> {
+    mode: Conflict,
+    p_authored: &'a std::collections::BTreeSet<String>,
+    c_authored: &'a std::collections::BTreeSet<String>,
+    newly_authored: Vec<String>,
+    errs: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl<'a> ConflictResolver<'a> {
+    fn new(
+        mode: Conflict,
+        p_authored: &'a std::collections::BTreeSet<String>,
+        c_authored: &'a std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self {
+            mode,
+            p_authored,
+            c_authored,
+            newly_authored: Vec::new(),
+            errs: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn real(
+        &mut self,
+        name: &str,
+        pval: &mut mujoco_types::Real,
+        cval: mujoco_types::Real,
+        dval: mujoco_types::Real,
+        merge: MergePolicy,
+    ) {
+        let p = real_to_f64(*pval);
+        let c = real_to_f64(cval);
+        let d = real_to_f64(dval);
+        let child_authored = self.c_authored.contains(name) || (c - d).abs() > 1e-15;
+        if !child_authored {
+            return;
+        }
+        if (p - c).abs() <= 1e-15 {
+            if self.mode == Conflict::Merge {
+                self.newly_authored.push(name.to_owned());
+            }
+            return;
+        }
+        let parent_authored = self.p_authored.contains(name) || (p - d).abs() > 1e-15;
+        let prefix = format!("{name}: parent has {p}, child has {c}");
+        if !parent_authored {
+            if self.mode == Conflict::Merge {
+                *pval = cval;
+                self.newly_authored.push(name.to_owned());
+                self.warnings
+                    .push(format!("{prefix}, adopting child value"));
+            } else {
+                self.warnings
+                    .push(format!("{prefix}, keeping parent value"));
+            }
+            return;
+        }
+        match self.mode {
+            Conflict::Warning => self
+                .warnings
+                .push(format!("{prefix}, keeping parent value")),
+            Conflict::Error => self.errs.push(prefix),
+            Conflict::Merge => match merge {
+                MergePolicy::Error => self.errs.push(prefix),
+                MergePolicy::Min => {
+                    *pval = (*pval).min(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the minimum"));
+                }
+                MergePolicy::Max => {
+                    *pval = (*pval).max(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the maximum"));
+                }
+            },
+        }
+    }
+
+    fn f32(&mut self, name: &str, pval: &mut f32, cval: f32, dval: f32, merge: MergePolicy) {
+        let child_authored = self.c_authored.contains(name) || (cval - dval).abs() > 1e-7;
+        if !child_authored {
+            return;
+        }
+        if (*pval - cval).abs() <= 1e-7 {
+            if self.mode == Conflict::Merge {
+                self.newly_authored.push(name.to_owned());
+            }
+            return;
+        }
+        let parent_authored = self.p_authored.contains(name) || (*pval - dval).abs() > 1e-7;
+        let prefix = format!("{name}: parent has {pval}, child has {cval}");
+        if !parent_authored {
+            if self.mode == Conflict::Merge {
+                *pval = cval;
+                self.newly_authored.push(name.to_owned());
+                self.warnings
+                    .push(format!("{prefix}, adopting child value"));
+            } else {
+                self.warnings
+                    .push(format!("{prefix}, keeping parent value"));
+            }
+            return;
+        }
+        match self.mode {
+            Conflict::Warning => self
+                .warnings
+                .push(format!("{prefix}, keeping parent value")),
+            Conflict::Error => self.errs.push(prefix),
+            Conflict::Merge => match merge {
+                MergePolicy::Error => self.errs.push(prefix),
+                MergePolicy::Min => {
+                    *pval = (*pval).min(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the minimum"));
+                }
+                MergePolicy::Max => {
+                    *pval = (*pval).max(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the maximum"));
+                }
+            },
+        }
+    }
+
+    fn i64(&mut self, name: &str, pval: &mut i64, cval: i64, dval: i64, merge: MergePolicy) {
+        let child_authored = self.c_authored.contains(name) || cval != dval;
+        if !child_authored {
+            return;
+        }
+        if *pval == cval {
+            if self.mode == Conflict::Merge {
+                self.newly_authored.push(name.to_owned());
+            }
+            return;
+        }
+        let parent_authored = self.p_authored.contains(name) || *pval != dval;
+        let prefix = format!("{name}: parent has {pval}, child has {cval}");
+        if !parent_authored {
+            if self.mode == Conflict::Merge {
+                *pval = cval;
+                self.newly_authored.push(name.to_owned());
+                self.warnings
+                    .push(format!("{prefix}, adopting child value"));
+            } else {
+                self.warnings
+                    .push(format!("{prefix}, keeping parent value"));
+            }
+            return;
+        }
+        match self.mode {
+            Conflict::Warning => self
+                .warnings
+                .push(format!("{prefix}, keeping parent value")),
+            Conflict::Error => self.errs.push(prefix),
+            Conflict::Merge => match merge {
+                MergePolicy::Error => self.errs.push(prefix),
+                MergePolicy::Min => {
+                    *pval = (*pval).min(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the minimum"));
+                }
+                MergePolicy::Max => {
+                    *pval = (*pval).max(cval);
+                    self.newly_authored.push(name.to_owned());
+                    self.warnings.push(format!("{prefix}, taking the maximum"));
+                }
+            },
+        }
+    }
+
+    fn i32(&mut self, name: &str, pval: &mut i32, cval: i32, dval: i32, merge: MergePolicy) {
+        let mut p64 = i64::from(*pval);
+        self.i64(name, &mut p64, i64::from(cval), i64::from(dval), merge);
+        *pval = p64 as i32;
+    }
+
+    fn real_arr(
+        &mut self,
+        name: &str,
+        pval: &mut [mujoco_types::Real],
+        cval: &[mujoco_types::Real],
+        dval: &[mujoco_types::Real],
+    ) {
+        let child_authored = self.c_authored.contains(name)
+            || cval
+                .iter()
+                .zip(dval)
+                .any(|(&c, &d)| (real_to_f64(c) - real_to_f64(d)).abs() > 1e-15);
+        if !child_authored {
+            return;
+        }
+        let equal = pval
+            .iter()
+            .zip(cval)
+            .all(|(&p, &c)| (real_to_f64(p) - real_to_f64(c)).abs() <= 1e-15);
+        if equal {
+            if self.mode == Conflict::Merge {
+                self.newly_authored.push(name.to_owned());
+            }
+            return;
+        }
+        let parent_authored = self.p_authored.contains(name)
+            || pval
+                .iter()
+                .zip(dval)
+                .any(|(&p, &d)| (real_to_f64(p) - real_to_f64(d)).abs() > 1e-15);
+        let prefix = format!("{name}: attach conflict");
+        if !parent_authored {
+            if self.mode == Conflict::Merge {
+                pval.copy_from_slice(cval);
+                self.newly_authored.push(name.to_owned());
+                self.warnings
+                    .push(format!("{prefix}, adopting child value"));
+            } else {
+                self.warnings
+                    .push(format!("{prefix}, keeping parent value"));
+            }
+            return;
+        }
+        match self.mode {
+            Conflict::Warning => self
+                .warnings
+                .push(format!("{prefix}, keeping parent value")),
+            Conflict::Merge | Conflict::Error => self.errs.push(prefix),
+        }
+    }
+
+    fn bitfield(&mut self, name: &str, pval: &mut i32, cval: i32, pauth: &mut i32, cauth: i32) {
+        let child_mask = cauth | cval;
+        if child_mask == 0 {
+            return;
+        }
+        if self.mode == Conflict::Merge {
+            let added = cval & !*pval;
+            if added != 0 {
+                self.warnings
+                    .push(format!("{name}: added bits {added:#x} from child"));
+            }
+            *pval |= cval;
+            *pauth |= child_mask;
+            return;
+        }
+        let parent_mask = *pauth | *pval;
+        let diff = (*pval ^ cval) & (parent_mask & child_mask);
+        if diff != 0 {
+            let msg = format!("{name}: parent {:#x}, child {:#x}", *pval, cval);
+            if self.mode == Conflict::Error {
+                self.errs.push(msg);
+            } else {
+                self.warnings.push(format!("{msg}, keeping parent"));
+            }
+        }
+    }
+}
+
+fn resolve_conflicts(parent: &mut MjSpec, child: &MjSpec) -> Result<Vec<String>, SpecError> {
+    let mut r = ConflictResolver::new(
+        parent.compiler.conflict,
+        &parent.authored_fields,
+        &child.authored_fields,
+    );
+    let mut new_opt = parent.option;
+    let mut new_auth = parent.authored;
+    let mut new_vis = parent.visual;
+    let mut new_memory = parent.memory;
+    let mut new_njmax = parent.njmax;
+    let mut new_nconmax = parent.nconmax;
+    let mut new_nuserdata = parent.nuserdata;
+    let mut new_nkey = parent.nkey;
+    let mut new_nuser_body = parent.nuser_body;
+    let mut new_nuser_jnt = parent.nuser_jnt;
+    let mut new_nuser_geom = parent.nuser_geom;
+    let mut new_nuser_site = parent.nuser_site;
+    let mut new_nuser_cam = parent.nuser_cam;
+    let mut new_nuser_tendon = parent.nuser_tendon;
+    let mut new_nuser_actuator = parent.nuser_actuator;
+    let mut new_nuser_sensor = parent.nuser_sensor;
+
+    let dopt = MjOption::default();
+    let co = &child.option;
+    // Min-merge option scalars.
+    r.real(
+        "timestep",
+        &mut new_opt.timestep,
+        co.timestep,
+        dopt.timestep,
+        MergePolicy::Min,
+    );
+    r.real(
+        "tolerance",
+        &mut new_opt.tolerance,
+        co.tolerance,
+        dopt.tolerance,
+        MergePolicy::Min,
+    );
+    r.real(
+        "ls_tolerance",
+        &mut new_opt.ls_tolerance,
+        co.ls_tolerance,
+        dopt.ls_tolerance,
+        MergePolicy::Min,
+    );
+    r.real(
+        "noslip_tolerance",
+        &mut new_opt.noslip_tolerance,
+        co.noslip_tolerance,
+        dopt.noslip_tolerance,
+        MergePolicy::Min,
+    );
+    r.real(
+        "ccd_tolerance",
+        &mut new_opt.ccd_tolerance,
+        co.ccd_tolerance,
+        dopt.ccd_tolerance,
+        MergePolicy::Min,
+    );
+    r.real(
+        "sleep_tolerance",
+        &mut new_opt.sleep_tolerance,
+        co.sleep_tolerance,
+        dopt.sleep_tolerance,
+        MergePolicy::Min,
+    );
+    // Max-merge option scalars.
+    r.i32(
+        "iterations",
+        &mut new_opt.iterations,
+        co.iterations,
+        dopt.iterations,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "ls_iterations",
+        &mut new_opt.ls_iterations,
+        co.ls_iterations,
+        dopt.ls_iterations,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "noslip_iterations",
+        &mut new_opt.noslip_iterations,
+        co.noslip_iterations,
+        dopt.noslip_iterations,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "ccd_iterations",
+        &mut new_opt.ccd_iterations,
+        co.ccd_iterations,
+        dopt.ccd_iterations,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "sdf_iterations",
+        &mut new_opt.sdf_iterations,
+        co.sdf_iterations,
+        dopt.sdf_iterations,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "sdf_initpoints",
+        &mut new_opt.sdf_initpoints,
+        co.sdf_initpoints,
+        dopt.sdf_initpoints,
+        MergePolicy::Max,
+    );
+    // Unmergeable option scalars.
+    r.real(
+        "impratio",
+        &mut new_opt.impratio,
+        co.impratio,
+        dopt.impratio,
+        MergePolicy::Error,
+    );
+    r.real(
+        "density",
+        &mut new_opt.density,
+        co.density,
+        dopt.density,
+        MergePolicy::Error,
+    );
+    r.real(
+        "viscosity",
+        &mut new_opt.viscosity,
+        co.viscosity,
+        dopt.viscosity,
+        MergePolicy::Error,
+    );
+    r.real(
+        "o_margin",
+        &mut new_opt.o_margin,
+        co.o_margin,
+        dopt.o_margin,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "integrator",
+        &mut new_opt.integrator,
+        co.integrator,
+        dopt.integrator,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "cone",
+        &mut new_opt.cone,
+        co.cone,
+        dopt.cone,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "jacobian",
+        &mut new_opt.jacobian,
+        co.jacobian,
+        dopt.jacobian,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "solver",
+        &mut new_opt.solver,
+        co.solver,
+        dopt.solver,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "fricmix",
+        &mut new_opt.fricmix,
+        co.fricmix,
+        dopt.fricmix,
+        MergePolicy::Error,
+    );
+    r.i32(
+        "solmix",
+        &mut new_opt.solmix,
+        co.solmix,
+        dopt.solmix,
+        MergePolicy::Error,
+    );
+    // Unmergeable option arrays.
+    r.real_arr("gravity", &mut new_opt.gravity, &co.gravity, &dopt.gravity);
+    r.real_arr("wind", &mut new_opt.wind, &co.wind, &dopt.wind);
+    r.real_arr(
+        "magnetic",
+        &mut new_opt.magnetic,
+        &co.magnetic,
+        &dopt.magnetic,
+    );
+    r.real_arr(
+        "o_solref",
+        &mut new_opt.o_solref,
+        &co.o_solref,
+        &dopt.o_solref,
+    );
+    r.real_arr(
+        "o_solimp",
+        &mut new_opt.o_solimp,
+        &co.o_solimp,
+        &dopt.o_solimp,
+    );
+    r.real_arr(
+        "o_friction",
+        &mut new_opt.o_friction,
+        &co.o_friction,
+        &dopt.o_friction,
+    );
+    // Option bitfields.
+    r.bitfield(
+        "disableflags",
+        &mut new_opt.disableflags,
+        co.disableflags,
+        &mut new_auth.disableflags,
+        child.authored.disableflags,
+    );
+    r.bitfield(
+        "enableflags",
+        &mut new_opt.enableflags,
+        co.enableflags,
+        &mut new_auth.enableflags,
+        child.authored.enableflags,
+    );
+    r.bitfield(
+        "disableactuator",
+        &mut new_opt.disableactuator,
+        co.disableactuator,
+        &mut new_auth.disableactuator,
+        child.authored.disableactuator,
+    );
+
+    // Visual merge fields.
+    let dvis = MjVisual::default();
+    let cv = &child.visual;
+    r.f32(
+        "znear",
+        &mut new_vis.map.znear,
+        cv.map.znear,
+        dvis.map.znear,
+        MergePolicy::Min,
+    );
+    r.f32(
+        "realtime",
+        &mut new_vis.global.realtime,
+        cv.global.realtime,
+        dvis.global.realtime,
+        MergePolicy::Min,
+    );
+    r.f32(
+        "zfar",
+        &mut new_vis.map.zfar,
+        cv.map.zfar,
+        dvis.map.zfar,
+        MergePolicy::Max,
+    );
+
+    // Spec sizes.
+    let dspec = MjSpec::default();
+    r.i64(
+        "memory",
+        &mut new_memory,
+        child.memory,
+        dspec.memory,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "njmax",
+        &mut new_njmax,
+        child.njmax,
+        dspec.njmax,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nconmax",
+        &mut new_nconmax,
+        child.nconmax,
+        dspec.nconmax,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuserdata",
+        &mut new_nuserdata,
+        child.nuserdata,
+        dspec.nuserdata,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nkey",
+        &mut new_nkey,
+        child.nkey,
+        dspec.nkey,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_body",
+        &mut new_nuser_body,
+        child.nuser_body,
+        dspec.nuser_body,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_jnt",
+        &mut new_nuser_jnt,
+        child.nuser_jnt,
+        dspec.nuser_jnt,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_geom",
+        &mut new_nuser_geom,
+        child.nuser_geom,
+        dspec.nuser_geom,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_site",
+        &mut new_nuser_site,
+        child.nuser_site,
+        dspec.nuser_site,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_cam",
+        &mut new_nuser_cam,
+        child.nuser_cam,
+        dspec.nuser_cam,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_tendon",
+        &mut new_nuser_tendon,
+        child.nuser_tendon,
+        dspec.nuser_tendon,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_actuator",
+        &mut new_nuser_actuator,
+        child.nuser_actuator,
+        dspec.nuser_actuator,
+        MergePolicy::Max,
+    );
+    r.i32(
+        "nuser_sensor",
+        &mut new_nuser_sensor,
+        child.nuser_sensor,
+        dspec.nuser_sensor,
+        MergePolicy::Max,
+    );
+
+    if !r.errs.is_empty() {
+        return Err(SpecError::new(format!(
+            "attach conflict between '{}' and '{}': {}",
+            parent.modelname,
+            child.modelname,
+            r.errs.join("; ")
+        )));
+    }
+
+    let warnings = r.warnings;
+    let newly_authored = r.newly_authored;
+    parent.option = new_opt;
+    parent.authored = new_auth;
+    parent.visual = new_vis;
+    parent.memory = new_memory;
+    parent.njmax = new_njmax;
+    parent.nconmax = new_nconmax;
+    parent.nuserdata = new_nuserdata;
+    parent.nkey = new_nkey;
+    parent.nuser_body = new_nuser_body;
+    parent.nuser_jnt = new_nuser_jnt;
+    parent.nuser_geom = new_nuser_geom;
+    parent.nuser_site = new_nuser_site;
+    parent.nuser_cam = new_nuser_cam;
+    parent.nuser_tendon = new_nuser_tendon;
+    parent.nuser_actuator = new_nuser_actuator;
+    parent.nuser_sensor = new_nuser_sensor;
+    for field in newly_authored {
+        parent.authored_fields.insert(field);
+    }
+    Ok(warnings)
+}
+
+fn spec_actuator_ctrlnum(a: &ActuatorSpec) -> usize {
+    if a.gaintype == GainType::So3 {
+        if a.ctrlspec == (CtrlChart::Quat as i32) {
+            4
+        } else {
+            3
+        }
+    } else if matches!(a.gaintype, GainType::Pid | GainType::DcMotor) {
+        if a.ctrlspec == ctrl_input::NONE {
+            0
+        } else if a.ctrlspec == 0 {
+            1
+        } else {
+            a.ctrlspec.count_ones() as usize
+        }
+    } else {
+        usize::from(a.ctrlspec != ctrl_input::NONE)
+    }
+}
+
+fn spec_actuator_actdim(a: &ActuatorSpec) -> usize {
+    if a.actdim >= 0 {
+        a.actdim as usize
+    } else {
+        usize::from(a.dyntype != DynType::None)
+    }
+}
+
+/// Snapshot `spec.keys` onto per-joint, per-actuator, and per-mocap-body pending maps so that
+/// subtree extraction (`<attach body=.../>`) and cross-spec attachment preserve keyframes
+/// matching C++ `mjCModel::SaveState` / `RestoreState`.
+pub(crate) fn save_keyframes_to_elements(spec: &mut MjSpec, tag_prefix: &str) {
+    if spec.keys.is_empty() {
+        return;
+    }
+    let key_entries: Vec<(usize, KeySpec)> = spec.keys.iter().cloned().enumerate().collect();
+    for (ki, key) in &key_entries {
+        if key.pending_tag.is_some() {
+            continue;
+        }
+        let tag = format!("{tag_prefix}__k{ki}_{}", key.name);
+        // Walk bodies in pre-order to slice qpos, qvel, mpos, mquat.
+        let mut qadr = 0_usize;
+        let mut vadr = 0_usize;
+        let mut madr = 0_usize;
+        let mut paths: Vec<Vec<usize>> = vec![Vec::new()];
+        while let Some(path) = paths.pop() {
+            let mut cur = &mut spec.world;
+            for &idx in &path {
+                cur = &mut cur.bodies[idx];
+            }
+            if !path.is_empty() && cur.mocap {
+                if key.mpos.len() >= 3 * (madr + 1) {
+                    cur.pending_mpos.push((
+                        tag.clone(),
+                        [
+                            key.mpos[3 * madr],
+                            key.mpos[3 * madr + 1],
+                            key.mpos[3 * madr + 2],
+                        ],
+                    ));
+                }
+                if key.mquat.len() >= 4 * (madr + 1) {
+                    cur.pending_mquat.push((
+                        tag.clone(),
+                        [
+                            key.mquat[4 * madr],
+                            key.mquat[4 * madr + 1],
+                            key.mquat[4 * madr + 2],
+                            key.mquat[4 * madr + 3],
+                        ],
+                    ));
+                }
+                madr += 1;
+            }
+            for j in &mut cur.joints {
+                let q_cnt = j.kind.nq();
+                let v_cnt = j.kind.nv();
+                if key.qpos.len() >= qadr + q_cnt {
+                    j.pending_qpos
+                        .push((tag.clone(), key.qpos[qadr..qadr + q_cnt].to_vec()));
+                }
+                if key.qvel.len() >= vadr + v_cnt {
+                    j.pending_qvel
+                        .push((tag.clone(), key.qvel[vadr..vadr + v_cnt].to_vec()));
+                }
+                qadr += q_cnt;
+                vadr += v_cnt;
+            }
+            for idx in (0..cur.bodies.len()).rev() {
+                let mut next = path.clone();
+                next.push(idx);
+                paths.push(next);
+            }
+        }
+        // Walk actuators to slice act and ctrl.
+        let mut aadr = 0_usize;
+        let mut cadr = 0_usize;
+        for a in &mut spec.actuators {
+            let adim = spec_actuator_actdim(a);
+            let cdim = spec_actuator_ctrlnum(a);
+            if adim > 0 && key.act.len() >= aadr + adim {
+                a.pending_act
+                    .push((tag.clone(), key.act[aadr..aadr + adim].to_vec()));
+            }
+            if cdim > 0 && key.ctrl.len() >= cadr + cdim {
+                a.pending_ctrl
+                    .push((tag.clone(), key.ctrl[cadr..cadr + cdim].to_vec()));
+            }
+            aadr += adim;
+            cadr += cdim;
+        }
+        spec.keys[*ki].pending_tag = Some(tag);
+        spec.keys[*ki].qpos.clear();
+        spec.keys[*ki].qvel.clear();
+        spec.keys[*ki].act.clear();
+        spec.keys[*ki].ctrl.clear();
+        spec.keys[*ki].mpos.clear();
+        spec.keys[*ki].mquat.clear();
+    }
+}
+
 /// Attach `child` spec into `parent` spec under body `parent_body_name` (and optional frame
 /// `parent_frame`), applying `(prefix, suffix)` namespacing and checking global option conflicts.
 ///
@@ -495,7 +1265,7 @@ pub fn find_body_mut<'a>(world: &'a mut BodySpec, name: &str) -> Option<&'a mut 
 ///
 /// # Errors
 /// Returns [`SpecError`] if `parent_body_name` does not exist or `parent.compiler.conflict` is
-/// [`Conflict::Error`] on differing `option.timestep` / `option.gravity`.
+/// [`Conflict::Error`] (or [`Conflict::Merge`] on an unmergeable conflicting option).
 pub fn attach_spec(
     parent: &mut MjSpec,
     parent_body_name: &str,
@@ -504,26 +1274,13 @@ pub fn attach_spec(
     prefix: &str,
     suffix: &str,
 ) -> Result<Vec<String>, SpecError> {
-    let mut warnings = Vec::new();
-    let timestep_diff =
-        mujoco_types::real_to_f64(parent.option.timestep - child.option.timestep).abs() > 1e-12;
-    let gravity_diff =
-        (0..3).any(|k| (parent.option.gravity[k] - child.option.gravity[k]).abs() > 1e-12);
-    if timestep_diff || gravity_diff {
-        let msg = format!(
-            "attach conflict between '{}' and '{}'",
-            parent.modelname, child.modelname
-        );
-        match parent.compiler.conflict {
-            Conflict::Error => return Err(SpecError::new(msg)),
-            Conflict::Warning => warnings.push(msg),
-            Conflict::Merge => {
-                if timestep_diff {
-                    parent.option.timestep = parent.option.timestep.min(child.option.timestep);
-                }
-            }
-        }
+    let warnings = resolve_conflicts(parent, child)?;
+    let mut child_prepared = child.clone();
+    if !child_prepared.keys.is_empty() {
+        let tag_prefix = format!("att_{}_{}_{}", parent.keys.len(), prefix, suffix);
+        save_keyframes_to_elements(&mut child_prepared, &tag_prefix);
     }
+    let child = &child_prepared;
 
     let target_body = find_body_mut(&mut parent.world, parent_body_name).ok_or_else(|| {
         SpecError::new(format!("attach target body '{parent_body_name}' not found"))
@@ -731,6 +1488,11 @@ pub fn attach_spec(
             }
         }
         parent.tuples.push(nt);
+    }
+    for key in &child.keys {
+        let mut nk = key.clone();
+        nk.name = apply_affix(&nk.name, prefix, suffix);
+        parent.keys.push(nk);
     }
 
     Ok(warnings)

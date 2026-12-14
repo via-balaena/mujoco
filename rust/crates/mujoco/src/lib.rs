@@ -6,7 +6,11 @@ pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
 pub use mujoco_compile::{
     CompileOutput, DefaultClass, DefaultTree, FlexcompDof, FlexcompSpec, FlexcompType, MjSpec,
-    SpecError, compile_spec, compile_spec_with_warnings, make_flexcomp,
+    MjVfs, ModelFormat, SpecError, UrdfOptions, XmlError, compile_spec, compile_spec_with_warnings,
+    detect_format, load_model_mjz, load_model_mjz_bytes, load_model_urdf, load_model_urdf_str,
+    load_model_xml, load_model_xml_str, make_flexcomp, parse_mjcf_file, parse_mjcf_str,
+    parse_mjz_bytes, parse_mjz_file, parse_urdf_file, parse_urdf_str, parse_urdf_str_with_options,
+    parse_xml_file, parse_xml_str, save_mjz_bytes, save_mjz_file, save_xml_file, save_xml_string,
 };
 pub use mujoco_engine as engine;
 pub use mujoco_engine::derivative::{

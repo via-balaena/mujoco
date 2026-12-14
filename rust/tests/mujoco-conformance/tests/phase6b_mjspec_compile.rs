@@ -2004,9 +2004,9 @@ fn defaults_replicate_attach_fusestatic_discardvisual_parity() {
     assert_core_model_parity("dv_parity", &r_dv, &c_dv, 1e-10);
     assert_eq!(r_dv.ngeom, 2);
 
-    // 4. Attach spec with Conflict::Error / Conflict::Merge.
+    // 4. Attach spec with Conflict::Error / Conflict::Merge (both parent & child author timestep).
     let mut parent = MjSpec::new("parent");
-    parent.option.timestep = f64_to_real(0.002);
+    parent.option.timestep = f64_to_real(0.004);
     parent.compiler.conflict = Conflict::Error;
     let mut child = MjSpec::new("child");
     child.option.timestep = f64_to_real(0.01);
@@ -2025,7 +2025,7 @@ fn defaults_replicate_attach_fusestatic_discardvisual_parity() {
     assert_real_close(
         "merged timestep",
         parent.option.timestep,
-        f64_to_real(0.002),
+        f64_to_real(0.004),
         1e-12,
     );
     let m_att = compile_spec(&parent, None).expect("compile attached");

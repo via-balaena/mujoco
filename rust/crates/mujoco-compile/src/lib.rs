@@ -7,6 +7,7 @@ pub mod flex;
 pub mod mesh;
 pub mod spec;
 pub mod vfs;
+pub mod xml;
 pub mod zlib_png;
 
 pub use compile::{CompileOutput, compile_spec, compile_spec_with_warnings};
@@ -21,6 +22,13 @@ pub use mujoco_engine::support::{load_model_mjb, save_model_mjb, size_model_mjb}
 pub use mujoco_types as types;
 pub use mujoco_types::{MjModel, MjbError};
 pub use spec::MjSpec;
+pub use vfs::MjVfs;
+pub use xml::{
+    UrdfOptions, XmlError, detect_format, load_model_mjz, load_model_mjz_bytes, load_model_urdf,
+    load_model_urdf_str, load_model_xml, load_model_xml_str, parse_mjcf_file, parse_mjcf_str,
+    parse_mjz_bytes, parse_mjz_file, parse_urdf_file, parse_urdf_str, parse_urdf_str_with_options,
+    parse_xml_file, parse_xml_str, save_mjz_bytes, save_mjz_file, save_xml_file, save_xml_string,
+};
 
 /// Supported model source formats recognized by `mujoco-compile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

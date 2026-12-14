@@ -566,6 +566,13 @@ pub(crate) mod ffi {
             error: *mut c_char,
             error_sz: c_int,
         ) -> *mut mjSpec;
+        pub fn mj_parse(
+            filename: *const c_char,
+            content_type: *const c_char,
+            vfs: *const mjVFS,
+            error: *mut c_char,
+            error_sz: c_int,
+        ) -> *mut mjSpec;
         pub fn mj_compile(s: *mut mjSpec, vfs: *const mjVFS) -> *mut mjModel;
         pub fn mjs_getError(s: *mut mjSpec) -> *const c_char;
         pub fn mj_deleteSpec(s: *mut mjSpec);
@@ -1750,6 +1757,55 @@ impl OracleModel {
             if model.is_null() {
                 return Err(OracleError::CompileFailed(read_c_err_buf(&err_buf)));
             }
+            Ok(Self { ptr: model })
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = path;
+            Err(OracleError::LibraryNotBuilt)
+        }
+    }
+
+    /// Parse and compile any model file supported by C MuJoCo (`mj_parse` + `mj_compile`),
+    /// including `.xml`, `.urdf`, and `.mjz` archives.
+    ///
+    /// # Errors
+    /// Returns [`OracleError`] if the C library is unbuilt, `path` is invalid UTF-8/NUL, or load fails.
+    pub fn from_parse_path(path: &Path) -> Result<Self, OracleError> {
+        #[cfg(has_c_oracle)]
+        {
+            let path_str = path.to_str().ok_or(OracleError::InteriorNul)?;
+            let c_path = CString::new(path_str).map_err(|_| OracleError::InteriorNul)?;
+            let c_empty = CString::new("").map_err(|_| OracleError::InteriorNul)?;
+            let mut err_buf = vec![0_u8; 2048];
+            // SAFETY: `c_path` and `c_empty` are NUL-terminated and `err_buf` has capacity 2048.
+            let spec = unsafe {
+                ffi::mj_parse(
+                    c_path.as_ptr(),
+                    c_empty.as_ptr(),
+                    core::ptr::null(),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    c_int::try_from(err_buf.len()).unwrap_or(2048),
+                )
+            };
+            if spec.is_null() {
+                return Err(OracleError::CompileFailed(read_c_err_buf(&err_buf)));
+            }
+            // SAFETY: `spec` is non-null and owned exclusively here; `mj_deleteSpec` frees it below.
+            let model = unsafe { ffi::mj_compile(spec, core::ptr::null()) };
+            if model.is_null() {
+                let msg = unsafe {
+                    let err_ptr = ffi::mjs_getError(spec);
+                    if err_ptr.is_null() {
+                        "mj_compile returned NULL".to_owned()
+                    } else {
+                        CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::mj_deleteSpec(spec) };
+                return Err(OracleError::CompileFailed(msg));
+            }
+            unsafe { ffi::mj_deleteSpec(spec) };
             Ok(Self { ptr: model })
         }
         #[cfg(not(has_c_oracle))]

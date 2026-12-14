@@ -438,6 +438,8 @@ pub struct BodySpec {
     pub childclass: String,
     /// Optional enclosing frame index in the parent body's [`BodySpec::frames`].
     pub frame: Option<usize>,
+    /// Optional enclosing frame index inside this body's [`BodySpec::frames`] for `<inertial>`.
+    pub iframe: Option<usize>,
     /// Position relative to parent body (or enclosing frame).
     pub pos: [f64; 3],
     /// Orientation quaternion `[w, x, y, z]`.
@@ -488,6 +490,10 @@ pub struct BodySpec {
     pub cameras: Vec<CameraSpec>,
     /// Lights attached to this body.
     pub lights: Vec<LightSpec>,
+    /// Attached-keyframe mocap position overrides (`(pending_tag, pos)`).
+    pub(crate) pending_mpos: Vec<(String, [f64; 3])>,
+    /// Attached-keyframe mocap quaternion overrides (`(pending_tag, quat)`).
+    pub(crate) pending_mquat: Vec<(String, [f64; 4])>,
 }
 
 impl Clone for BodySpec {
@@ -533,6 +539,7 @@ impl Default for BodySpec {
             classname: String::new(),
             childclass: String::new(),
             frame: None,
+            iframe: None,
             pos: [0.0; 3],
             quat: [1.0, 0.0, 0.0, 0.0],
             alt: Orientation::default(),
@@ -558,6 +565,8 @@ impl Default for BodySpec {
             sites: Vec::new(),
             cameras: Vec::new(),
             lights: Vec::new(),
+            pending_mpos: Vec::new(),
+            pending_mquat: Vec::new(),
         }
     }
 }
@@ -569,6 +578,7 @@ impl BodySpec {
             classname: self.classname.clone(),
             childclass: self.childclass.clone(),
             frame: self.frame,
+            iframe: self.iframe,
             pos: self.pos,
             quat: self.quat,
             alt: self.alt,
@@ -594,6 +604,8 @@ impl BodySpec {
             sites: self.sites.clone(),
             cameras: self.cameras.clone(),
             lights: self.lights.clone(),
+            pending_mpos: self.pending_mpos.clone(),
+            pending_mquat: self.pending_mquat.clone(),
         }
     }
 
@@ -724,6 +736,10 @@ pub struct JointSpec {
     pub userdata: Vec<f64>,
     /// Diagnostic info string.
     pub info: String,
+    /// Attached-keyframe `qpos` overrides (`(pending_tag, qpos_slice)`).
+    pub(crate) pending_qpos: Vec<(String, Vec<f64>)>,
+    /// Attached-keyframe `qvel` overrides (`(pending_tag, qvel_slice)`).
+    pub(crate) pending_qvel: Vec<(String, Vec<f64>)>,
 }
 
 impl Default for JointSpec {
@@ -757,6 +773,8 @@ impl Default for JointSpec {
             actgravcomp: false,
             userdata: Vec::new(),
             info: String::new(),
+            pending_qpos: Vec::new(),
+            pending_qvel: Vec::new(),
         }
     }
 }
@@ -1894,6 +1912,10 @@ pub struct ActuatorSpec {
     pub plugin: PluginSpec,
     /// Diagnostic info string.
     pub info: String,
+    /// Attached-keyframe `act` overrides (`(pending_tag, act_slice)`).
+    pub(crate) pending_act: Vec<(String, Vec<f64>)>,
+    /// Attached-keyframe `ctrl` overrides (`(pending_tag, ctrl_slice)`).
+    pub(crate) pending_ctrl: Vec<(String, Vec<f64>)>,
 }
 
 impl Default for ActuatorSpec {
@@ -1942,6 +1964,8 @@ impl Default for ActuatorSpec {
             userdata: Vec::new(),
             plugin: PluginSpec::default(),
             info: String::new(),
+            pending_act: Vec::new(),
+            pending_ctrl: Vec::new(),
         }
     }
 }
@@ -2586,6 +2610,9 @@ pub struct KeySpec {
     pub plastic: Vec<f64>,
     /// Diagnostic info string.
     pub info: String,
+    /// When set, this keyframe was imported by `<attach>` and its per-element slices are stored on
+    /// attached joints/actuators/mocap bodies under this pending tag.
+    pub(crate) pending_tag: Option<String>,
 }
 
 /// Complete model specification (`mjSpec` + `mjCModel` IR).
@@ -2639,6 +2666,9 @@ pub struct MjSpec {
     pub modelfiledir: String,
     /// Authored field bitmasks for attachment conflict resolution.
     pub authored: AuthoredFlags,
+    /// Explicitly authored attribute names on `<option>`, `<visual>`, and `<size>` for
+    /// `ResolveConflicts` (`mjs_isAuthored`).
+    pub(crate) authored_fields: std::collections::BTreeSet<String>,
     /// Root `"world"` body owning the kinematic tree.
     pub world: BodySpec,
     /// Hierarchical default classes (`"main"` root + named child classes).
@@ -2714,6 +2744,7 @@ impl Default for MjSpec {
             comment: String::new(),
             modelfiledir: String::new(),
             authored: AuthoredFlags::default(),
+            authored_fields: std::collections::BTreeSet::new(),
             world: BodySpec::world(),
             defaults: DefaultTree::new(),
             flexes: Vec::new(),
