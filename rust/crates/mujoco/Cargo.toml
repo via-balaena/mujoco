@@ -1,0 +1,34 @@
+[package]
+name = "mujoco"
+description = "Pure-Rust MuJoCo 4.1+ physics simulator, MjSpec compiler, and batched rollout engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mujoco-types = { workspace = true }
+mujoco-engine = { workspace = true }
+mujoco-compile = { workspace = true }
+mujoco-batch = { workspace = true }
+
+[features]
+default = ["qhull"]
+qhull = ["mujoco-compile/qhull"]
+pure-apache-hull = ["mujoco-compile/pure-apache-hull"]
+single-precision = [
+  "mujoco-types/single-precision",
+  "mujoco-engine/single-precision",
+  "mujoco-compile/single-precision",
+  "mujoco-batch/single-precision",
+]
+extensions = [
+  "mujoco-types/extensions",
+  "mujoco-engine/extensions",
+  "mujoco-compile/extensions",
+  "mujoco-batch/extensions",
+]
+
+[lints]
+workspace = true

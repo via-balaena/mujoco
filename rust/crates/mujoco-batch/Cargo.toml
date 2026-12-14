@@ -1,0 +1,20 @@
+[package]
+name = "mujoco-batch"
+description = "Pure-Rust MuJoCo 4.1+ batched multi-environment rollout engine (MjBatch)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mujoco-types = { workspace = true }
+mujoco-engine = { workspace = true }
+
+[features]
+default = []
+single-precision = ["mujoco-types/single-precision", "mujoco-engine/single-precision"]
+extensions = ["mujoco-types/extensions", "mujoco-engine/extensions"]
+
+[lints]
+workspace = true

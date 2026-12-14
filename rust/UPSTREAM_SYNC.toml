@@ -1,0 +1,24 @@
+# Upstream synchronization anchor for the pure-Rust MuJoCo workspace.
+# Verified by `cargo run -p xtask -- check-upstream`.
+
+upstream_repo = "google-deepmind/mujoco"
+upstream_branch = "main"
+mirror_branch = "upstream-main"
+synced_commit = "ed6d7d3f29f30e0d886680d198770dd9be26f86a"
+mujoco_version = 4001001
+mujoco_version_string = "4.1.1"
+
+# Exact SHA-256 digests of upstream public headers and XML schema at `synced_commit`.
+# Any change brought in by `git merge upstream-main` trips `xtask check-upstream`
+# so new fields, enums, or schema attributes are ported deliberately before advancing.
+[tracked_files]
+"include/mujoco/mjtype.h" = "d0dd4921d7c5226fd2eade5bead65bee7b7b8691b91346b2994ee2134af9a78e"
+"include/mujoco/mjmodel.h" = "d18be90e4158d58eaca85eff2deeb6af1ae0679f3f990f1acbd1a505865c557f"
+"include/mujoco/mjdata.h" = "c2dc33a30cb07094c244d0f8c20f53468f483d362b015c6290d1390a97c6e43f"
+"include/mujoco/mjspec.h" = "c6da4ebc215473313eeaa8d51a480dee96ed35a2dc40c785c9c02150fd741efe"
+"include/mujoco/mjxmacro.h" = "f6f59cf5606c553de7bcf1b39923733fec2b38c896e87eed458edaf59048dd8b"
+"include/mujoco/mjspecmacro.h" = "6da2e0c4c00b7a9b88b58a00cdc62308e4ce9aba886387a527c5ffeaa079aa1b"
+"include/mujoco/mjbatch.h" = "72a0120aaacefcf14500dea5c07b7a5914e89a7250bf438d7937de4bb4a0dd1a"
+"include/mujoco/mjplugin.h" = "9027f5485b73949001f4492eda640734f313cda613d0ec7ef8fac69902bf2001"
+"include/mujoco/mujoco.h" = "c9db7d87175132f3fceea46129460b49d2f5b0545be876715937d42df37cdd5c"
+"src/xml/mjcf.schema" = "adee4fb423d1bab4e1a02758a4a4d17491a1b94d7bda96522d3d686280349f0a"

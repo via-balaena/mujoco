@@ -1,0 +1,17 @@
+//! Pure-Rust MuJoCo 4.1+ `MjSpec` model compiler and MJCF / URDF / MJB / MJZ loaders (`src/user/` and `src/xml/`).
+
+pub use mujoco_engine as engine;
+pub use mujoco_types as types;
+
+/// Supported model source formats recognized by `mujoco-compile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFormat {
+    /// Native MuJoCo XML (`<mujoco>`).
+    Mjcf,
+    /// Unified Robot Description Format (`<robot>`).
+    Urdf,
+    /// Binary compiled `mjModel` buffer (`.mjb`).
+    Mjb,
+    /// Zipped MuJoCo archive (`.mjz`).
+    Mjz,
+}

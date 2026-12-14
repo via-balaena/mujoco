@@ -1,0 +1,18 @@
+[package]
+name = "mujoco-types"
+description = "Core types, precision aliases, flags, safe dual-ended Arena, and plugin/callback traits for pure-Rust MuJoCo 4.1+."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Matches MuJoCo's `mjUSESINGLE` (`mjtNum` = `f32` instead of `f64`).
+single-precision = []
+# Opt-in non-MuJoCo extensions (degree-10 joint polycoef, distance equality, ImplicitSpringDamper, ASCII STL/PLY, energy_initial).
+extensions = []
+
+[lints]
+workspace = true

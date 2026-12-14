@@ -21,6 +21,7 @@ build_cmake/
 build_host/
 build_wasm/
 build_simulate/
+rust/target/
 python/dist/
 python/mujoco/include/
 python/mujoco/studio/assets/

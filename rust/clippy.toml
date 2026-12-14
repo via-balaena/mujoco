@@ -1,0 +1,2 @@
+# Proper nouns that use internal capitalization so `clippy::doc_markdown` does not treat them as unquoted Rust types.
+doc-valid-idents = ["MuJoCo", "DeepMind", "Qhull", "QuickHull", "OpenGL", "GitHub", ".."]

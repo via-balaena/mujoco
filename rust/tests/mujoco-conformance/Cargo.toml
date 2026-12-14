@@ -1,0 +1,16 @@
+[package]
+name = "mujoco-conformance"
+description = "Differential conformance test suite and divergence registry comparing pure-Rust MuJoCo against the in-tree 4.1+ C oracle."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mujoco = { workspace = true }
+mujoco-types = { workspace = true }
+mujoco-sys-oracle = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "mujoco-compile"
+description = "Pure-Rust MuJoCo 4.1+ MjSpec builder, model compiler, VFS, MJCF XML reader/writer, URDF importer, and MJB/MJZ I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mujoco-types = { workspace = true }
+mujoco-engine = { workspace = true }
+mujoco-qhull = { workspace = true, optional = true }
+
+[features]
+default = ["qhull"]
+qhull = ["dep:mujoco-qhull", "mujoco-qhull/qhull-parity"]
+pure-apache-hull = ["dep:mujoco-qhull", "mujoco-qhull/pure-apache-hull"]
+single-precision = ["mujoco-types/single-precision", "mujoco-engine/single-precision"]
+extensions = ["mujoco-types/extensions", "mujoco-engine/extensions"]
+
+[lints]
+workspace = true

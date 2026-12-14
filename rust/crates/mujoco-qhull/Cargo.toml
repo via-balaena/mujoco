@@ -1,0 +1,16 @@
+[package]
+name = "mujoco-qhull"
+description = "Isolated convex-hull graph construction crate for pure-Rust MuJoCo 4.1+ (Qhull parity + optional pure-Apache fallback)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Qhull AND Apache-2.0 AND BSD-3-Clause"
+repository.workspace = true
+
+[features]
+default = ["qhull-parity"]
+qhull-parity = []
+pure-apache-hull = []
+
+[lints]
+workspace = true
