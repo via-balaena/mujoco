@@ -27,6 +27,7 @@ use mujoco_types::{
 
 use crate::compile::tree::CompiledTree;
 use crate::defaults::SpecError;
+use crate::flex::CompiledFlexes;
 use crate::spec::{Limited, MjSpec, is_defined, norm_vec};
 
 /// Maximum history buffer samples (`kMaxHistorySamples = 1 << 24`).
@@ -259,11 +260,15 @@ fn check_auto_limited(
     Ok(())
 }
 
-/// Compile all non-tree objects against a compiled kinematic tree.
+/// Compile all non-tree objects against a compiled kinematic tree and flex table.
 ///
 /// # Errors
 /// Returns [`SpecError`] on unresolved names, invalid parameters, or unsupported configurations.
-pub fn compile_objects(spec: &MjSpec, tree: &CompiledTree) -> Result<CompiledObjects, SpecError> {
+pub(crate) fn compile_objects(
+    spec: &MjSpec,
+    tree: &CompiledTree,
+    flexes: &CompiledFlexes,
+) -> Result<CompiledObjects, SpecError> {
     let mut out = CompiledObjects::default();
 
     // Reject blank explicit plugins cleanly (`D-FLEXCOMP-PLUGIN`).
@@ -713,13 +718,7 @@ pub fn compile_objects(spec: &MjSpec, tree: &CompiledTree) -> Result<CompiledObj
     }
 
     // 4. Equalities.
-    let flex_map: HashMap<&str, usize> = spec
-        .flexes
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.name.is_empty())
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
+    let flex_map = &flexes.flex_map;
     for (ei, eq) in spec.equalities.iter().enumerate() {
         let objtype = match eq.kind {
             EqualityType::Connect | EqualityType::Weld => match eq.objtype {
@@ -786,6 +785,56 @@ pub fn compile_objects(spec: &MjSpec, tree: &CompiledTree) -> Result<CompiledObj
                 return Err(SpecError::new(
                     "only HINGE and SLIDE joint allowed in equality constraint",
                 ));
+            }
+        }
+        if matches!(eq.kind, EqualityType::Flex | EqualityType::FlexStrain) {
+            let flex = &flexes.flexes[obj1id as usize];
+            if flex.rigid {
+                return Err(SpecError::new(format!(
+                    "rigid flex '{}' in equality constraint {ei}",
+                    eq.name1
+                )));
+            }
+            if flex.dim > 1 && flex.elastic2d != 1 && flex.young > 0.0 {
+                return Err(SpecError::new(
+                    "flex constraints and elasticity (young) cannot both be present",
+                ));
+            }
+            if flex.edgestiffness != 0.0 {
+                return Err(SpecError::new(
+                    "flex constraints and edge stiffness cannot both be present",
+                ));
+            }
+            if eq.kind == EqualityType::FlexStrain {
+                if !flex.interpolated {
+                    return Err(SpecError::new(format!(
+                        "flex strain equality requires an interpolated flex '{}'",
+                        eq.name1
+                    )));
+                }
+                if flex.elastic2d != 0 {
+                    return Err(SpecError::new(format!(
+                        "flex strain equality is not supported for interpolated shell flex '{}'; use elastic2d='both' instead",
+                        eq.name1
+                    )));
+                }
+                let cx = flex.cellcount[0];
+                let cy = flex.cellcount[1];
+                let cz = flex.cellcount[2];
+                let d0 = eq.data[0] as i32;
+                let d1 = eq.data[1] as i32;
+                let d2 = eq.data[2] as i32;
+                if d1 == -1 || d2 == -1 {
+                    return Err(SpecError::new(format!(
+                        "shell flex strain equality on volumetric flex '{}' (elastic2d == 0)",
+                        eq.name1
+                    )));
+                }
+                if d0 < 0 || d0 >= cx || d1 < 0 || d1 >= cy || d2 < 0 || d2 >= cz {
+                    return Err(SpecError::new(format!(
+                        "flex strain cell index out of range in equality constraint {ei}"
+                    )));
+                }
             }
         }
 
@@ -1407,7 +1456,7 @@ pub fn compile_objects(spec: &MjSpec, tree: &CompiledTree) -> Result<CompiledObj
             if ot == ObjType::Unknown || name.is_empty() {
                 return Ok(-1);
             }
-            lookup_object_id(ot, name, tree, &out, &flex_map).ok_or_else(|| {
+            lookup_object_id(ot, name, tree, &out, flex_map).ok_or_else(|| {
                 SpecError::new(format!(
                     "unknown object '{name}' (type {ot:?}) in sensor '{}'",
                     s.name
@@ -1764,7 +1813,7 @@ pub fn compile_objects(spec: &MjSpec, tree: &CompiledTree) -> Result<CompiledObj
         let mut objid = Vec::with_capacity(n);
         let mut objprm = Vec::with_capacity(n);
         for i in 0..n {
-            let id = lookup_object_id(tup.objtype[i], &tup.objname[i], tree, &out, &flex_map)
+            let id = lookup_object_id(tup.objtype[i], &tup.objname[i], tree, &out, flex_map)
                 .ok_or_else(|| {
                     SpecError::new(format!(
                         "unknown tuple element '{}' in tuple '{}'",
@@ -1791,7 +1840,7 @@ fn lookup_object_id(
     name: &str,
     tree: &CompiledTree,
     objs: &CompiledObjects,
-    flex_map: &HashMap<&str, usize>,
+    flex_map: &HashMap<String, usize>,
 ) -> Option<i32> {
     let idx = match objtype {
         ObjType::Body | ObjType::XBody => tree.body_map.get(name).copied(),

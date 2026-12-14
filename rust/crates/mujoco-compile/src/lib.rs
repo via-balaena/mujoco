@@ -3,6 +3,7 @@
 pub mod asset;
 pub mod compile;
 pub mod defaults;
+pub mod flex;
 pub mod mesh;
 pub mod spec;
 pub mod vfs;
@@ -10,6 +11,7 @@ pub mod zlib_png;
 
 pub use compile::{CompileOutput, compile_spec, compile_spec_with_warnings};
 pub use defaults::{DefaultClass, DefaultTree, SpecError};
+pub use flex::{FlexcompDof, FlexcompSpec, FlexcompType, make_flexcomp};
 pub use mujoco_engine as engine;
 pub use mujoco_engine::setconst::{
     SCGROUP_ALL, SCGROUP_FIXED, SCGROUP_INERT0, SCGROUP_KIN0, SCGROUP_SPRING, set_compiled_const,

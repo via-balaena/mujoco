@@ -5,8 +5,8 @@
 pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
 pub use mujoco_compile::{
-    CompileOutput, DefaultClass, DefaultTree, MjSpec, SpecError, compile_spec,
-    compile_spec_with_warnings,
+    CompileOutput, DefaultClass, DefaultTree, FlexcompDof, FlexcompSpec, FlexcompType, MjSpec,
+    SpecError, compile_spec, compile_spec_with_warnings, make_flexcomp,
 };
 pub use mujoco_engine as engine;
 pub use mujoco_engine::derivative::{

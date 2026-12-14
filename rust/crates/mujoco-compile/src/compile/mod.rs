@@ -20,6 +20,8 @@
 pub(crate) mod objects;
 pub(crate) mod tree;
 
+use std::collections::HashSet;
+
 use mujoco_engine::core_util::{body_lca, merge_chain, wrap_body_id};
 use mujoco_engine::lengthrange::set_length_range;
 use mujoco_engine::setconst::set_compiled_const;
@@ -34,6 +36,7 @@ use mujoco_types::{
 };
 
 use crate::defaults::{SpecError, check_tree_depth, discard_visual, fuse_static};
+use crate::flex::{CompiledFlexes, K_NUM_EDGES, compile_flexes};
 use crate::spec::{KeySpec, MjSpec, USER_EPS, is_defined, norm_vec};
 use crate::vfs::MjVfs;
 
@@ -183,11 +186,13 @@ pub fn compile_spec_with_warnings(
         work.keys.push(KeySpec::default());
     }
 
-    // Compile tree & assets, then non-tree objects.
+    // Compile tree & assets, flexes, then non-tree objects.
     let mut tree = compile_tree(&work, vfs, true)?;
-    let objs = objects::compile_objects(&work, &tree)?;
+    let flexes = compile_flexes(&work, &tree)?;
+    let objs = objects::compile_objects(&work, &tree, &flexes)?;
     let mut warnings = Vec::new();
     warnings.extend(tree.warnings.iter().cloned());
+    warnings.extend(flexes.warnings.iter().cloned());
     warnings.extend(objs.warnings.iter().cloned());
 
     // Compute sizes.
@@ -197,6 +202,7 @@ pub fn compile_spec_with_warnings(
     let nsite = tree.sites.len();
     let ncam = tree.cameras.len();
     let nlight = tree.lights.len();
+    let nflex = flexes.flexes.len();
     let nmesh = tree.assets.meshes.len();
     let nskin = tree.assets.skins.len();
     let nhfield = tree.assets.hfields.len();
@@ -248,6 +254,7 @@ pub fn compile_spec_with_warnings(
     }
 
     let mut nbvhstatic = 0_usize;
+    let mut nbvhdynamic = 0_usize;
     let mut noct = 0_usize;
     for b in &tree.bodies {
         nbvhstatic += b.bvh.nbvh;
@@ -256,7 +263,89 @@ pub fn compile_spec_with_warnings(
         nbvhstatic += m.bvh.nbvh;
         noct += m.octree.noct;
     }
-    let nbvh = nbvhstatic;
+    for f in &flexes.flexes {
+        nbvhdynamic += f.bvh.nbvh;
+    }
+    let nbvh = nbvhstatic + nbvhdynamic;
+
+    // Flex sizes (`user_model.cc:2329-2381`).
+    let mut nflexnode = 0_usize;
+    let mut nflexvert = 0_usize;
+    let mut nflexedge = 0_usize;
+    let mut nflexelem = 0_usize;
+    let mut nflexelemdata = 0_usize;
+    let mut nflexelemedge = 0_usize;
+    let mut nflexshelldata = 0_usize;
+    let mut nflexcell = 0_usize;
+    let mut nflexcagevert = 0_usize;
+    let mut nflextexcoord = 0_usize;
+    let mut nflexstiffness = 0_usize;
+    let mut nflexbending = 0_usize;
+    let mut n_jfe = 0_usize;
+    for f in &flexes.flexes {
+        nflexnode += f.nnode;
+        nflexvert += f.nvert;
+        nflexedge += f.nedge;
+        nflexelem += f.nelem;
+        nflexelemdata += f.nelem * (f.dim as usize + 1);
+        nflexelemedge += f.nelem * K_NUM_EDGES[(f.dim - 1) as usize];
+        nflexshelldata += f.shell.len();
+        nflexcell += f.num_cells();
+        if f.interpolated && f.elastic2d != 0 {
+            nflexcagevert += f.nvert;
+        }
+        if !f.texcoord.is_empty() {
+            nflextexcoord += f.texcoord.len() / 2;
+        }
+        nflexstiffness += f.stiffness.len();
+        nflexbending += f.bending.len();
+        if f.interpolated || f.rigid {
+            continue;
+        }
+        for &(u, v) in &f.edge {
+            let mut b1 = Some(f.vertbodyid[u as usize] as usize);
+            let mut b2 = Some(f.vertbodyid[v as usize] as usize);
+            let mut bodies_in_jac: HashSet<usize> = HashSet::new();
+            while b1.is_some() || b2.is_some() {
+                if let Some(id1) = b1 {
+                    bodies_in_jac.insert(id1);
+                    b1 = if id1 == 0 {
+                        None
+                    } else {
+                        Some(tree.bodies[id1].parentid)
+                    };
+                }
+                if let Some(id2) = b2 {
+                    bodies_in_jac.insert(id2);
+                    b2 = if id2 == 0 {
+                        None
+                    } else {
+                        Some(tree.bodies[id2].parentid)
+                    };
+                }
+            }
+            for bid in bodies_in_jac {
+                n_jfe += tree.bodies[bid].dofnum;
+            }
+        }
+    }
+
+    let mut nefm_c_vert = 0_usize;
+    for f in &flexes.flexes {
+        if f.rigid {
+            continue;
+        }
+        if f.interpolated {
+            if f.elastic2d != 0 {
+                nefm_c_vert += f.nnode;
+            }
+            continue;
+        }
+        if (f.dim == 1 && !f.bending.is_empty()) || f.dim >= 2 {
+            nefm_c_vert += f.nvert;
+        }
+    }
+    nefm_c_vert = nefm_c_vert.min(nv / 3);
 
     // Mesh sizes.
     let mut nmeshvert = 0_usize;
@@ -361,6 +450,9 @@ pub fn compile_spec_with_warnings(
             nplastic += 2;
         }
     }
+    for f in &flexes.flexes {
+        nplastic += f.plastic_num();
+    }
 
     let nnumericdata: usize = objs.numerics.iter().map(|n| n.data.len()).sum();
     let ntextdata: usize = objs.texts.iter().map(|t| t.data.len() + 1).sum();
@@ -398,6 +490,9 @@ pub fn compile_spec_with_warnings(
     }
     for l in &tree.lights {
         nnames += l.name.len() + 1;
+    }
+    for f in &flexes.flexes {
+        nnames += f.name.len() + 1;
     }
     for name in &tree.assets.mesh_names {
         nnames += name.len() + 1;
@@ -495,7 +590,7 @@ pub fn compile_spec_with_warnings(
         nbody: nbody as MjSize,
         nbvh: nbvh as MjSize,
         nbvhstatic: nbvhstatic as MjSize,
-        nbvhdynamic: 0,
+        nbvhdynamic: nbvhdynamic as MjSize,
         noct: noct as MjSize,
         njnt: njnt as MjSize,
         ntree: ntree as MjSize,
@@ -503,6 +598,19 @@ pub fn compile_spec_with_warnings(
         nsite: nsite as MjSize,
         ncam: ncam as MjSize,
         nlight: nlight as MjSize,
+        nflex: nflex as MjSize,
+        nflexnode: nflexnode as MjSize,
+        nflexvert: nflexvert as MjSize,
+        nflexedge: nflexedge as MjSize,
+        nflexelem: nflexelem as MjSize,
+        nflexelemdata: nflexelemdata as MjSize,
+        nflexstiffness: nflexstiffness as MjSize,
+        nflexbending: nflexbending as MjSize,
+        nflexelemedge: nflexelemedge as MjSize,
+        nflexshelldata: nflexshelldata as MjSize,
+        nflexcell: nflexcell as MjSize,
+        nflexcagevert: nflexcagevert as MjSize,
+        nflextexcoord: nflextexcoord as MjSize,
         nmesh: nmesh as MjSize,
         nmeshvert: nmeshvert as MjSize,
         nmeshnormal: nmeshnormal as MjSize,
@@ -553,7 +661,9 @@ pub fn compile_spec_with_warnings(
         nB: n_b as MjSize,
         nC: n_c as MjSize,
         nD: n_d as MjSize,
+        nefmCvert: nefm_c_vert as MjSize,
         nJten: n_jten as MjSize,
+        nJfe: n_jfe as MjSize,
         nemax: MjSize::from(nemax),
         njmax: MjSize::from(work.njmax),
         nconmax: MjSize::from(work.nconmax),
@@ -579,12 +689,20 @@ pub fn compile_spec_with_warnings(
     m.vis = work.visual;
 
     // Copy names, hash map, and paths.
-    copy_names(&mut m, &work, &tree, &objs)?;
+    copy_names(&mut m, &work, &tree, &flexes, &objs)?;
     copy_paths(&mut m, &work, &tree);
 
     // Copy kinematic tree & objects.
     let body_bvh_end = copy_tree(&mut m, &tree)?;
-    copy_objects(&mut m, &work, &tree, &objs, body_bvh_end)?;
+    copy_objects(
+        &mut m,
+        &work,
+        &tree,
+        &flexes,
+        &objs,
+        body_bvh_end,
+        &mut warnings,
+    )?;
 
     // Finalize simple bodies/dofs and verify nC.
     finalize_simple(&mut m)?;
@@ -908,6 +1026,7 @@ fn copy_names(
     m: &mut MjModel,
     spec: &MjSpec,
     tree: &CompiledTree,
+    flexes: &CompiledFlexes,
     objs: &CompiledObjects,
 ) -> Result<(), SpecError> {
     m.names_map.fill(-1);
@@ -963,7 +1082,11 @@ fn copy_names(
         tree.lights.len(),
         name_lightadr
     );
-    copy_cat!(core::iter::empty::<&str>(), 0, name_flexadr);
+    copy_cat!(
+        flexes.flexes.iter().map(|x| x.name.as_str()),
+        flexes.flexes.len(),
+        name_flexadr
+    );
     copy_cat!(
         tree.assets.mesh_names.iter().map(String::as_str),
         tree.assets.mesh_names.len(),
@@ -1411,8 +1534,10 @@ fn copy_objects(
     m: &mut MjModel,
     spec: &MjSpec,
     tree: &CompiledTree,
+    flexes: &CompiledFlexes,
     objs: &CompiledObjects,
     mut bvh_adr: usize,
+    warnings: &mut Vec<String>,
 ) -> Result<(), SpecError> {
     // 1. Meshes.
     let mut oct_adr = 0_usize;
@@ -1542,6 +1667,295 @@ fn copy_objects(
         hullvert_adr += pme.hull_blocks.nhullvert;
         bvh_adr += nbvh;
         oct_adr += noct_nodes;
+    }
+
+    // 1b. Flexes (`user_model.cc:3530-3803`).
+    {
+        let mut f_vert_adr = 0_usize;
+        let mut f_node_adr = 0_usize;
+        let mut f_edge_adr = 0_usize;
+        let mut f_elem_adr = 0_usize;
+        let mut f_elemdata_adr = 0_usize;
+        let mut f_elemedge_adr = 0_usize;
+        let mut f_shelldata_adr = 0_usize;
+        let mut f_cell_adr = 0_usize;
+        let mut f_cagevert_adr = 0_usize;
+        let mut f_texcoord_adr = 0_usize;
+        let mut f_stiffness_adr = 0_usize;
+        let mut f_bending_adr = 0_usize;
+        let mut flex_padr: i32 = tree
+            .joints
+            .iter()
+            .filter(|j| j.springyield > 0.0)
+            .map(|j| j.kind.nq() as i32)
+            .sum();
+        for ten in &objs.tendons {
+            if ten.springyield > 0.0 {
+                flex_padr += 2;
+            }
+        }
+
+        for (i, pfl) in flexes.flexes.iter().enumerate() {
+            m.flex_contype[i] = pfl.contype;
+            m.flex_conaffinity[i] = pfl.conaffinity;
+            m.flex_condim[i] = pfl.condim;
+            m.flex_matid[f_elem_adr..f_elem_adr + pfl.nelem].copy_from_slice(&pfl.elemmatid);
+            m.flex_group[i] = pfl.group;
+            m.flex_priority[i] = pfl.priority;
+            m.flex_solref[MJ_NREF * i..MJ_NREF * (i + 1)].copy_from_slice(&pfl.solref);
+            m.flex_solimp[MJ_NIMP * i..MJ_NIMP * (i + 1)].copy_from_slice(&pfl.solimp);
+            m.flex_radius[i] = f64_to_real(pfl.radius);
+            for k in 0..3 {
+                m.flex_size[3 * i + k] = f64_to_real(pfl.size[k]);
+                m.flex_friction[3 * i + k] = f64_to_real(pfl.friction[k]);
+            }
+            m.flex_margin[i] = f64_to_real(pfl.margin);
+            m.flex_gap[i] = f64_to_real(pfl.gap);
+            m.flex_rgba[4 * i..4 * (i + 1)].copy_from_slice(&pfl.rgba);
+
+            // Elasticity & plasticity.
+            if pfl.stiffness.is_empty() {
+                m.flex_stiffnessadr[i] = -1;
+            } else {
+                m.flex_stiffnessadr[i] = f_stiffness_adr as i32;
+                for (k, &v) in pfl.stiffness.iter().enumerate() {
+                    m.flex_stiffness[f_stiffness_adr + k] = f64_to_real(v);
+                }
+            }
+            if pfl.bending.is_empty() {
+                m.flex_bendingadr[i] = -1;
+            } else {
+                m.flex_bendingadr[i] = f_bending_adr as i32;
+                for (k, &v) in pfl.bending.iter().enumerate() {
+                    m.flex_bending[f_bending_adr + k] = f64_to_real(v);
+                }
+            }
+            m.flex_damping[i] = f64_to_real(pfl.damping);
+            m.flex_yield[2 * i] = f64_to_real(pfl.stressyield[0]);
+            m.flex_yield[2 * i + 1] = f64_to_real(pfl.stressyield[1]);
+            let flex_pnum = pfl.plastic_num();
+            m.flex_plasticadr[i] = if flex_pnum > 0 { flex_padr } else { -1 };
+            m.flex_plasticmode[i] = if flex_pnum > 0 { pfl.plastic_mode() } else { 0 };
+            flex_padr += flex_pnum as i32;
+
+            // Mesh-like fields.
+            m.flex_dim[i] = pfl.dim;
+            m.flex_vertadr[i] = f_vert_adr as i32;
+            m.flex_vertnum[i] = pfl.nvert as i32;
+            m.flex_nodeadr[i] = f_node_adr as i32;
+            m.flex_nodenum[i] = pfl.nnode as i32;
+            m.flex_edgeadr[i] = f_edge_adr as i32;
+            m.flex_edgenum[i] = pfl.nedge as i32;
+            m.flex_elemadr[i] = f_elem_adr as i32;
+            m.flex_elemdataadr[i] = f_elemdata_adr as i32;
+            m.flex_elemedgeadr[i] = f_elemedge_adr as i32;
+            let shellnum = pfl.shell.len() / (pfl.dim as usize);
+            m.flex_shellnum[i] = shellnum as i32;
+            m.flex_shelldataadr[i] = if shellnum > 0 {
+                f_shelldata_adr as i32
+            } else {
+                -1
+            };
+            if pfl.texcoord.is_empty() {
+                m.flex_texcoordadr[i] = -1;
+                m.flex_elemtexcoord[f_elemdata_adr..f_elemdata_adr + pfl.elem.len()]
+                    .copy_from_slice(&pfl.elem);
+            } else {
+                m.flex_texcoordadr[i] = f_texcoord_adr as i32;
+                m.flex_texcoord[2 * f_texcoord_adr..2 * f_texcoord_adr + pfl.texcoord.len()]
+                    .copy_from_slice(&pfl.texcoord);
+                m.flex_elemtexcoord[f_elemdata_adr..f_elemdata_adr + pfl.elemtexcoord.len()]
+                    .copy_from_slice(&pfl.elemtexcoord);
+            }
+            m.flex_elemnum[i] = pfl.nelem as i32;
+            m.flex_elem[f_elemdata_adr..f_elemdata_adr + pfl.elem.len()].copy_from_slice(&pfl.elem);
+            m.flex_elemedge[f_elemedge_adr..f_elemedge_adr + pfl.edgeidx.len()]
+                .copy_from_slice(&pfl.edgeidx);
+            m.flex_elemlayer[f_elem_adr..f_elem_adr + pfl.nelem].copy_from_slice(&pfl.elemlayer);
+            if shellnum > 0 {
+                m.flex_shell[f_shelldata_adr..f_shelldata_adr + pfl.shell.len()]
+                    .copy_from_slice(&pfl.shell);
+            }
+            m.flex_edgestiffness[i] = f64_to_real(pfl.edgestiffness);
+            m.flex_edgedamping[i] = f64_to_real(pfl.edgedamping);
+            m.flex_rigid[i] = pfl.rigid;
+            m.flex_centered[i] = pfl.centered;
+            m.flex_flatskin[i] = pfl.flatskin;
+            m.flex_selfcollide[i] = pfl.selfcollide as i32;
+            m.flex_activelayers[i] = pfl.activelayers;
+            m.flex_passive[i] = pfl.passive;
+            m.flex_adhesion[i] = f64_to_real(pfl.adhesion);
+            m.flex_adhesionside[i] = pfl.adhesionside;
+            let nbvh = pfl.bvh.nbvh;
+            m.flex_bvhnum[i] = nbvh as i32;
+            m.flex_bvhadr[i] = if nbvh > 0 { bvh_adr as i32 } else { -1 };
+
+            // Equality constraint referencing this flex.
+            m.flex_edgeequality[i] = 0;
+            for eq in &spec.equalities {
+                if eq.name1 == pfl.name {
+                    if eq.kind == EqualityType::Flex {
+                        m.flex_edgeequality[i] = 1;
+                        break;
+                    }
+                    if eq.kind == EqualityType::FlexStrain {
+                        m.flex_edgeequality[i] = 3;
+                        break;
+                    }
+                }
+            }
+            if !pfl.rigid
+                && m.flex_edgeequality[i] == 0
+                && pfl.edgestiffness == 0.0
+                && pfl.edgedamping == 0.0
+                && pfl.damping == 0.0
+                && pfl.bending.is_empty()
+            {
+                warnings.push(format!(
+                    "flex '{}' is not rigid and has no equality constraints or passive forces",
+                    pfl.name
+                ));
+            }
+
+            // Copy dynamic flex BVH topology (`copy_aabb = false`: dynamic AABBs live in MjData).
+            if nbvh > 0 {
+                m.bvh_child[2 * bvh_adr..2 * (bvh_adr + nbvh)].copy_from_slice(&pfl.bvh.child);
+                m.bvh_depth[bvh_adr..bvh_adr + nbvh].copy_from_slice(&pfl.bvh.depth);
+                m.bvh_nodeid[bvh_adr..bvh_adr + nbvh].copy_from_slice(&pfl.bvh.nodeid);
+            }
+
+            // `flex_vert` and `flex_node`.
+            if pfl.centered && !pfl.interpolated {
+                m.flex_vert[3 * f_vert_adr..3 * (f_vert_adr + pfl.nvert)].fill(0.0 as Real);
+            } else {
+                for k in 0..3 * pfl.nvert {
+                    m.flex_vert[3 * f_vert_adr + k] = f64_to_real(pfl.vert[k]);
+                }
+            }
+            if pfl.centered && pfl.interpolated {
+                m.flex_node[3 * f_node_adr..3 * (f_node_adr + pfl.nnode)].fill(0.0 as Real);
+            } else if pfl.interpolated {
+                for k in 0..3 * pfl.nnode {
+                    m.flex_node[3 * f_node_adr + k] = f64_to_real(pfl.node[k]);
+                }
+            }
+
+            // `flex_vert0` and `flex_vertcell`.
+            for k in 0..3 * pfl.nvert {
+                m.flex_vert0[3 * f_vert_adr + k] = f64_to_real(pfl.vert0[k]);
+            }
+            m.flex_vertcell[f_vert_adr..f_vert_adr + pfl.nvert].copy_from_slice(&pfl.vertcell);
+
+            // `flex_cellempty` and `flex_cagediag`.
+            let ncell = pfl.num_cells();
+            m.flex_celladr[i] = if ncell > 0 { f_cell_adr as i32 } else { -1 };
+            if pfl.interpolated && pfl.elastic2d != 0 {
+                let has_diag = pfl.cage_diag.len() == ncell;
+                for k in 0..ncell {
+                    m.flex_cellempty[f_cell_adr + k] = false;
+                    m.flex_cagediag[f_cell_adr + k] = has_diag && pfl.cage_diag[k];
+                }
+            } else {
+                let has_empty = pfl.cell_empty.len() == ncell;
+                for k in 0..ncell {
+                    m.flex_cellempty[f_cell_adr + k] = has_empty && pfl.cell_empty[k];
+                    m.flex_cagediag[f_cell_adr + k] = false;
+                }
+            }
+            f_cell_adr += ncell;
+
+            // Shell cage vertex binding.
+            if pfl.interpolated && pfl.elastic2d != 0 {
+                m.flex_cagevertadr[i] = if pfl.nvert > 0 {
+                    f_cagevert_adr as i32
+                } else {
+                    -1
+                };
+                if pfl.nvert > 0 {
+                    m.flex_vertnode[4 * f_cagevert_adr..4 * (f_cagevert_adr + pfl.nvert)]
+                        .copy_from_slice(&pfl.vertnode);
+                    for k in 0..4 * pfl.nvert {
+                        m.flex_vertweight[4 * f_cagevert_adr + k] = f64_to_real(pfl.vertweight[k]);
+                    }
+                }
+                f_cagevert_adr += pfl.nvert;
+            } else {
+                m.flex_cagevertadr[i] = -1;
+            }
+
+            // `flex_node0`.
+            for k in 0..3 * pfl.nnode {
+                m.flex_node0[3 * f_node_adr + k] = f64_to_real(pfl.node0[k]);
+            }
+
+            // `flex_vertbodyid` and `flex_nodebodyid`.
+            if pfl.rigid {
+                m.flex_vertbodyid[f_vert_adr..f_vert_adr + pfl.nvert].fill(pfl.vertbodyid[0]);
+                if pfl.nnode > 0 {
+                    m.flex_nodebodyid[f_node_adr..f_node_adr + pfl.nnode].fill(pfl.nodebodyid[0]);
+                }
+            } else {
+                m.flex_vertbodyid[f_vert_adr..f_vert_adr + pfl.nvert]
+                    .copy_from_slice(&pfl.vertbodyid);
+                if pfl.nnode > 0 {
+                    m.flex_nodebodyid[f_node_adr..f_node_adr + pfl.nnode]
+                        .copy_from_slice(&pfl.nodebodyid);
+                }
+            }
+
+            // `flex_interp`: positive = volumetric, negative = shell cage.
+            m.flex_interp[i] = if pfl.elastic2d != 0 {
+                -pfl.order
+            } else {
+                pfl.order
+            };
+
+            if m.flex_passive[i] != 0 && (m.flex_rigid[i] || m.flex_dim[i] < 2) {
+                warnings.push(format!(
+                    "flex '{}' has passive contact, which is not supported for rigid or 1D flexes: attribute ignored",
+                    pfl.name
+                ));
+            }
+
+            m.flex_cellnum[3 * i] = pfl.cellcount[0];
+            m.flex_cellnum[3 * i + 1] = pfl.cellcount[1];
+            m.flex_cellnum[3 * i + 2] = pfl.cellcount[2];
+
+            // Edges, flaps, and `flexedge_rigid`.
+            for k in 0..pfl.nedge {
+                let (e0, e1) = pfl.edge[k];
+                m.flex_edge[2 * (f_edge_adr + k)] = e0;
+                m.flex_edge[2 * (f_edge_adr + k) + 1] = e1;
+                if pfl.dim == 2 && !pfl.flaps.is_empty() {
+                    m.flex_edgeflap[2 * (f_edge_adr + k)] = pfl.flaps[k].vertices[2];
+                    m.flex_edgeflap[2 * (f_edge_adr + k) + 1] = pfl.flaps[k].vertices[3];
+                } else {
+                    m.flex_edgeflap[2 * (f_edge_adr + k)] = -1;
+                    m.flex_edgeflap[2 * (f_edge_adr + k) + 1] = -1;
+                }
+                m.flexedge_rigid[f_edge_adr + k] = if pfl.rigid {
+                    true
+                } else if !pfl.interpolated {
+                    let b1 = pfl.vertbodyid[e0 as usize] as usize;
+                    let b2 = pfl.vertbodyid[e1 as usize] as usize;
+                    tree.bodies[b1].weldid == tree.bodies[b2].weldid
+                } else {
+                    false
+                };
+            }
+
+            f_vert_adr += pfl.nvert;
+            f_node_adr += pfl.nnode;
+            f_edge_adr += pfl.nedge;
+            f_elem_adr += pfl.nelem;
+            f_elemdata_adr += (pfl.dim as usize + 1) * pfl.nelem;
+            f_elemedge_adr += K_NUM_EDGES[(pfl.dim - 1) as usize] * pfl.nelem;
+            f_shelldata_adr += pfl.shell.len();
+            f_texcoord_adr += pfl.texcoord.len() / 2;
+            bvh_adr += nbvh;
+            f_stiffness_adr += pfl.stiffness.len();
+            f_bending_adr += pfl.bending.len();
+        }
     }
 
     // 2. Skins.

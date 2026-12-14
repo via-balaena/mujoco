@@ -719,20 +719,32 @@ pub fn compile_tree(
                 vfs,
             )?;
             let ext = FilePath::new(&rpath).ext_lower();
-            let raw = match ext.as_str() {
-                ".stl" => decode_stl(&bytes),
-                ".obj" => decode_obj(&bytes),
-                ".msh" => decode_msh(&bytes),
-                #[cfg(feature = "extensions")]
-                ".ply" => crate::mesh::decode_ply(&bytes),
-                _ => {
-                    return Err(SpecError::new(format!(
-                        "unsupported mesh extension '{ext}' for '{}'",
-                        assets.mesh_names[mi]
-                    )));
+            let raw = if m.content_type == "model/vnd.gmsh"
+                || ext == ".gmsh"
+                || (ext == ".msh" && crate::flex::is_gmsh_bytes(&bytes))
+            {
+                let g = crate::flex::decode_gmsh(&bytes)?;
+                RawMeshData {
+                    vert: g.surface_verts,
+                    face: g.surface_faces,
+                    ..RawMeshData::default()
                 }
-            }
-            .map_err(|e| SpecError::new(format!("mesh '{}': {e}", assets.mesh_names[mi])))?;
+            } else {
+                match ext.as_str() {
+                    ".stl" => decode_stl(&bytes),
+                    ".obj" => decode_obj(&bytes),
+                    ".msh" => decode_msh(&bytes),
+                    #[cfg(feature = "extensions")]
+                    ".ply" => crate::mesh::decode_ply(&bytes),
+                    _ => {
+                        return Err(SpecError::new(format!(
+                            "unsupported mesh extension '{ext}' for '{}'",
+                            assets.mesh_names[mi]
+                        )));
+                    }
+                }
+                .map_err(|e| SpecError::new(format!("mesh '{}': {e}", assets.mesh_names[mi])))?
+            };
             (raw, rpath)
         } else {
             (
