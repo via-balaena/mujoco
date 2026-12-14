@@ -175,6 +175,13 @@ macro_rules! c_data_elem_size {
     };
 }
 
+macro_rules! clear_non_contact_arena_field {
+    ($self:ident, contact, $afield:ident) => {};
+    ($self:ident, $atag:ident, $afield:ident) => {
+        $self.$afield.clear();
+    };
+}
+
 macro_rules! define_mjdata_struct {
     (
         ptrs: [ $( $(#[$pdoc:meta])* ($pty:ty, $ptag:ident, $pfield:ident, $pnr:ident, $pnc:expr), )+ ],
@@ -400,6 +407,40 @@ macro_rules! define_mjdata_struct {
                 $(
                     self.$afield.clear();
                 )+
+            }
+
+            /// Clear constraint, island, and effective-metric arena vectors while preserving
+            /// `contact[0..ncon]` (resetting each contact's `efc_address = -1` and rewinding
+            /// `arena.parena` to `ncon * size_of::<MjContact>()`, matching C `mj_clearEfc`).
+            pub fn clear_efc(&mut self) {
+                $(
+                    clear_non_contact_arena_field!(self, $atag, $afield);
+                )+
+                self.ne = 0;
+                self.nf = 0;
+                self.nl = 0;
+                self.nefc = 0;
+                self.nisland = 0;
+                self.nidof = 0;
+                self.nJ = 0;
+                self.nY = 0;
+                self.nA = 0;
+                self.efm_active = 0;
+                self.nefmT = 0;
+                self.nefmA = 0;
+                self.nefmK = 0;
+                self.nefmL = 0;
+                self.nefmdof = 0;
+                self.nefmcon = 0;
+                self.nefmconK = 0;
+
+                let ncon = usize::try_from(self.ncon.max(0)).unwrap_or(0);
+                self.contact.truncate(ncon);
+                for con in &mut self.contact {
+                    con.efc_address = -1;
+                }
+                self.arena
+                    .truncate_arena(ncon.saturating_mul(core::mem::size_of::<MjContact>()));
             }
 
             fn zero_persistent_buffers(&mut self) {

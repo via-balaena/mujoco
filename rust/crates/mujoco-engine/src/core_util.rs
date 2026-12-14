@@ -1746,6 +1746,81 @@ pub fn tri_weights(p: &[Real; 3], a: &[Real; 3], b: &[Real; 3], c: &[Real; 3]) -
     [1.0 - t - u, t, u]
 }
 
+#[inline]
+fn clamp_seg_pair(s: Real, t: Real, s0: Real, s1: Real) -> (Real, Real) {
+    if t < 0.0 {
+        (mju_clip(s0, 0.0, 1.0), 0.0)
+    } else if t > 1.0 {
+        (mju_clip(s1, 0.0, 1.0), 1.0)
+    } else {
+        (s, t)
+    }
+}
+
+/// Closest-point line parameters `w = [s1, t1, s2, t2]` in `[0, 1]` between segment `AB`
+/// (`a + s * (b - a)`) and segment `CD` (`c + t * (d - c)`) (`mjc_segWeights`).
+///
+/// Returns `1` for skew/degenerate segments (populating `w[0..2]`) or `2` for near-parallel
+/// segments (populating both `w[0..2]` and `w[2..4]`).
+pub fn seg_weights(
+    w: &mut [Real; 4],
+    a: &[Real; 3],
+    b: &[Real; 3],
+    c: &[Real; 3],
+    d: &[Real; 3],
+) -> usize {
+    const SIN2: Real = 1e-8;
+
+    let ab = sub3(b, a);
+    let cd = sub3(d, c);
+    let ca = sub3(a, c);
+
+    let dot1 = dot3(&ab, &ab);
+    let dot2 = dot3(&cd, &cd);
+    let dot3_val = dot3(&cd, &ca);
+    let dot4 = dot3(&ab, &ca);
+    let dot5 = dot3(&ab, &cd);
+
+    if dot1 <= MJ_MINVAL && dot2 <= MJ_MINVAL {
+        w[0] = 0.0;
+        w[1] = 0.0;
+        return 1;
+    }
+    if dot1 <= MJ_MINVAL {
+        w[0] = 0.0;
+        w[1] = mju_clip(dot3_val / dot2, 0.0, 1.0);
+        return 1;
+    }
+    if dot2 <= MJ_MINVAL {
+        w[0] = mju_clip(-dot4 / dot1, 0.0, 1.0);
+        w[1] = 0.0;
+        return 1;
+    }
+
+    let s0 = -dot4 / dot1;
+    let s1 = (dot5 - dot4) / dot1;
+
+    let cr = cross(&ab, &cd);
+    let det = dot3(&cr, &cr);
+
+    if det > SIN2 * dot1 * dot2 {
+        let cross_ca = cross(&cd, &ca);
+        let s = mju_clip(dot3(&cr, &cross_ca) / det, 0.0, 1.0);
+        let (ws, wt) = clamp_seg_pair(s, (dot5 * s + dot3_val) / dot2, s0, s1);
+        w[0] = ws;
+        w[1] = wt;
+        return 1;
+    }
+
+    let (ws1, wt1) = clamp_seg_pair(0.0, dot3_val / dot2, s0, s1);
+    let (ws2, wt2) = clamp_seg_pair(1.0, (dot5 + dot3_val) / dot2, s0, s1);
+    w[0] = ws1;
+    w[1] = wt1;
+    w[2] = ws2;
+    w[3] = wt2;
+    2
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn simplex_weights(w: &mut [Real; 4], p: &[Real; 3], x: &[[Real; 3]], n: usize) {
     match n {

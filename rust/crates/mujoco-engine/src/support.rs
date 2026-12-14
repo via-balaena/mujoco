@@ -177,16 +177,7 @@ fn finish_reset_sleep(model: &MjModel, data: &mut MjData) {
         }
         data.qacc_smooth.fill(0.0);
         data.qfrc_smooth.fill(0.0);
-        data.clear_arena();
-        data.nefc = 0;
-        data.ne = 0;
-        data.nf = 0;
-        data.nl = 0;
-        data.nJ = 0;
-        data.nA = 0;
-        data.nY = 0;
-        data.nisland = 0;
-        data.nidof = 0;
+        data.clear_efc();
     }
     crate::sleep::update_sleep(model, data);
 }

@@ -178,6 +178,24 @@ impl Arena {
         self.maxuse_stack = 0;
     }
 
+    /// Rewind the upward persistent arena cursor back to `new_parena` (clamped to `<= self.parena`),
+    /// reclaiming transient candidate buffers while active stack frames remain live (`d->parena = ...`).
+    pub fn truncate_arena(&mut self, new_parena: usize) {
+        if new_parena < self.parena {
+            self.parena = new_parena;
+        }
+    }
+
+    /// Align the upward persistent arena cursor to `alignment` (`alignArena`), returning the aligned offset.
+    ///
+    /// # Errors
+    /// Returns [`ArenaError::InvalidAlignment`] if `alignment` is not a power of two, or
+    /// [`ArenaError::OutOfMemory`] if alignment padding would collide with the scratch stack.
+    pub fn align_arena(&mut self, alignment: usize) -> Result<usize, ArenaError> {
+        let span = self.alloc_arena(0, alignment)?;
+        Ok(span.offset)
+    }
+
     /// Allocate `bytes` with `alignment` from the upward persistent arena.
     ///
     /// # Errors

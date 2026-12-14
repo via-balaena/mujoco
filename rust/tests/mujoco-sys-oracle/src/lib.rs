@@ -50,6 +50,71 @@ impl fmt::Display for OracleError {
 
 impl std::error::Error for OracleError {}
 
+/// C-ABI `mjPreContact` record (`f64` precision) returned by C narrowphase collision routines.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(missing_docs)]
+pub struct CPreContact {
+    pub dist: f64,
+    pub pos: [f64; 3],
+    pub normal: [f64; 3],
+    pub tangent: [f64; 3],
+}
+
+/// C-ABI `mjContact` record (`f64` precision) stored in C `mjData::contact[0..ncon]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct CContact {
+    pub dist: f64,
+    pub pos: [f64; 3],
+    pub frame: [f64; 9],
+    pub includemargin: f64,
+    pub friction: [f64; 5],
+    pub solref: [f64; 2],
+    pub solreffriction: [f64; 2],
+    pub solimp: [f64; 5],
+    pub adhesion: f64,
+    pub surfacevel: [f64; 3],
+    pub mu: f64,
+    pub dim: i32,
+    pub geom1: i32,
+    pub geom2: i32,
+    pub geom: [i32; 2],
+    pub flex: [i32; 2],
+    pub elem: [i32; 2],
+    pub vert: [i32; 2],
+    pub exclude: i32,
+    pub efc_address: i32,
+}
+
+impl Default for CContact {
+    fn default() -> Self {
+        Self {
+            dist: 0.0,
+            pos: [0.0; 3],
+            frame: [0.0; 9],
+            includemargin: 0.0,
+            friction: [0.0; 5],
+            solref: [0.0; 2],
+            solreffriction: [0.0; 2],
+            solimp: [0.0; 5],
+            adhesion: 0.0,
+            surfacevel: [0.0; 3],
+            mu: 0.0,
+            dim: 0,
+            geom1: -1,
+            geom2: -1,
+            geom: [-1; 2],
+            flex: [-1; 2],
+            elem: [-1; 2],
+            vert: [-1; 2],
+            exclude: 0,
+            efc_address: -1,
+        }
+    }
+}
+
 #[cfg(has_c_oracle)]
 pub(crate) mod ffi {
     use std::ffi::{c_char, c_int, c_void};
@@ -198,30 +263,7 @@ pub(crate) mod ffi {
         pub nupdate: c_int,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct mjContact {
-        pub dist: f64,
-        pub pos: [f64; 3],
-        pub frame: [f64; 9],
-        pub includemargin: f64,
-        pub friction: [f64; 5],
-        pub solref: [f64; 2],
-        pub solreffriction: [f64; 2],
-        pub solimp: [f64; 5],
-        pub adhesion: f64,
-        pub surfacevel: [f64; 3],
-        pub mu: f64,
-        pub dim: c_int,
-        pub geom1: c_int,
-        pub geom2: c_int,
-        pub geom: [c_int; 2],
-        pub flex: [c_int; 2],
-        pub elem: [c_int; 2],
-        pub vert: [c_int; 2],
-        pub exclude: c_int,
-        pub efc_address: c_int,
-    }
+    pub use super::{CContact as mjContact, CPreContact as mjPreContact};
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -759,6 +801,280 @@ pub(crate) mod ffi {
             obj_type: c_int,
             i: c_int,
         ) -> c_int;
+
+        // Phase 3 collision, narrowphase, CCD & raycasting
+        pub fn mj_collision(m: *const mjModel, d: *mut mjData);
+        pub fn mj_maxContact(m: *const mjModel, g1: c_int, g2: c_int, has_margin: c_int) -> c_int;
+        pub fn mj_collideOBB(
+            aabb1: *const f64,
+            aabb2: *const f64,
+            xpos1: *const f64,
+            xmat1: *const f64,
+            xpos2: *const f64,
+            xmat2: *const f64,
+            margin: f64,
+            product: *mut f64,
+            offset: *mut f64,
+            initialize: *mut u8,
+        ) -> c_int;
+        pub fn mj_addContact(m: *const mjModel, d: *mut mjData, con: *const mjContact) -> c_int;
+
+        pub fn mjc_PlaneSphere(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_PlaneCapsule(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_PlaneCylinder(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_PlaneBox(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_SphereSphere(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_SphereCapsule(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_SphereCylinder(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_CapsuleCapsule(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_SphereBox(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_CapsuleBox(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_BoxBox(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_Convex(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *mut mjPreContact,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+        ) -> c_int;
+        pub fn mjc_hfieldSubgridGeom(
+            m: *const mjModel,
+            d: *const mjData,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+            rmin: *mut c_int,
+            rmax: *mut c_int,
+            cmin: *mut c_int,
+            cmax: *mut c_int,
+            zmin: *mut f64,
+        ) -> c_int;
+        pub fn mjc_hfieldSubgridElem(
+            m: *const mjModel,
+            d: *const mjData,
+            g: c_int,
+            f: c_int,
+            e: c_int,
+            margin: f64,
+            rmin: *mut c_int,
+            rmax: *mut c_int,
+            cmin: *mut c_int,
+            cmax: *mut c_int,
+            zmin: *mut f64,
+        ) -> c_int;
+
+        pub fn mjc_PtTri(
+            p: *const f64,
+            a: *const f64,
+            b: *const f64,
+            c: *const f64,
+            cp: *mut f64,
+            w: *mut f64,
+        ) -> f64;
+        pub fn mjc_SegSeg(
+            p1: *const f64,
+            p2: *const f64,
+            q1: *const f64,
+            q2: *const f64,
+            cp1: *mut f64,
+            cp2: *mut f64,
+            st: *mut f64,
+        ) -> f64;
+        pub fn mjc_GeomSupported(geom_type: c_int) -> c_int;
+        pub fn mjc_GeomDist(
+            m: *const mjModel,
+            gi: c_int,
+            gpos: *const f64,
+            gmat: *const f64,
+            x: *const f64,
+            n: *mut f64,
+            distmax: f64,
+        ) -> f64;
+        pub fn mjc_GeomVerts(
+            m: *const mjModel,
+            gi: c_int,
+            gpos: *const f64,
+            gmat: *const f64,
+            out: *mut f64,
+        ) -> c_int;
+        pub fn mjc_GeomEdges(
+            m: *const mjModel,
+            gi: c_int,
+            gpos: *const f64,
+            gmat: *const f64,
+            out: *mut f64,
+        ) -> c_int;
+        pub fn mjc_ipcOwnsFlexFlex(m: *const mjModel, f1: c_int, f2: c_int) -> c_int;
+        pub fn mjc_ipcOwnsFlexGeom(m: *const mjModel, f: c_int, g: c_int) -> c_int;
+        pub fn mjc_advanceGeomPair(
+            m: *const mjModel,
+            d: *const mjData,
+            g1: c_int,
+            g2: c_int,
+            margin: f64,
+            con: *mut mjPreContact,
+            buffer: *mut c_void,
+        ) -> c_int;
+
+        pub fn mj_multiRay(
+            m: *const mjModel,
+            d: *mut mjData,
+            pnt: *const f64,
+            vec: *const f64,
+            geomgroup: *const u8,
+            flg_static: u8,
+            bodyexclude: c_int,
+            geomid: *mut c_int,
+            dist: *mut f64,
+            normal: *mut f64,
+            nray: c_int,
+            cutoff: f64,
+        );
+        pub fn mj_ray(
+            m: *const mjModel,
+            d: *const mjData,
+            pnt: *const f64,
+            vec: *const f64,
+            geomgroup: *const u8,
+            flg_static: u8,
+            bodyexclude: c_int,
+            geomid: *mut c_int,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mj_rayHfield(
+            m: *const mjModel,
+            d: *const mjData,
+            geomid: c_int,
+            pnt: *const f64,
+            vec: *const f64,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mju_rayTriangle(
+            v: *const [f64; 3],
+            lpnt: *const f64,
+            lvec: *const f64,
+            b0: *const f64,
+            b1: *const f64,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mj_rayMesh(
+            m: *const mjModel,
+            d: *const mjData,
+            geomid: c_int,
+            pnt: *const f64,
+            vec: *const f64,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mju_rayGeom(
+            pos: *const f64,
+            mat: *const f64,
+            size: *const f64,
+            pnt: *const f64,
+            vec: *const f64,
+            geomtype: c_int,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mj_rayFlex(
+            m: *const mjModel,
+            d: *const mjData,
+            flex_layer: c_int,
+            flg_vert: u8,
+            flg_edge: u8,
+            flg_face: u8,
+            flg_skin: u8,
+            flexid: c_int,
+            pnt: *const f64,
+            vec: *const f64,
+            vertid: *mut c_int,
+            normal: *mut f64,
+        ) -> f64;
+        pub fn mju_raySkin(
+            nface: c_int,
+            nvert: c_int,
+            face: *const c_int,
+            vert: *const f32,
+            pnt: *const f64,
+            vec: *const f64,
+            vertid: *mut c_int,
+        ) -> f64;
 
         pub fn mj_stateSize(m: *const mjModel, sig: c_int) -> c_int;
         pub fn mj_getState(m: *const mjModel, d: *const mjData, state: *mut f64, sig: c_int);
@@ -1642,6 +1958,113 @@ impl OracleModel {
         #[cfg(not(has_c_oracle))]
         {
             let _ = (flex_id, vert_local, node, weight);
+            0
+        }
+    }
+
+    /// Query `mj_maxContact(m, g1, g2, has_margin)`.
+    #[must_use]
+    pub fn max_contact(&self, g1: i32, g2: i32, has_margin: bool) -> i32 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { ffi::mj_maxContact(self.ptr, g1, g2, c_int::from(has_margin)) }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (g1, g2, has_margin);
+            0
+        }
+    }
+
+    /// Query `mjc_ipcOwnsFlexFlex(m, f1, f2)`.
+    #[must_use]
+    pub fn ipc_owns_flex_flex(&self, f1: i32, f2: i32) -> bool {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { ffi::mjc_ipcOwnsFlexFlex(self.ptr, f1, f2) != 0 }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (f1, f2);
+            false
+        }
+    }
+
+    /// Query `mjc_ipcOwnsFlexGeom(m, f, g)`.
+    #[must_use]
+    pub fn ipc_owns_flex_geom(&self, f: i32, g: i32) -> bool {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { ffi::mjc_ipcOwnsFlexGeom(self.ptr, f, g) != 0 }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (f, g);
+            false
+        }
+    }
+
+    /// Evaluate `mjc_GeomDist(m, gi, gpos, gmat, x, n, distmax)`.
+    #[must_use]
+    pub fn geom_dist(
+        &self,
+        gi: i32,
+        gpos: &[f64; 3],
+        gmat: &[f64; 9],
+        x: &[f64; 3],
+        distmax: f64,
+    ) -> (f64, [f64; 3]) {
+        #[cfg(has_c_oracle)]
+        {
+            let mut n = [0.0_f64; 3];
+            let d = unsafe {
+                ffi::mjc_GeomDist(
+                    self.ptr,
+                    gi,
+                    gpos.as_ptr(),
+                    gmat.as_ptr(),
+                    x.as_ptr(),
+                    n.as_mut_ptr(),
+                    distmax,
+                )
+            };
+            (d, n)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (gi, gpos, gmat, x, distmax);
+            (0.0, [0.0; 3])
+        }
+    }
+
+    /// Evaluate `mjc_GeomVerts(m, gi, gpos, gmat, out)`.
+    pub fn geom_verts(&self, gi: i32, gpos: &[f64; 3], gmat: &[f64; 9], out: &mut [f64]) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let count = unsafe {
+                ffi::mjc_GeomVerts(self.ptr, gi, gpos.as_ptr(), gmat.as_ptr(), out.as_mut_ptr())
+            };
+            usize::try_from(count).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (gi, gpos, gmat, out);
+            0
+        }
+    }
+
+    /// Evaluate `mjc_GeomEdges(m, gi, gpos, gmat, out)`.
+    pub fn geom_edges(&self, gi: i32, gpos: &[f64; 3], gmat: &[f64; 9], out: &mut [f64]) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let count = unsafe {
+                ffi::mjc_GeomEdges(self.ptr, gi, gpos.as_ptr(), gmat.as_ptr(), out.as_mut_ptr())
+            };
+            usize::try_from(count).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (gi, gpos, gmat, out);
             0
         }
     }
@@ -3910,6 +4333,616 @@ impl OracleData<'_> {
             &[]
         }
     }
+
+    /// Run `mj_collision(m, d)`.
+    pub fn collision(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_collision(self.model.ptr, self.ptr);
+        }
+    }
+
+    #[must_use]
+    pub fn ncon(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { (*self.ptr).ncon }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn maxuse_con(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { (*self.ptr).maxuse_con }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn parena(&self) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { (*self.ptr).parena }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn maxuse_arena(&self) -> i64 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { (*self.ptr).maxuse_arena }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn warning_number(&self, warn_idx: usize) -> i32 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { (*self.ptr).warning[warn_idx].number }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = warn_idx;
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn contacts(&self) -> &[CContact] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).contact, i64::from((*self.ptr).ncon))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn bvh_active(&self) -> &[u8] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).bvh_active, self.model.c_sizes().nbvh)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    /// Invoke `mj_addContact(m, d, con)`.
+    pub fn add_contact(&mut self, con: &CContact) -> i32 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe { ffi::mj_addContact(self.model.ptr, self.ptr, core::ptr::from_ref(con)) }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = con;
+            0
+        }
+    }
+
+    pub fn plane_sphere(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_PlaneSphere(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn plane_capsule(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_PlaneCapsule(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn plane_cylinder(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_PlaneCylinder(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn plane_box(&mut self, con: &mut [CPreContact], g1: i32, g2: i32, margin: f64) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_PlaneBox(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn sphere_sphere(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_SphereSphere(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn sphere_capsule(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_SphereCapsule(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn sphere_cylinder(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_SphereCylinder(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn capsule_capsule(
+        &mut self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_CapsuleCapsule(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn sphere_box(&mut self, con: &mut [CPreContact], g1: i32, g2: i32, margin: f64) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_SphereBox(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn capsule_box(&mut self, con: &mut [CPreContact], g1: i32, g2: i32, margin: f64) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_CapsuleBox(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn box_box(&mut self, con: &mut [CPreContact], g1: i32, g2: i32, margin: f64) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_BoxBox(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn convex(&mut self, con: &mut [CPreContact], g1: i32, g2: i32, margin: f64) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_Convex(self.model.ptr, self.ptr, con.as_mut_ptr(), g1, g2, margin)
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    pub fn advance_geom_pair(
+        &self,
+        con: &mut [CPreContact],
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe {
+                ffi::mjc_advanceGeomPair(
+                    self.model.ptr,
+                    self.ptr,
+                    g1,
+                    g2,
+                    margin,
+                    con.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                )
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, g1, g2, margin);
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn hfield_subgrid_geom(
+        &self,
+        g1: i32,
+        g2: i32,
+        margin: f64,
+    ) -> Option<(i32, i32, i32, i32, f64)> {
+        #[cfg(has_c_oracle)]
+        {
+            let (mut rmin, mut rmax, mut cmin, mut cmax, mut zmin) = (0, 0, 0, 0, 0.0);
+            let ok = unsafe {
+                ffi::mjc_hfieldSubgridGeom(
+                    self.model.ptr,
+                    self.ptr,
+                    g1,
+                    g2,
+                    margin,
+                    &raw mut rmin,
+                    &raw mut rmax,
+                    &raw mut cmin,
+                    &raw mut cmax,
+                    &raw mut zmin,
+                )
+            };
+            if ok != 0 {
+                Some((rmin, rmax, cmin, cmax, zmin))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (g1, g2, margin);
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn hfield_subgrid_elem(
+        &self,
+        g: i32,
+        f: i32,
+        e: i32,
+        margin: f64,
+    ) -> Option<(i32, i32, i32, i32, f64)> {
+        #[cfg(has_c_oracle)]
+        {
+            let (mut rmin, mut rmax, mut cmin, mut cmax, mut zmin) = (0, 0, 0, 0, 0.0);
+            let ok = unsafe {
+                ffi::mjc_hfieldSubgridElem(
+                    self.model.ptr,
+                    self.ptr,
+                    g,
+                    f,
+                    e,
+                    margin,
+                    &raw mut rmin,
+                    &raw mut rmax,
+                    &raw mut cmin,
+                    &raw mut cmax,
+                    &raw mut zmin,
+                )
+            };
+            if ok != 0 {
+                Some((rmin, rmax, cmin, cmax, zmin))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (g, f, e, margin);
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ray(
+        &self,
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        geomgroup: Option<&[u8]>,
+        flg_static: bool,
+        bodyexclude: i32,
+        geomid: &mut i32,
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe {
+                ffi::mj_ray(
+                    self.model.ptr,
+                    self.ptr,
+                    pnt.as_ptr(),
+                    vec.as_ptr(),
+                    geomgroup.map_or(core::ptr::null(), <[u8]>::as_ptr),
+                    u8::from(flg_static),
+                    bodyexclude,
+                    core::ptr::from_mut(geomid),
+                    normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+                )
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (pnt, vec, geomgroup, flg_static, bodyexclude, geomid, normal);
+            -1.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::missing_panics_doc)]
+    pub fn multi_ray(
+        &mut self,
+        pnt: &[f64; 3],
+        vec: &[f64],
+        geomgroup: Option<&[u8]>,
+        flg_static: bool,
+        bodyexclude: i32,
+        geomid: &mut [i32],
+        dist: &mut [f64],
+        normal: Option<&mut [f64]>,
+        nray: usize,
+        cutoff: f64,
+    ) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_multiRay(
+                self.model.ptr,
+                self.ptr,
+                pnt.as_ptr(),
+                vec.as_ptr(),
+                geomgroup.map_or(core::ptr::null(), <[u8]>::as_ptr),
+                u8::from(flg_static),
+                bodyexclude,
+                geomid.as_mut_ptr(),
+                dist.as_mut_ptr(),
+                normal.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                c_int::try_from(nray).expect("nray fits c_int"),
+                cutoff,
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (
+            pnt,
+            vec,
+            geomgroup,
+            flg_static,
+            bodyexclude,
+            geomid,
+            dist,
+            normal,
+            nray,
+            cutoff,
+        );
+    }
+
+    pub fn ray_hfield(
+        &self,
+        geomid: i32,
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe {
+                ffi::mj_rayHfield(
+                    self.model.ptr,
+                    self.ptr,
+                    geomid,
+                    pnt.as_ptr(),
+                    vec.as_ptr(),
+                    normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+                )
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (geomid, pnt, vec, normal);
+            -1.0
+        }
+    }
+
+    pub fn ray_mesh(
+        &self,
+        geomid: i32,
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe {
+                ffi::mj_rayMesh(
+                    self.model.ptr,
+                    self.ptr,
+                    geomid,
+                    pnt.as_ptr(),
+                    vec.as_ptr(),
+                    normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+                )
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (geomid, pnt, vec, normal);
+            -1.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub fn ray_flex(
+        &self,
+        flex_layer: i32,
+        flg_vert: bool,
+        flg_edge: bool,
+        flg_face: bool,
+        flg_skin: bool,
+        flexid: i32,
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        vertid: Option<&mut i32>,
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        #[cfg(has_c_oracle)]
+        {
+            unsafe {
+                ffi::mj_rayFlex(
+                    self.model.ptr,
+                    self.ptr,
+                    flex_layer,
+                    u8::from(flg_vert),
+                    u8::from(flg_edge),
+                    u8::from(flg_face),
+                    u8::from(flg_skin),
+                    flexid,
+                    pnt.as_ptr(),
+                    vec.as_ptr(),
+                    vertid.map_or(core::ptr::null_mut(), core::ptr::from_mut),
+                    normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+                )
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (
+                flex_layer, flg_vert, flg_edge, flg_face, flg_skin, flexid, pnt, vec, vertid,
+                normal,
+            );
+            -1.0
+        }
+    }
 }
 
 impl Drop for OracleData<'_> {
@@ -4702,6 +5735,150 @@ pub mod c_ops {
                 wakeval,
                 core::ptr::null(),
                 time,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn collide_obb(
+        aabb1: &[f64; 6],
+        aabb2: &[f64; 6],
+        xpos1: &[f64; 3],
+        xmat1: &[f64; 9],
+        xpos2: &[f64; 3],
+        xmat2: &[f64; 9],
+        margin: f64,
+        product: &mut [f64; 36],
+        offset: &mut [f64; 12],
+        initialize: &mut bool,
+    ) -> bool {
+        let mut init_u8 = u8::from(*initialize);
+        let hit = unsafe {
+            ffi::mj_collideOBB(
+                aabb1.as_ptr(),
+                aabb2.as_ptr(),
+                xpos1.as_ptr(),
+                xmat1.as_ptr(),
+                xpos2.as_ptr(),
+                xmat2.as_ptr(),
+                margin,
+                product.as_mut_ptr(),
+                offset.as_mut_ptr(),
+                &raw mut init_u8,
+            ) != 0
+        };
+        *initialize = init_u8 != 0;
+        hit
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    pub fn pt_tri(
+        p: &[f64; 3],
+        a: &[f64; 3],
+        b: &[f64; 3],
+        c: &[f64; 3],
+        cp: &mut [f64; 3],
+        w: &mut [f64; 3],
+    ) -> f64 {
+        unsafe {
+            ffi::mjc_PtTri(
+                p.as_ptr(),
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_ptr(),
+                cp.as_mut_ptr(),
+                w.as_mut_ptr(),
+            )
+        }
+    }
+
+    pub fn seg_seg(
+        p1: &[f64; 3],
+        p2: &[f64; 3],
+        q1: &[f64; 3],
+        q2: &[f64; 3],
+        cp1: &mut [f64; 3],
+        cp2: &mut [f64; 3],
+        st: &mut [f64; 2],
+    ) -> f64 {
+        unsafe {
+            ffi::mjc_SegSeg(
+                p1.as_ptr(),
+                p2.as_ptr(),
+                q1.as_ptr(),
+                q2.as_ptr(),
+                cp1.as_mut_ptr(),
+                cp2.as_mut_ptr(),
+                st.as_mut_ptr(),
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn geom_supported(geom_type: i32) -> bool {
+        unsafe { ffi::mjc_GeomSupported(geom_type) != 0 }
+    }
+
+    pub fn ray_geom(
+        pos: &[f64; 3],
+        mat: &[f64; 9],
+        size: &[f64; 3],
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        geomtype: i32,
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        unsafe {
+            ffi::mju_rayGeom(
+                pos.as_ptr(),
+                mat.as_ptr(),
+                size.as_ptr(),
+                pnt.as_ptr(),
+                vec.as_ptr(),
+                geomtype,
+                normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+            )
+        }
+    }
+
+    pub fn ray_triangle(
+        v: &[[f64; 3]; 3],
+        lpnt: &[f64; 3],
+        lvec: &[f64; 3],
+        b0: &[f64; 3],
+        b1: &[f64; 3],
+        normal: Option<&mut [f64; 3]>,
+    ) -> f64 {
+        unsafe {
+            ffi::mju_rayTriangle(
+                v.as_ptr(),
+                lpnt.as_ptr(),
+                lvec.as_ptr(),
+                b0.as_ptr(),
+                b1.as_ptr(),
+                normal.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+            )
+        }
+    }
+
+    pub fn ray_skin(
+        nface: usize,
+        nvert: usize,
+        face: &[i32],
+        vert: &[f32],
+        pnt: &[f64; 3],
+        vec: &[f64; 3],
+        vertid: Option<&mut i32>,
+    ) -> f64 {
+        unsafe {
+            ffi::mju_raySkin(
+                ci(nface),
+                ci(nvert),
+                face.as_ptr(),
+                vert.as_ptr(),
+                pnt.as_ptr(),
+                vec.as_ptr(),
+                vertid.map_or(core::ptr::null_mut(), core::ptr::from_mut),
             )
         }
     }

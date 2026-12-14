@@ -25,7 +25,9 @@ use crate::math::{
     sub, zero,
 };
 use crate::passive::{energy_pos, energy_vel, passive};
-use crate::sleep::{actuator_sleep_state, update_sleep, wake_equality, wake_tendon};
+use crate::sleep::{
+    actuator_sleep_state, update_sleep, wake_collision, wake_equality, wake_tendon,
+};
 use crate::smooth::{
     camlight, com_pos, com_vel, factor_m, flex, kinematics, make_m, rne_into_bias, tendon,
     tendon_bias_into_bias, transmission,
@@ -403,9 +405,9 @@ pub fn fwd_kinematics(model: &MjModel, data: &mut MjData) {
 /// Run position-stage forward dynamics (`mj_fwdPosition`).
 ///
 /// Evaluates smooth kinematics, composite rigid body + tendon armature inertia (`make_m`,
-/// `factor_m`), equality sleep wakeups, and actuator transmissions. Collision and constraint
-/// assembly counters (`ncon`, `nefc`, arena allocations) are reset to zero until Phase 3/4
-/// collision and constraint stages are enabled.
+/// `factor_m`), collision detection (`collision`) with sleeping-tree wakeups (`wake_collision`),
+/// equality sleep wakeups, and actuator transmissions. Downstream constraint assembly counters
+/// (`nefc`, islands, `efm_*`) are cleared by `collision` until Phase 4 constraint stages are enabled.
 pub fn fwd_position(model: &MjModel, data: &mut MjData) {
     data.flg_energypos = false;
     data.flg_energyvel = false;
@@ -415,19 +417,12 @@ pub fn fwd_position(model: &MjModel, data: &mut MjData) {
     make_m(model, data);
     factor_m(model, data);
 
-    // Clear arena-backed contact/constraint state (Phase 3/4 collision & constraint hook point).
-    data.clear_arena();
-    data.ncon = 0;
-    data.ne = 0;
-    data.nf = 0;
-    data.nl = 0;
-    data.nefc = 0;
-    data.nJ = 0;
-    data.nY = 0;
-    data.nA = 0;
-    data.nisland = 0;
-    data.nidof = 0;
-    data.efm_active = 0;
+    crate::collision::collision(model, data);
+
+    if wake_collision(model, data).unwrap_or(0) > 0 {
+        update_sleep(model, data);
+        crate::collision::collision(model, data);
+    }
 
     if wake_equality(model, data).unwrap_or(0) > 0 {
         update_sleep(model, data);

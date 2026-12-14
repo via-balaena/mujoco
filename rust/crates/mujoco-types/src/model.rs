@@ -1,11 +1,12 @@
 //! MuJoCo 4.1.1 flat SoA [`MjModel`] representation, 64-byte buffer layout sizing, and O(1) name lookup.
 
 use core::fmt;
+use std::sync::Arc;
 
 use crate::enums::{ConeType, CtrlChart, GainType, JacobianType, ObjType, SolverType, ctrl_input};
 use crate::flags::EnableFlags;
 use crate::options::{MjOption, MjStatistic, MjVisual};
-use crate::plugin::ModelCallbacks;
+use crate::plugin::{ModelCallbacks, SdfPlugin};
 use crate::scalar::{MjSize, Real};
 
 /// Internal open-addressing hash map load-factor multiplier (`mjLOAD_MULTIPLE = 2`, load factor 0.5).
@@ -370,6 +371,9 @@ macro_rules! define_mjmodel_struct {
 
             /// Per-model thread-safe extension callbacks (replaces C global `mjcb_*` pointers).
             pub callbacks: ModelCallbacks,
+
+            /// Registered pure-Rust [`SdfPlugin`] instances indexed by plugin instance id (`0..nplugin`).
+            pub sdf_plugins: Vec<Option<Arc<dyn SdfPlugin>>>,
         }
 
         impl MjModel {
@@ -414,6 +418,7 @@ macro_rules! define_mjmodel_struct {
                     )+
                     signature: 0,
                     callbacks: ModelCallbacks::default(),
+                    sdf_plugins: vec![None; usize::try_from(eff.nplugin.max(0)).unwrap_or(0)],
                 })
             }
 
@@ -510,6 +515,30 @@ impl MjModel {
             .contains(EnableFlags::PRIMALNOSLIP);
         self.opt.solver == (SolverType::Pgs as i32)
             || (self.opt.noslip_iterations > 0 && !primal_noslip)
+    }
+
+    /// Register a custom [`SdfPlugin`] on plugin `instance` (auto-growing `sdf_plugins` if needed).
+    pub fn set_sdf_plugin(&mut self, instance: usize, plugin: Arc<dyn SdfPlugin>) {
+        if self.sdf_plugins.len() <= instance {
+            self.sdf_plugins.resize(instance + 1, None);
+        }
+        self.sdf_plugins[instance] = Some(plugin);
+    }
+
+    /// Look up the [`SdfPlugin`] registered for plugin `instance`.
+    #[inline]
+    #[must_use]
+    pub fn sdf_plugin(&self, instance: usize) -> Option<&Arc<dyn SdfPlugin>> {
+        self.sdf_plugins.get(instance).and_then(Option::as_ref)
+    }
+
+    /// Look up the [`SdfPlugin`] attached to `geom_id` via `geom_plugin[geom_id]`, if any.
+    #[inline]
+    #[must_use]
+    pub fn geom_sdf_plugin(&self, geom_id: usize) -> Option<&Arc<dyn SdfPlugin>> {
+        let inst = *self.geom_plugin.get(geom_id)?;
+        let idx = usize::try_from(inst).ok()?;
+        self.sdf_plugin(idx)
     }
 
     /// Local body position `[x, y, z]` relative to parent (`body_pos`).
