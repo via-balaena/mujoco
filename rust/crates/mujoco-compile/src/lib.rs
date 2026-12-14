@@ -1,7 +1,9 @@
 //! Pure-Rust MuJoCo 4.1+ `MjSpec` model compiler and MJCF / URDF / MJB / MJZ loaders (`src/user/` and `src/xml/`).
 
 pub use mujoco_engine as engine;
+pub use mujoco_engine::support::{load_model_mjb, save_model_mjb, size_model_mjb};
 pub use mujoco_types as types;
+pub use mujoco_types::{MjModel, MjbError};
 
 /// Supported model source formats recognized by `mujoco-compile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

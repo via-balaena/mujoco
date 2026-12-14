@@ -169,6 +169,15 @@ impl Arena {
         Ok(())
     }
 
+    /// Infallibly clear arena cursors and peak utilization statistics (`mj_resetData`).
+    pub fn reset_all(&mut self) {
+        self.parena = 0;
+        self.pstack = 0;
+        self.pbase = 0;
+        self.maxuse_arena = 0;
+        self.maxuse_stack = 0;
+    }
+
     /// Allocate `bytes` with `alignment` from the upward persistent arena.
     ///
     /// # Errors

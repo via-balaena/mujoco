@@ -98,6 +98,22 @@ pub const MJ_NSOLVER: usize = 200;
 /// Number of `MjData::solver` island diagnostic slots (`mjNISLAND`).
 pub const MJ_NISLAND: usize = 20;
 
+/// Widening conversion from [`Real`] to `f64` that compiles warning-free under both `f64` and `single-precision`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_lossless, clippy::unnecessary_cast)]
+pub const fn real_to_f64(x: Real) -> f64 {
+    x as f64
+}
+
+/// Conversion from `f64` to [`Real`] that compiles warning-free under both `f64` and `single-precision`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::unnecessary_cast)]
+pub const fn f64_to_real(x: f64) -> Real {
+    x as Real
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MJ_MAX_POLYCOEF, MJ_PI, MJ_VERSION_HEADER, MJ_VERSION_STRING};

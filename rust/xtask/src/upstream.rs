@@ -218,6 +218,25 @@ pub fn verify_upstream_tree(
     }
 
     let mut macro_entry_counts = BTreeMap::new();
+    verify_xmacros(&file_contents, &mut macro_entry_counts, &mut findings);
+
+    if findings.is_empty() {
+        Ok(VerificationReport {
+            synced_commit: manifest.synced_commit.clone(),
+            mujoco_version: manifest.mujoco_version,
+            verified_files: manifest.tracked_files.len(),
+            macro_entry_counts,
+        })
+    } else {
+        Err(findings)
+    }
+}
+
+fn verify_xmacros(
+    file_contents: &BTreeMap<String, String>,
+    macro_entry_counts: &mut BTreeMap<String, usize>,
+    findings: &mut Vec<String>,
+) {
     for &(file_key, macro_name) in BITMASK_BOUNDED_MACROS {
         if let Some(text) = file_contents.get(file_key) {
             match count_xmacro_entries(text, macro_name) {
@@ -234,9 +253,49 @@ pub fn verify_upstream_tree(
         }
     }
 
+    for &(file_key, macro_name, expected_rust_count, rust_const_name) in &[
+        (
+            "include/mujoco/mjxmacro.h",
+            "MJMODEL_SIZES",
+            mujoco_types::MJMODEL_NSIZE,
+            "MJMODEL_NSIZE",
+        ),
+        (
+            "include/mujoco/mjxmacro.h",
+            "MJMODEL_POINTERS",
+            mujoco_types::MJMODEL_NPTR,
+            "MJMODEL_NPTR",
+        ),
+        (
+            "include/mujoco/mjxmacro.h",
+            "MJDATA_POINTERS",
+            mujoco_types::MJDATA_NPTR,
+            "MJDATA_NPTR",
+        ),
+        (
+            "include/mujoco/mjxmacro.h",
+            "MJDATA_ARENA_POINTERS",
+            mujoco_types::MJDATA_NARENA_PTR,
+            "MJDATA_NARENA_PTR",
+        ),
+    ] {
+        if let Some(text) = file_contents.get(file_key) {
+            match count_xmacro_entries(text, macro_name) {
+                Ok(count) => {
+                    if count != expected_rust_count {
+                        findings.push(format!(
+                            "`{file_key}` macro `{macro_name}` has {count} entries, but `mujoco_types::{rust_const_name}` is {expected_rust_count}"
+                        ));
+                    }
+                    macro_entry_counts.insert(macro_name.to_owned(), count);
+                }
+                Err(err) => findings.push(format!("`{file_key}`: {err}")),
+            }
+        }
+    }
+
     for &(file_key, macro_name) in &[
         ("include/mujoco/mjxmacro.h", "MJMODEL_SIZES_LAYOUT"),
-        ("include/mujoco/mjxmacro.h", "MJDATA_POINTERS"),
         ("include/mujoco/mjxmacro.h", "MJDATA_SCALAR"),
     ] {
         if let Some(text) = file_contents.get(file_key)
@@ -244,17 +303,6 @@ pub fn verify_upstream_tree(
         {
             macro_entry_counts.insert(macro_name.to_owned(), count);
         }
-    }
-
-    if findings.is_empty() {
-        Ok(VerificationReport {
-            synced_commit: manifest.synced_commit.clone(),
-            mujoco_version: manifest.mujoco_version,
-            verified_files: manifest.tracked_files.len(),
-            macro_entry_counts,
-        })
-    } else {
-        Err(findings)
     }
 }
 
@@ -277,8 +325,23 @@ pub fn parse_mj_version_header(mujoco_h: &str) -> Result<i32, String> {
     Err("could not find `#define mjVERSION_HEADER`".to_owned())
 }
 
-/// Count `X(...)` / `XVEC(...)` / `XNV(...)` invocations inside a multi-line `#define <macro_name> \` block.
+/// Count `X(...)` / `XVEC(...)` / `XNV(...)` invocations inside a multi-line `#define <macro_name> \` block,
+/// recursively expanding nested uppercase sub-macro identifiers (such as `MJMODEL_POINTERS_BODY`).
 pub fn count_xmacro_entries(header_text: &str, macro_name: &str) -> Result<usize, String> {
+    count_xmacro_entries_depth(header_text, macro_name, 0)
+}
+
+fn count_xmacro_entries_depth(
+    header_text: &str,
+    macro_name: &str,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > 8 {
+        return Err(format!(
+            "xmacro recursion depth exceeded while expanding `{macro_name}`"
+        ));
+    }
+
     let mut in_macro = false;
     let mut count = 0_usize;
 
@@ -301,6 +364,13 @@ pub fn count_xmacro_entries(header_text: &str, macro_name: &str) -> Result<usize
         let head = body.split('(').next().unwrap_or("").trim();
         if matches!(head, "X" | "XVEC" | "XNV" | "XMJVEC") {
             count += 1;
+        } else if !body.is_empty()
+            && !body.contains('(')
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            count += count_xmacro_entries_depth(header_text, body, depth + 1)?;
         }
 
         if !trimmed.ends_with('\\') {
@@ -379,6 +449,10 @@ mod tests {
 
         assert_eq!(report.verified_files, 10);
         assert_eq!(report.mujoco_version, 4_001_001);
+        assert_eq!(report.macro_entry_counts["MJMODEL_SIZES"], 100);
+        assert_eq!(report.macro_entry_counts["MJMODEL_POINTERS"], 497);
+        assert_eq!(report.macro_entry_counts["MJDATA_POINTERS"], 100);
+        assert_eq!(report.macro_entry_counts["MJDATA_ARENA_POINTERS"], 79);
         assert!(report.macro_entry_counts["MJOPTION_FIELDS"] >= 30);
         assert!(report.macro_entry_counts["MJSCOMPILER_FIELDS"] >= 15);
     }
