@@ -1305,10 +1305,18 @@ fn island_efc_state_synced_for_all_integrators() {
 }
 
 /// `D-FLUID-ELLIPSOID-DERIV`: `smooth_vel` scales ellipsoid fluid velocity derivatives by the
-/// geom's `fluidcoef[0]` interaction multiplier, matching central finite differences of
-/// `qfrc_passive`.
+/// geom's `fluidcoef[0]` interaction multiplier and gates them on nonzero (not positive) medium
+/// density or viscosity, matching central finite differences of `qfrc_passive`.
 #[test]
 fn ellipsoid_fluid_qderiv_matches_finite_differences() {
+    // (density, viscosity). The second case has negative density and zero viscosity: `mj_fluid`
+    // applies forces for it, and a positive-only gate in `smooth_vel` would emit no derivative.
+    for (density, viscosity) in [(1.25, 0.015), (-1.25, 0.0)] {
+        check_ellipsoid_fluid_qderiv(density, viscosity);
+    }
+}
+
+fn check_ellipsoid_fluid_qderiv(density: f64, viscosity: f64) {
     let xml = r#"
     <mujoco>
       <option density="1.25" viscosity="0.015" wind="0.4 -0.3 0.2"/>
@@ -1321,7 +1329,10 @@ fn ellipsoid_fluid_qderiv_matches_finite_differences() {
       </worldbody>
     </mujoco>
     "#;
-    let (_c_model, r_model) = load_both_from_xml(xml);
+    let (_c_model, mut r_model) = load_both_from_xml(xml);
+    // Override after loading so both cases share one XML.
+    r_model.opt.density = f64_to_real(density);
+    r_model.opt.viscosity = f64_to_real(viscosity);
     let mut r_data = make_data(&r_model);
     let qvel0 = [1.3, -0.8, 0.6, 2.1, -1.5, 0.9];
     for (i, &v) in qvel0.iter().enumerate() {
@@ -1342,6 +1353,8 @@ fn ellipsoid_fluid_qderiv_matches_finite_differences() {
     }
 
     let eps = 1.0e-6_f64;
+    let tol = 1.0e-5_f64;
+    let mut max_fd = 0.0_f64;
     for col in 0..nv {
         let mut d_plus = r_data.clone();
         let mut d_minus = r_data.clone();
@@ -1352,15 +1365,24 @@ fn ellipsoid_fluid_qderiv_matches_finite_differences() {
         for row in 0..nv {
             let fd = (f64::from(d_plus.qfrc_passive[row]) - f64::from(d_minus.qfrc_passive[row]))
                 / (2.0 * eps);
+            max_fd = max_fd.max(fd.abs());
             let err = (analytic[row][col] - fd).abs();
             assert!(
-                err < 1.0e-5,
-                "ellipsoid fluid qDeriv[{row},{col}] = {} != FD {} (err = {err})",
+                err < tol,
+                "density={density} viscosity={viscosity}: ellipsoid fluid qDeriv[{row},{col}] = {} \
+                 != FD {} (err = {err})",
                 analytic[row][col],
                 fd
             );
         }
     }
+    // Guard against a vacuous pass: a missing derivative is only caught if the true one is
+    // well above the comparison tolerance.
+    assert!(
+        max_fd > 100.0 * tol,
+        "density={density} viscosity={viscosity}: fluid derivative magnitude {max_fd} too small \
+         to distinguish from a missing derivative"
+    );
 }
 
 /// `D-INIT-SLEEP-MOCAP`: `make_data` / `reset_data` initializes `mocap_pos` and `mocap_quat`

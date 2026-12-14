@@ -7691,7 +7691,8 @@ pub fn passive_vel(model: &MjModel, data: &mut MjData) {
         mjsize_usize(model.nbody)
     };
 
-    if model.opt.viscosity > 0.0 || model.opt.density > 0.0 {
+    // Gate on nonzero, matching `mj_fluid`; C gates on positive here (`D-FLUID-ELLIPSOID-DERIV`).
+    if model.opt.viscosity != 0.0 || model.opt.density != 0.0 {
         let mut qderiv = core::mem::take(&mut data.qDeriv);
         for b in 0..nbody {
             let i = if sleep_filter {
