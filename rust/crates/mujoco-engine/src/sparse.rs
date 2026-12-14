@@ -6,7 +6,7 @@ use core::fmt;
 
 use mujoco_types::Real;
 
-use crate::math::{add_to_scl_scl, scl_in_place};
+use crate::math::{add_to_scl, add_to_scl_scl, scl_in_place, transpose};
 
 /// Error returned when a destination sparse buffer lacks capacity for non-zero entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1354,4 +1354,79 @@ pub fn make_dof_dof_maps(
     }
 
     Ok(())
+}
+
+/// Accumulate a scaled multi-row sparse matrix block `dst = dst + scl * src`, returning the merged
+/// column count (`mju_addToSparseMat`).
+///
+/// `dst` (`nrow x dst_nnz`) and `src` (`nrow x src_nnz`) are row-major over their shared sorted
+/// column index lists `dst_ind[..dst_nnz]` and `src_ind[..src_nnz]`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_to_sparse_mat(
+    dst: &mut [Real],
+    src: &[Real],
+    n: usize,
+    nrow: usize,
+    scl: Real,
+    dst_nnz: usize,
+    src_nnz: usize,
+    dst_ind: &mut [i32],
+    src_ind: &[i32],
+    buf: &mut [Real],
+    buf_ind: &mut [i32],
+) -> usize {
+    if dst_nnz == src_nnz {
+        if dst_nnz == 0 {
+            return 0;
+        }
+        if dst_ind[..dst_nnz] == src_ind[..dst_nnz] {
+            add_to_scl(&mut dst[..nrow * dst_nnz], &src[..nrow * dst_nnz], scl);
+            return dst_nnz;
+        }
+    }
+
+    let sentinel = to_i32(n) + 1;
+    let mut si = 0_usize;
+    let mut di = 0_usize;
+    let mut nnz = 0_usize;
+    let mut sadr = if src_nnz > 0 { src_ind[0] } else { sentinel };
+    let mut dadr = if dst_nnz > 0 { dst_ind[0] } else { sentinel };
+
+    while si < src_nnz || di < dst_nnz {
+        match sadr.cmp(&dadr) {
+            Ordering::Equal => {
+                for k in 0..nrow {
+                    buf[nrow * nnz + k] = dst[di + k * dst_nnz] + scl * src[si + k * src_nnz];
+                }
+                buf_ind[nnz] = sadr;
+                nnz += 1;
+                si += 1;
+                di += 1;
+                sadr = if si < src_nnz { src_ind[si] } else { sentinel };
+                dadr = if di < dst_nnz { dst_ind[di] } else { sentinel };
+            }
+            Ordering::Greater => {
+                for k in 0..nrow {
+                    buf[nrow * nnz + k] = dst[di + k * dst_nnz];
+                }
+                buf_ind[nnz] = dadr;
+                nnz += 1;
+                di += 1;
+                dadr = if di < dst_nnz { dst_ind[di] } else { sentinel };
+            }
+            Ordering::Less => {
+                for k in 0..nrow {
+                    buf[nrow * nnz + k] = scl * src[si + k * src_nnz];
+                }
+                buf_ind[nnz] = sadr;
+                nnz += 1;
+                si += 1;
+                sadr = if si < src_nnz { src_ind[si] } else { sentinel };
+            }
+        }
+    }
+
+    transpose(&mut dst[..nrow * nnz], &buf[..nnz * nrow], nnz, nrow);
+    dst_ind[..nnz].copy_from_slice(&buf_ind[..nnz]);
+    nnz
 }

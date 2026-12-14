@@ -114,6 +114,22 @@ pub const fn f64_to_real(x: f64) -> Real {
     x as Real
 }
 
+/// Conversion from `i32` to [`Real`] that compiles warning-free under both `f64` and `single-precision`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_lossless, clippy::cast_precision_loss)]
+pub const fn i32_to_real(x: i32) -> Real {
+    x as Real
+}
+
+/// Conversion from `usize` to [`Real`] that compiles warning-free under both `f64` and `single-precision`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub const fn usize_to_real(x: usize) -> Real {
+    x as Real
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MJ_MAX_POLYCOEF, MJ_PI, MJ_VERSION_HEADER, MJ_VERSION_STRING};

@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::enums::{ConeType, CtrlChart, GainType, JacobianType, ObjType, SolverType, ctrl_input};
+use crate::flags::EnableFlags;
 use crate::options::{MjOption, MjStatistic, MjVisual};
 use crate::plugin::ModelCallbacks;
 use crate::scalar::{MjSize, Real};
@@ -504,7 +505,11 @@ impl MjModel {
     #[inline]
     #[must_use]
     pub fn is_dual(&self) -> bool {
-        self.opt.solver == (SolverType::Pgs as i32) && self.opt.noslip_iterations <= 0
+        #[allow(clippy::cast_sign_loss)]
+        let primal_noslip = EnableFlags::from_bits_retain(self.opt.enableflags as u32)
+            .contains(EnableFlags::PRIMALNOSLIP);
+        self.opt.solver == (SolverType::Pgs as i32)
+            || (self.opt.noslip_iterations > 0 && !primal_noslip)
     }
 
     /// Local body position `[x, y, z]` relative to parent (`body_pos`).

@@ -592,7 +592,8 @@ pub fn mat_2_rot(quat: &mut [Real; 4], mat: &[Real; 9]) -> usize {
             )
         } else {
             let wn = w2.sqrt();
-            ((0.5 * wn).cos(), (0.5 * wn).sin() / wn)
+            let (s, c) = (0.5 * wn).sin_cos();
+            (c, s / wn)
         };
         mat2rot_mul_quat_norm(&mut q, cw, w[0] * sw, w[1] * sw, w[2] * sw);
         iter += 1;

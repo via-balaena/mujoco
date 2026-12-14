@@ -1,10 +1,18 @@
 //! Pure-Rust MuJoCo 4.1+ runtime simulation engine (`src/engine/` port).
 
+pub mod core_util;
+pub mod flex_util;
+pub mod forward;
 pub mod math;
+pub mod passive;
+pub mod setconst;
+pub mod sleep;
+pub mod smooth;
 pub mod solve;
 pub mod sparse;
 pub mod spatial;
 pub mod support;
+pub mod wrap;
 
 pub use mujoco_types as types;
 

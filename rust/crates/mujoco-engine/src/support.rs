@@ -139,11 +139,65 @@ pub fn size_model_mjb(model: &MjModel) -> usize {
     model.size_mjb()
 }
 
+fn finish_reset_sleep(model: &MjModel, data: &mut MjData) {
+    if !crate::core_util::model_enabled(model, mujoco_types::EnableFlags::SLEEP) {
+        return;
+    }
+    let ntree = mjsize_usize(model.ntree);
+    let num_asleep_init = model.tree_sleep_policy[..ntree]
+        .iter()
+        .filter(|&&p| p == (mujoco_types::SleepPolicy::Init as i32))
+        .count();
+
+    crate::sleep::update_sleep_init(model, data, true);
+    if num_asleep_init == 0 {
+        crate::smooth::kinematics(model, data);
+        crate::smooth::com_pos(model, data);
+        crate::smooth::camlight(model, data);
+        crate::smooth::tendon(model, data);
+    } else {
+        crate::forward::forward(model, data);
+        for i in 0..ntree {
+            data.tree_asleep[i] =
+                if model.tree_sleep_policy[i] == (mujoco_types::SleepPolicy::Init as i32) {
+                    -1
+                } else {
+                    mujoco_types::MJ_TREE_AWAKE
+                };
+        }
+        let nslept = crate::sleep::sleep(model, data).unwrap_or(0);
+        if nslept != num_asleep_init {
+            for i in 0..ntree {
+                if model.tree_sleep_policy[i] == (mujoco_types::SleepPolicy::Init as i32)
+                    && data.tree_asleep[i] < 0
+                {
+                    data.tree_asleep[i] = mujoco_types::MJ_TREE_AWAKE;
+                }
+            }
+        }
+        data.qacc_smooth.fill(0.0);
+        data.qfrc_smooth.fill(0.0);
+        data.clear_arena();
+        data.nefc = 0;
+        data.ne = 0;
+        data.nf = 0;
+        data.nl = 0;
+        data.nJ = 0;
+        data.nA = 0;
+        data.nY = 0;
+        data.nisland = 0;
+        data.nidof = 0;
+    }
+    crate::sleep::update_sleep(model, data);
+}
+
 /// Allocate and reset an [`MjData`] state instance for `model` (`mj_makeData`).
 #[inline]
 #[must_use]
 pub fn make_data(model: &MjModel) -> MjData {
-    MjData::new(model)
+    let mut data = MjData::new(model);
+    finish_reset_sleep(model, &mut data);
+    data
 }
 
 /// Fallibly allocate and reset an [`MjData`] state instance for `model` (`mj_makeData`).
@@ -152,19 +206,48 @@ pub fn make_data(model: &MjModel) -> MjData {
 /// Returns [`ModelLayoutError`] if `model`'s buffer or arena dimensions overflow.
 #[inline]
 pub fn try_make_data(model: &MjModel) -> Result<MjData, ModelLayoutError> {
-    MjData::try_new(model)
+    let mut data = MjData::try_new(model)?;
+    finish_reset_sleep(model, &mut data);
+    Ok(data)
 }
 
 /// Reset `data` to `model`'s default initial configuration `qpos0` (`mj_resetData`).
 #[inline]
 pub fn reset_data(model: &MjModel, data: &mut MjData) {
     data.reset(model);
+    finish_reset_sleep(model, data);
 }
 
 /// Reset `data` and load `model`'s `keyframe` when `keyframe < model.nkey` (`mj_resetDataKeyframe`).
-#[inline]
 pub fn reset_data_keyframe(model: &MjModel, data: &mut MjData, keyframe: usize) {
-    data.reset_keyframe(model, keyframe);
+    reset_data(model, data);
+    let nkey = mjsize_usize(model.nkey);
+    if keyframe >= nkey {
+        return;
+    }
+    let (nq, nv, na, nu, nmocap, nplastic) = (
+        mjsize_usize(model.nq),
+        mjsize_usize(model.nv),
+        mjsize_usize(model.na),
+        mjsize_usize(model.nu),
+        mjsize_usize(model.nmocap),
+        mjsize_usize(model.nplastic),
+    );
+    data.time = model.key_time[keyframe];
+    data.qpos
+        .copy_from_slice(&model.key_qpos[keyframe * nq..(keyframe + 1) * nq]);
+    data.qvel
+        .copy_from_slice(&model.key_qvel[keyframe * nv..(keyframe + 1) * nv]);
+    data.act
+        .copy_from_slice(&model.key_act[keyframe * na..(keyframe + 1) * na]);
+    data.mocap_pos
+        .copy_from_slice(&model.key_mpos[keyframe * 3 * nmocap..(keyframe + 1) * 3 * nmocap]);
+    data.mocap_quat
+        .copy_from_slice(&model.key_mquat[keyframe * 4 * nmocap..(keyframe + 1) * 4 * nmocap]);
+    data.ctrl
+        .copy_from_slice(&model.key_ctrl[keyframe * nu..(keyframe + 1) * nu]);
+    data.plastic
+        .copy_from_slice(&model.key_plastic[keyframe * nplastic..(keyframe + 1) * nplastic]);
 }
 
 /// Copy `data`'s current state into `model`'s `keyframe`-th keyframe slot (`mj_setKeyframe`).
@@ -708,6 +791,9 @@ pub fn history_init(
     clippy::cast_precision_loss
 )]
 pub fn history_insert(buf: &mut [Real], n: usize, dim: usize, t: Real) -> &mut [Real] {
+    if n == 0 || dim == 0 || buf.len() < 2 + n + n * dim {
+        return &mut [];
+    }
     let mut cursor = buf[1] as usize;
     let i = history_find_index(&buf[2..2 + n], n, cursor, t);
 
@@ -759,6 +845,9 @@ pub fn history_read<'a>(
     t: Real,
     interp: i32,
 ) -> &'a [Real] {
+    if n == 0 || dim == 0 || buf.len() < 2 + n + n * dim {
+        return &[];
+    }
     let cursor = buf[1] as usize;
     let times = &buf[2..2 + n];
     let values = &buf[2 + n..2 + n + n * dim];

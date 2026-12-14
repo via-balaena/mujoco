@@ -5,11 +5,27 @@
 pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
 pub use mujoco_engine as engine;
+pub use mujoco_engine::forward::{
+    check_acc, check_pos, check_vel, forward, fwd_acceleration, fwd_actuation, fwd_kinematics,
+    fwd_position, fwd_velocity, next_activation,
+};
+pub use mujoco_engine::passive::{energy_pos, energy_vel, passive};
+pub use mujoco_engine::setconst::{
+    SCGROUP_ALL, SCGROUP_FIXED, SCGROUP_INERT0, SCGROUP_KIN0, SCGROUP_SPRING, set_compiled_const,
+    set_const, set_const_groups,
+};
+pub use mujoco_engine::smooth::{
+    camlight, com_pos, com_vel, crb, factor_m, flex, kinematics, make_m, rne, rne_post_constraint,
+    solve_m, solve_m2, subtree_vel, tendon, tendon_bias, tendon_dot, transmission,
+};
 pub use mujoco_engine::support::{
     load_model_mjb, make_data, reset_data, reset_data_keyframe, save_model_mjb, size_model_mjb,
     try_make_data,
 };
-pub use mujoco_engine::{math, solve, sparse, spatial, support};
+pub use mujoco_engine::{
+    core_util, flex_util, forward as forward_pipeline, math, passive as passive_forces, setconst,
+    sleep, smooth, solve, sparse, spatial, support, wrap,
+};
 pub use mujoco_types as types;
 pub use mujoco_types::enums::*;
 pub use mujoco_types::{
