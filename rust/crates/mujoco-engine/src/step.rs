@@ -91,7 +91,7 @@ pub fn step(model: &MjModel, data: &mut MjData) {
                 discrete(model, data);
             }
         }
-        Err(_) => panic!("invalid integrator {}", model.opt.integrator),
+        Err(err) => panic!("invalid integrator {}: {err}", model.opt.integrator),
     }
 
     let slot = &mut data.timer[TimerType::Step as usize];
@@ -210,7 +210,7 @@ pub fn step_skip(model: &MjModel, data: &mut MjData, skipstage: Stage, skipsenso
                 discrete(model, data);
             }
         }
-        Err(_) => panic!("invalid integrator {}", model.opt.integrator),
+        Err(err) => panic!("invalid integrator {}: {err}", model.opt.integrator),
     }
 
     let slot = &mut data.timer[TimerType::Step as usize];

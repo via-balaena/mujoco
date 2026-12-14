@@ -1121,12 +1121,7 @@ pub(crate) mod ffi {
         ) -> f64;
 
         // Phase 4 constraints, islands, integrators, inverse, lengthrange, metric, derivs & sensors
-        pub fn mj_stepSkip(
-            m: *const mjModel,
-            d: *mut mjData,
-            skipstage: c_int,
-            skipsensor: c_int,
-        );
+        pub fn mj_stepSkip(m: *const mjModel, d: *mut mjData, skipstage: c_int, skipsensor: c_int);
         pub fn mj_Euler(m: *const mjModel, d: *mut mjData);
         pub fn mj_RungeKutta(m: *const mjModel, d: *mut mjData, n: c_int);
         pub fn mj_implicit(m: *const mjModel, d: *mut mjData);
@@ -1207,12 +1202,7 @@ pub(crate) mod ffi {
             nold: c_int,
         ) -> c_int;
 
-        pub fn mjd_subQuat(
-            qa: *const f64,
-            qb: *const f64,
-            da: *mut f64,
-            db: *mut f64,
-        );
+        pub fn mjd_subQuat(qa: *const f64, qb: *const f64, da: *mut f64, db: *mut f64);
         pub fn mjd_quatIntegrate(
             vel: *const f64,
             scale: f64,
@@ -5259,7 +5249,9 @@ impl OracleData<'_> {
         }
         #[cfg(not(has_c_oracle))]
         {
-            let _ = (con, dim, jacdifp, jacdifr, jac1p, jac2p, jac1r, jac2r, chain);
+            let _ = (
+                con, dim, jacdifp, jacdifr, jac1p, jac2p, jac1r, jac2r, chain,
+            );
             0
         }
     }

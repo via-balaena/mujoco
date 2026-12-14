@@ -709,11 +709,9 @@ fn union_constraint_trees(
                         tree2 = model.body_treeid[idx(model.site_bodyid[idx(tid2)])];
                     }
                 }
-                Ok(TrnType::So3) => {
-                    if tid >= 0 && tid2 >= 0 {
-                        tree1 = model.body_treeid[idx(model.site_bodyid[idx(tid)])];
-                        tree2 = model.body_treeid[idx(model.site_bodyid[idx(tid2)])];
-                    }
+                Ok(TrnType::So3) if tid >= 0 && tid2 >= 0 => {
+                    tree1 = model.body_treeid[idx(model.site_bodyid[idx(tid)])];
+                    tree2 = model.body_treeid[idx(model.site_bodyid[idx(tid2)])];
                 }
                 _ => {}
             }

@@ -101,8 +101,7 @@ pub type ContactFilterCallback = Arc<dyn Fn(ContactPairCandidate) -> bool + Send
 
 /// Per-model user sensor callback (`Stage` `stage`, `&[Real]` `qpos`, `&[Real]` `qvel`,
 /// `&[Real]` `qacc`, `&mut [Real]` `sensordata`).
-pub type SensorCallback =
-    Arc<dyn Fn(Stage, &[Real], &[Real], &[Real], &mut [Real]) + Send + Sync>;
+pub type SensorCallback = Arc<dyn Fn(Stage, &[Real], &[Real], &[Real], &mut [Real]) + Send + Sync>;
 
 /// Thread-safe (`Send + Sync`) per-model pipeline callbacks replacing C MuJoCo's global `mjcb_*`.
 #[derive(Clone, Default)]

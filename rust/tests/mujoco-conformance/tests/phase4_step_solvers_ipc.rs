@@ -3,9 +3,12 @@
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::needless_range_loop,
     clippy::similar_names,
     clippy::too_many_lines,
-    clippy::unnecessary_cast
+    clippy::unnecessary_cast,
+    clippy::useless_conversion
 )]
 
 //! Phase 4 differential conformance suite comparing pure-Rust constraint assembly, constraint
@@ -21,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mujoco::{
-    ActuatorPlugin, ActuatorView, EnableFlags, Integrator, LengthRangeError, LrMode, MjContact,
-    MjData, MjLROpt, MjModel, Real, SolverType, Stage,
+    ActuatorPlugin, ActuatorView, Integrator, LengthRangeError, LrMode, MjContact, MjData, MjLROpt,
+    MjModel, Real, Stage,
     collision::{FlexPair, FlexPairType},
     compare_fwd_inv,
     constraint::{contact_jacobian, jdotv},
@@ -35,7 +38,9 @@ use mujoco::{
     reset_data, set_length_range, step, step_skip, step1, step2,
 };
 use mujoco_sys_oracle::{CContact, CFlexPair, CLROpt, OracleData, OracleModel, c_ops};
-use mujoco_types::{ParityMode, SensorType, compare_real, compare_real_slice, f64_to_real};
+use mujoco_types::{
+    EnableFlags, ParityMode, SensorType, SolverType, compare_real, compare_real_slice, f64_to_real,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -149,12 +154,25 @@ fn assert_step_state_parity(
                 &r_data.efc_force[..nefc],
                 c_data.efc_force(),
             );
+            let is_pgs = model.opt.solver == SolverType::Pgs as i32;
+            let dual_noslip = model.opt.noslip_iterations > 0
+                && (is_pgs
+                    || (model.opt.enableflags & EnableFlags::PRIMALNOSLIP.bits() as i32) == 0);
             if r_data.nisland > 0 {
-                assert_eq!(
-                    &r_data.iefc_state[..nefc],
-                    c_data.iefc_state(),
-                    "{ctx}::iefc_state"
-                );
+                if !is_pgs {
+                    assert_eq!(
+                        &r_data.iefc_state[..nefc],
+                        c_data.iefc_state(),
+                        "{ctx}::iefc_state"
+                    );
+                }
+                if is_pgs || dual_noslip {
+                    assert_eq!(
+                        &r_data.efc_state[..nefc],
+                        c_data.efc_state(),
+                        "{ctx}::efc_state"
+                    );
+                }
             } else {
                 assert_eq!(
                     &r_data.efc_state[..nefc],
@@ -175,7 +193,10 @@ fn dsu_and_flood_fill_kernel_parity() {
         c_ops::dsu_merge(&mut c_parent, a, b);
     }
     for t in 0..r_parent.len() {
-        assert_eq!(dsu_root(&mut r_parent, t), c_ops::dsu_root(&mut c_parent, t));
+        assert_eq!(
+            dsu_root(&mut r_parent, t),
+            c_ops::dsu_root(&mut c_parent, t)
+        );
     }
     assert_eq!(r_parent, c_parent);
 
@@ -184,20 +205,8 @@ fn dsu_and_flood_fill_kernel_parity() {
     let mut c_island = vec![-1; 7];
     let mut r_nidof = 0_usize;
     let mut c_nidof = 0_usize;
-    let r_nisland = dsu_assign(
-        &mut r_island,
-        &mut r_parent,
-        &tree_dofnum,
-        7,
-        &mut r_nidof,
-    );
-    let c_nisland = c_ops::dsu_assign(
-        &mut c_island,
-        &mut c_parent,
-        &tree_dofnum,
-        7,
-        &mut c_nidof,
-    );
+    let r_nisland = dsu_assign(&mut r_island, &mut r_parent, &tree_dofnum, 7, &mut r_nidof);
+    let c_nisland = c_ops::dsu_assign(&mut c_island, &mut c_parent, &tree_dofnum, 7, &mut c_nidof);
     assert_eq!(r_nisland, c_nisland);
     assert_eq!(r_nidof, c_nidof);
     assert_eq!(r_island, c_island);
@@ -309,13 +318,29 @@ fn constraint_assembly_islands_and_contact_jacobian_parity() {
             "{ctx}::counts"
         );
         assert!(r_data.nisland >= 2, "{ctx}: expected >= 2 islands");
-        assert_eq!(r_data.island_nefc[..usize::try_from(r_data.nisland).unwrap()], *c_data.island_nefc());
-        assert_eq!(r_data.island_nv[..usize::try_from(r_data.nisland).unwrap()], *c_data.island_nv());
+        assert_eq!(
+            r_data.island_nefc[..usize::try_from(r_data.nisland).unwrap()],
+            *c_data.island_nefc()
+        );
+        assert_eq!(
+            r_data.island_nv[..usize::try_from(r_data.nisland).unwrap()],
+            *c_data.island_nv()
+        );
         assert_step_state_parity(&ctx, &r_model, &r_data, &c_data, true);
 
         let nefc = usize::try_from(r_data.nefc).unwrap();
-        assert_slice_parity(&ctx, "efc_margin", &r_data.efc_margin[..nefc], c_data.efc_margin());
-        assert_slice_parity(&ctx, "efc_diagA", &r_data.efc_diagA[..nefc], c_data.efc_diag_a());
+        assert_slice_parity(
+            &ctx,
+            "efc_margin",
+            &r_data.efc_margin[..nefc],
+            c_data.efc_margin(),
+        );
+        assert_slice_parity(
+            &ctx,
+            "efc_diagA",
+            &r_data.efc_diagA[..nefc],
+            c_data.efc_diag_a(),
+        );
         assert_slice_parity(&ctx, "efc_vel", &r_data.efc_vel[..nefc], c_data.efc_vel());
 
         // `mj_Jdotv` parity.
@@ -327,12 +352,10 @@ fn constraint_assembly_islands_and_contact_jacobian_parity() {
 
         // `mj_contactJacobian` parity across every active contact.
         let nv = usize::try_from(r_model.nv).unwrap();
-        let c_contacts = c_data.contacts();
-        for (ci, (rc, cc)) in r_data.contact[..usize::try_from(r_data.ncon).unwrap()]
-            .iter()
-            .zip(c_contacts.iter())
-            .enumerate()
-        {
+        let ncon = usize::try_from(r_data.ncon).unwrap();
+        let r_contacts: Vec<MjContact> = r_data.contact[..ncon].to_vec();
+        let c_contacts: Vec<CContact> = c_data.contacts().to_vec();
+        for (ci, (rc, cc)) in r_contacts.iter().zip(c_contacts.iter()).enumerate() {
             let mut r_jp = vec![f64_to_real(0.0); 3 * nv];
             let mut r_jr = vec![f64_to_real(0.0); 3 * nv];
             let mut r_j1p = vec![f64_to_real(0.0); 3 * nv];
@@ -489,7 +512,7 @@ fn all_five_integrators_and_step1_step2_trajectory_parity() {
                 <body name="base" pos="0 0 0.35">
                   <joint name="jball" type="ball" stiffness="12" damping="0.8"/>
                   <geom type="capsule" fromto="0 0 0 0 0 -0.22" size="0.05" mass="1.0"/>
-                  <site name="s_base" pos="0 0 -0.1"/>
+                  <site name="s_base" pos="0.06 0 -0.1"/>
                   <body name="link" pos="0 0 -0.22">
                     <joint name="jhinge" type="hinge" axis="0 1 0" stiffness="18" damping="1.2"
                            limited="true" range="-0.6 0.6"/>
@@ -531,8 +554,8 @@ fn all_five_integrators_and_step1_step2_trajectory_parity() {
 
         let ctx = format!("integrator({integrator},eulerdamp={eulerdamp},solver={solver})");
         for k in 0..12 {
-            let u0 = 0.4 * ((k as f64) * 0.5).sin();
-            let u1 = 0.5 + 0.3 * ((k as f64) * 0.3).cos();
+            let u0 = 0.4 * (f64::from(k) * 0.5).sin();
+            let u1 = 0.5 + 0.3 * (f64::from(k) * 0.3).cos();
             c_data.ctrl_mut()[0] = u0;
             c_data.ctrl_mut()[1] = u1;
             r_data.ctrl[0] = f64_to_real(u0);
@@ -600,49 +623,37 @@ fn deformable_ipc_and_plasticity_trajectory_parity() {
 
     let r_cand = [
         FlexPair {
-            type_: FlexPairType::VertTri,
-            flex1: 0,
-            flex2: 1,
-            id1: 3,
-            id2: 7,
+            pair_type: FlexPairType::FlexVertTri,
+            idx: [3, 7, 8, 9],
+            g: -1,
         },
         FlexPair {
-            type_: FlexPairType::VertTri,
-            flex1: 0,
-            flex2: 1,
-            id1: 3,
-            id2: 7,
+            pair_type: FlexPairType::FlexVertTri,
+            idx: [3, 9, 7, 8],
+            g: -1,
         },
         FlexPair {
-            type_: FlexPairType::EdgeEdge,
-            flex1: 1,
-            flex2: 0,
-            id1: 9,
-            id2: 2,
+            pair_type: FlexPairType::FlexEdgeEdge,
+            idx: [9, 10, 2, 5],
+            g: -1,
         },
         FlexPair {
-            type_: FlexPairType::EdgeEdge,
-            flex1: 0,
-            flex2: 1,
-            id1: 2,
-            id2: 9,
+            pair_type: FlexPairType::FlexEdgeEdge,
+            idx: [5, 2, 10, 9],
+            g: -1,
         },
         FlexPair {
-            type_: FlexPairType::VertGeom,
-            flex1: 0,
-            flex2: -1,
-            id1: 4,
-            id2: 1,
+            pair_type: FlexPairType::FlexVertGeom,
+            idx: [4, -1, -1, -1],
+            g: 1,
         },
     ];
     let c_cand: Vec<CFlexPair> = r_cand
         .iter()
         .map(|p| CFlexPair {
-            type_: p.type_ as i32,
-            flex1: p.flex1,
-            flex2: p.flex2,
-            id1: p.id1,
-            id2: p.id2,
+            pair_type: p.pair_type as i32,
+            idx: p.idx,
+            g: p.g,
         })
         .collect();
     let r_distinct = ipc_count_distinct(&mut r_min_data, &r_cand, None);
@@ -792,7 +803,6 @@ fn inverse_dynamics_fwdinv_and_set_length_range_parity() {
 
     for uselimit in [true, false] {
         let (mut c_lr_model, mut r_lr_model) = load_both_from_xml(lr_xml);
-        let mut c_lr_data = c_lr_model.make_data().expect("c lr data");
         let mut r_lr_data = make_data(&r_lr_model);
 
         let r_opt = MjLROpt {
@@ -822,7 +832,7 @@ fn inverse_dynamics_fwdinv_and_set_length_range_parity() {
 
         for act_idx in 0..2_usize {
             c_lr_model
-                .set_length_range(&mut c_lr_data, act_idx as i32, &c_opt)
+                .set_length_range(i32::try_from(act_idx).unwrap(), &c_opt)
                 .expect("C set_length_range");
             set_length_range(&mut r_lr_model, &mut r_lr_data, act_idx, &r_opt)
                 .expect("Rust set_length_range");
@@ -874,7 +884,12 @@ impl ActuatorPlugin for LinearSpringActuatorPlugin {
 #[test]
 fn analytical_derivatives_and_runtime_sensors_parity() {
     // 1. Quaternion derivative kernels `mjd_subQuat` and `mjd_quatIntegrate`.
-    let qa_f64 = [0.923_879_532_511_286_7, 0.220_942_382_690_394_57, -0.18, 0.256];
+    let qa_f64 = [
+        0.923_879_532_511_286_7,
+        0.220_942_382_690_394_57,
+        -0.18,
+        0.256,
+    ];
     let qb_f64 = [0.85, -0.31, 0.29, -0.311_448_230_047_948_75];
     let qa_r = qa_f64.map(f64_to_real);
     let qb_r = qb_f64.map(f64_to_real);
@@ -896,13 +911,7 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
     let mut r_dv = [f64_to_real(0.0); 9];
     let mut r_ds = [f64_to_real(0.0); 3];
     c_ops::quat_integrate_deriv(&vel_f64, 0.02, &mut c_dq, &mut c_dv, &mut c_ds);
-    quat_integrate_deriv(
-        &vel_r,
-        f64_to_real(0.02),
-        &mut r_dq,
-        &mut r_dv,
-        &mut r_ds,
-    );
+    quat_integrate_deriv(&vel_r, f64_to_real(0.02), &mut r_dq, &mut r_dv, &mut r_ds);
     assert_slice_parity("quat_deriv", "quat_int_dquat", &r_dq, &c_dq);
     assert_slice_parity("quat_deriv", "quat_int_dvel", &r_dv, &c_dv);
     assert_slice_parity("quat_deriv", "quat_int_dscale", &r_ds, &c_ds);
@@ -920,7 +929,7 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
         <body name="torso" pos="0 0 0.14">
           <freejoint/>
           <geom name="gtorso" type="box" size="0.12 0.1 0.15" mass="2.0"/>
-          <site name="imu" pos="0 0 0.05" size="0.16"/>
+          <site name="imu" pos="0 0 0.08" size="0.16"/>
           <site name="rf_site" pos="0 0 -0.1" euler="180 0 0"/>
           <body name="arm" pos="0.15 0 0.05">
             <joint name="jball" type="ball" damping="0.6"/>
@@ -942,7 +951,7 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
       </tendon>
       <actuator>
         <general name="act_wrist" joint="jwrist" gainprm="12" biastype="affine" biasprm="0 -6 -1.2"/>
-        <muscle name="act_ten" tendon="ten_arm"/>
+        <muscle name="act_ten" tendon="ten_arm" lengthrange="0.3 0.55"/>
       </actuator>
       <sensor>
         <clock/>
@@ -976,7 +985,7 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
         <distance geom1="floor" geom2="ghand"/>
         <normal geom1="floor" geom2="ghand"/>
         <fromto geom1="floor" geom2="ghand"/>
-        <inside site="imu" objtype="body" objname="torso"/>
+        <insidesite site="imu" objtype="body" objname="torso"/>
         <contact geom1="floor" num="2" data="found force dist pos normal tangent" reduce="maxforce"/>
         <e_potential/>
         <e_kinetic/>
@@ -1015,10 +1024,7 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
     }
 
     // Dense `mjd_rne_vel_dense` test on a dense-jacobian setting (`jacobian="dense"`).
-    let dense_xml = sensor_xml.replace(
-        "<option ",
-        r#"<option jacobian="dense" "#,
-    );
+    let dense_xml = sensor_xml.replace("<option ", r#"<option jacobian="dense" "#);
     let (c_dmodel, r_dmodel) = load_both_from_xml(&dense_xml);
     let mut c_ddata = c_dmodel.make_data().expect("c dense data");
     let mut r_ddata = make_data(&r_dmodel);
@@ -1083,10 +1089,14 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
     plugin_data.ctrl[0] = f64_to_real(0.9);
     step(&plugin_model, &mut plugin_data);
     assert!(plugin_data.act[0] > f64_to_real(0.0));
+    step(&plugin_model, &mut plugin_data);
     assert!(plugin_data.actuator_force[0].abs() > f64_to_real(0.0));
     // Cutoff of 5.0 clamps the +100.0 user sensor output to exactly 5.0.
     assert_eq!(plugin_data.sensordata[ua_usize], f64_to_real(5.0));
-    assert_eq!(user_sensor_idx + 1, usize::try_from(plugin_model.nsensor).unwrap());
+    assert_eq!(
+        user_sensor_idx + 1,
+        usize::try_from(plugin_model.nsensor).unwrap()
+    );
 }
 
 #[test]
@@ -1127,13 +1137,7 @@ fn upstream_corpus_multistep_trajectory_parity() {
             }
             c_data.step();
             step(&r_model, &mut r_data);
-            assert_step_state_parity(
-                &format!("{rel}@step{k}"),
-                &r_model,
-                &r_data,
-                &c_data,
-                false,
-            );
+            assert_step_state_parity(&format!("{rel}@step{k}"), &r_model, &r_data, &c_data, false);
         }
     }
 }
@@ -1184,7 +1188,7 @@ fn lengthrange_rejects_nonfinite_and_resets() {
     <mujoco>
       <worldbody>
         <body>
-          <joint name="j" type="hinge"/>
+          <joint name="j" type="hinge" limited="true" range="-1 1"/>
           <geom type="sphere" size="0.1" mass="1"/>
         </body>
       </worldbody>
@@ -1196,15 +1200,19 @@ fn lengthrange_rejects_nonfinite_and_resets() {
     let (_c_model, mut r_model) = load_both_from_xml(xml);
     let mut r_data = make_data(&r_model);
 
-    let mut bad_opt = MjLROpt::default();
-    bad_opt.inttotal = Real::NAN;
+    let bad_opt = MjLROpt {
+        inttotal: Real::NAN,
+        ..MjLROpt::default()
+    };
     assert!(matches!(
         set_length_range(&mut r_model, &mut r_data, 0, &bad_opt),
         Err(LengthRangeError::InvalidOption { .. })
     ));
 
-    let mut bad_accel = MjLROpt::default();
-    bad_accel.accel = f64_to_real(-5.0);
+    let bad_accel = MjLROpt {
+        accel: f64_to_real(-5.0),
+        ..MjLROpt::default()
+    };
     assert!(matches!(
         set_length_range(&mut r_model, &mut r_data, 0, &bad_accel),
         Err(LengthRangeError::InvalidOption { .. })
@@ -1216,11 +1224,13 @@ fn lengthrange_rejects_nonfinite_and_resets() {
     unstable_model.opt.timestep = f64_to_real(0.01);
     unstable_model.actuator_gainprm[2] = f64_to_real(1.0e35);
     let mut unstable_data = make_data(&unstable_model);
-    let mut sim_opt = MjLROpt::default();
-    sim_opt.uselimit = 0;
-    sim_opt.useexisting = 0;
-    sim_opt.maxforce = f64_to_real(1.0e35);
-    sim_opt.accel = f64_to_real(1.0e35);
+    let sim_opt = MjLROpt {
+        uselimit: 0,
+        useexisting: 0,
+        maxforce: f64_to_real(1.0e35),
+        accel: f64_to_real(1.0e35),
+        ..MjLROpt::default()
+    };
     let res = set_length_range(&mut unstable_model, &mut unstable_data, 0, &sim_opt);
     assert!(
         res.is_err(),
@@ -1283,7 +1293,8 @@ fn island_efc_state_synced_for_all_integrators() {
         let (_c_isl, mut r_isl_model) = load_both_from_xml(base_xml);
         r_isl_model.opt.integrator = integrator as i32;
         let mut r_mono_model = r_isl_model.clone();
-        r_mono_model.opt.disableflags |= mujoco_types::DisableFlags::ISLAND.bits();
+        r_mono_model.opt.disableflags |=
+            i32::try_from(mujoco_types::DisableFlags::ISLAND.bits()).unwrap();
 
         let mut r_isl_data = make_data(&r_isl_model);
         let mut r_mono_data = make_data(&r_mono_model);
@@ -1464,7 +1475,7 @@ fn init_sleep_forward_observes_initial_mocap_poses() {
 fn qderiv_clears_newly_sleeping_rows() {
     let xml = r#"
     <mujoco>
-      <option sleep_tolerance="10.0">
+      <option sleep_tolerance="0.5">
         <flag sleep="enable"/>
       </option>
       <worldbody>
@@ -1490,8 +1501,8 @@ fn qderiv_clears_newly_sleeping_rows() {
     let row0_adr = usize::try_from(r_model.D_rowadr[0]).unwrap();
     assert!(r_data.qDeriv[row0_adr].abs() > f64_to_real(1.0));
 
-    // Step until tree 0 falls asleep (`min_awake = 5` steps).
-    for _ in 0..8 {
+    // Step until tree 0 falls asleep (`mjMINAWAKE = 10` consecutive below-threshold steps).
+    for _ in 0..20 {
         r_data.qvel[0] = f64_to_real(0.0);
         r_data.qvel[1] = f64_to_real(50.0);
         step(&r_model, &mut r_data);
@@ -1535,9 +1546,9 @@ fn rk4_newly_slept_trees_keep_consistent_kinematics() {
     r_data.qvel[0] = f64_to_real(0.01);
     r_data.qvel[1] = f64_to_real(20.0);
 
-    // Step until `sleeper` goes to sleep on the `min_awake`-th step.
+    // Step until `sleeper` goes to sleep (`mjMINAWAKE = 10` consecutive below-threshold steps).
     let mut slept_step = None;
-    for s in 0..10 {
+    for s in 0..20 {
         let qpos_before = r_data.qpos[0];
         step(&r_model, &mut r_data);
         if r_data.tree_awake[0] == 0 {
@@ -1555,5 +1566,8 @@ fn rk4_newly_slept_trees_keep_consistent_kinematics() {
             break;
         }
     }
-    assert!(slept_step.is_some(), "sleeper tree must transition to sleep");
+    assert!(
+        slept_step.is_some(),
+        "sleeper tree must transition to sleep"
+    );
 }

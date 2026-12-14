@@ -678,7 +678,7 @@ fn merge_active_set(
         rem[v] = if lv > 0.0 { lv } else { 0.0 };
     }
     let mask = cap - 1;
-    let mut amerge = Vec::with_capacity(bound);
+    let mut amerge: Vec<IpcCon> = Vec::with_capacity(bound);
 
     // 1) Keep existing pairs that have not aged out.
     for (c, old_c) in aset.iter().enumerate() {
@@ -1239,16 +1239,12 @@ fn flex_node_elastic_mass(model: &MjModel, data: &mut MjData, fi: usize, emass: 
                     }
                 }
                 for t in 0..nce {
-                    let mt = &model.flex_bending
-                        [m_base_off + MJ_SHELL_BEND_SIZE * t..m_base_off + MJ_SHELL_BEND_SIZE * (t + 1)];
+                    let mt = &model.flex_bending[m_base_off + MJ_SHELL_BEND_SIZE * t
+                        ..m_base_off + MJ_SHELL_BEND_SIZE * (t + 1)];
                     if is_zero(mt) {
                         continue;
                     }
-                    let elem_t = [
-                        topo.elem[3 * t],
-                        topo.elem[3 * t + 1],
-                        topo.elem[3 * t + 2],
-                    ];
+                    let elem_t = [topo.elem[3 * t], topo.elem[3 * t + 1], topo.elem[3 * t + 2]];
                     let eedge_t = [
                         topo.elemedge[3 * t],
                         topo.elemedge[3 * t + 1],
@@ -1742,19 +1738,13 @@ fn points(
                         inp.nxbuf[3 * ln + c] = inp.nxold[3 * ni + c] + h * s;
                     }
                 } else {
-                    inp.nxbuf[3 * ln..3 * ln + 3]
-                        .copy_from_slice(&inp.nxold[3 * ni..3 * ni + 3]);
+                    inp.nxbuf[3 * ln..3 * ln + 3].copy_from_slice(&inp.nxold[3 * ni..3 * ni + 3]);
                 }
             }
             flex_interp_nodes(model, fk, &mut inp.nxbuf[..3 * nn]);
             let off_k = 3 * idx(fxadr[k]);
             let nv_k = 3 * idx(model.flex_vertnum[fk]);
-            let _ = flex_interp_vert(
-                model,
-                fk,
-                &inp.nxbuf[..3 * nn],
-                &mut x[off_k..off_k + nv_k],
-            );
+            let _ = flex_interp_vert(model, fk, &inp.nxbuf[..3 * nn], &mut x[off_k..off_k + nv_k]);
         }
     }
 }
@@ -1916,11 +1906,7 @@ fn efc_publish(
                 colind[adr + 3 * n_pt + i] = esxdof[xadr + i];
                 j_mat[adr + 3 * n_pt + i] = esxval[xadr + i];
             }
-            sort_col_val(
-                &mut colind[adr..adr + n],
-                &mut j_mat[adr..adr + n],
-                n,
-            );
+            sort_col_val(&mut colind[adr..adr + n], &mut j_mat[adr..adr + n], n);
             let mut w = 0_usize;
             for i in 0..n {
                 if w > 0 && colind[adr + w - 1] == colind[adr + i] {
@@ -2403,22 +2389,18 @@ fn build_adh_params(
             let f2 = idx(flist[k2]);
             let p1 = model.flex_priority[f1];
             let p2 = model.flex_priority[f2];
-            let mut s1 = if p1 >= p2
-                && model.flex_adhesion[f1].is_finite()
-                && adh.da_flex[k1] > MJ_MINVAL
-            {
-                model.flex_adhesion[f1]
-            } else {
-                0.0
-            };
-            let mut s2 = if p2 >= p1
-                && model.flex_adhesion[f2].is_finite()
-                && adh.da_flex[k2] > MJ_MINVAL
-            {
-                model.flex_adhesion[f2]
-            } else {
-                0.0
-            };
+            let mut s1 =
+                if p1 >= p2 && model.flex_adhesion[f1].is_finite() && adh.da_flex[k1] > MJ_MINVAL {
+                    model.flex_adhesion[f1]
+                } else {
+                    0.0
+                };
+            let mut s2 =
+                if p2 >= p1 && model.flex_adhesion[f2].is_finite() && adh.da_flex[k2] > MJ_MINVAL {
+                    model.flex_adhesion[f2]
+                } else {
+                    0.0
+                };
             if s1 <= 0.0 && s2 <= 0.0 {
                 continue;
             }
@@ -2557,22 +2539,18 @@ fn cand_adh_range(
         }
         let p_f = model.flex_priority[f];
         let p_g = model.geom_priority[g];
-        let da_f = if p_f >= p_g
-            && model.flex_adhesion[f].is_finite()
-            && model.flex_adhesion[f] > 0.0
-        {
-            adh.da_flex[k]
-        } else {
-            0.0
-        };
-        let da_g = if p_g >= p_f
-            && model.geom_adhesion[g].is_finite()
-            && model.geom_adhesion[g] > 0.0
-        {
-            adh_valid_range(model.geom_gap[g], adh.ghat)
-        } else {
-            0.0
-        };
+        let da_f =
+            if p_f >= p_g && model.flex_adhesion[f].is_finite() && model.flex_adhesion[f] > 0.0 {
+                adh.da_flex[k]
+            } else {
+                0.0
+            };
+        let da_g =
+            if p_g >= p_f && model.geom_adhesion[g].is_finite() && model.geom_adhesion[g] > 0.0 {
+                adh_valid_range(model.geom_gap[g], adh.ghat)
+            } else {
+                0.0
+            };
         return if da_f > da_g { da_f } else { da_g };
     }
     if pair.pair_type == FlexPairType::FlexVertTri {
@@ -4226,16 +4204,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     };
 
     // Initial broadphase query and persistent active-set arena reservation.
-    let mut ctopo = cand_topo_init(
-        model,
-        data,
-        nfv,
-        &fidx,
-        Some(&pjnv),
-        &flist,
-        &fxadr,
-        nfd,
-    );
+    let mut ctopo = cand_topo_init(model, data, nfv, &fidx, Some(&pjnv), &flist, &fxadr, nfd);
     let cand0 = candidates_topo(
         model,
         data,
@@ -4297,10 +4266,10 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     }
 
     let init_naset = cand0.len();
-    let Ok(aset_span) = data
-        .arena
-        .alloc_arena(init_naset.max(1) * size_of::<IpcCon>(), align_of::<IpcCon>())
-    else {
+    let Ok(aset_span) = data.arena.alloc_arena(
+        init_naset.max(1) * size_of::<IpcCon>(),
+        align_of::<IpcCon>(),
+    ) else {
         let _ = data.arena.free_stack(outer_mark);
         panic!(
             "arena too small for the IPC active set ({init_naset} pairs): increase the model's memory"
@@ -4489,7 +4458,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     let mut stall = 0_i32;
     let mut hold_1d = 0_i32;
     let mut last_ls_alpha: Real = 1.0;
-    let mut nefc_qp = 0_usize;
+    let mut nefc_qp;
 
     for outer in 0..outer_cap {
         if nown == 0 {
@@ -4534,18 +4503,8 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 let mut f_vec = vec![0.0 as Real; wncon];
                 let mut d_vec = vec![0.0 as Real; wncon];
                 build_adh_params(
-                    model,
-                    data,
-                    adh_st,
-                    &flist,
-                    &fxadr,
-                    &pt2flex,
-                    &pt2vg,
-                    &rad,
-                    &aset,
-                    &xfree,
-                    &mut f_vec,
-                    &mut d_vec,
+                    model, data, adh_st, &flist, &fxadr, &pt2flex, &pt2vg, &rad, &aset, &xfree,
+                    &mut f_vec, &mut d_vec,
                 );
                 adh_fmax_cur = Some(f_vec);
                 adh_da_cur = Some(d_vec);
@@ -5133,13 +5092,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         if let Some(mark) = adh_outer_mark {
             let _ = data.arena.free_stack(mark);
         }
-        age_step(
-            &mut data.flexvert_conage,
-            &aset,
-            &pt2vg,
-            npt,
-            &mut ageload,
-        );
+        age_step(&mut data.flexvert_conage, &aset, &pt2vg, npt, &mut ageload);
 
         for v in 0..npt {
             if fidx[v] >= 0 || pjnv[v] > 0 {

@@ -24,15 +24,16 @@ use core::cmp::Ordering;
 use core::mem::{align_of, size_of};
 
 use mujoco_types::{
-    ConeType, ConstraintState, ConstraintType, EnableFlags, MJ_MINVAL, MJ_NISLAND, MJ_NSOLVER,
-    MjContact, MjData, MjModel, MjSolverStat, Real, WarningType, i32_to_real, usize_to_real,
+    Arena, ConeType, ConstraintState, ConstraintType, EnableFlags, MJ_MINVAL, MJ_NISLAND,
+    MJ_NSOLVER, MjContact, MjData, MjModel, MjSolverStat, Real, WarningType, i32_to_real,
+    usize_to_real,
 };
 
 use crate::core_util::{eff_use_qh, is_sparse, model_enabled, mul_jac_t_vec, warning};
 use crate::math::{
-    add, add_to, add_to_scl, copy, copy3, dot, dot3, mju_clip, mju_max, mju_min, mul_mat_t_vec,
+    add, add_to, add_to_scl, copy, dot, dot3, mju_clip, mju_max, mju_min, mul_mat_t_vec,
     mul_mat_vec, mul_mat_vec3, mul_vec_mat_vec, norm, norm3, scl, scl_in_place, sqr_mat_td_impl,
-    sub, sub_from, zero, zero3,
+    sub, sub_from, zero,
 };
 use crate::solve::{
     chol_factor, chol_solve, chol_solve_sparse, chol_update, chol_update_sparse, qcqp, qcqp2,
@@ -151,6 +152,7 @@ fn v4_addseq(acc: Real, v: V4) -> Real {
 
 /// Flip the IEEE-754 sign bit of selected lanes matching `v4_xorsign(v, s0, s1, s2, s3)`.
 #[inline]
+#[allow(clippy::fn_params_excessive_bools)]
 fn v4_xorsign(v: V4, s0: bool, s1: bool, s2: bool, s3: bool) -> V4 {
     [
         if s0 { -v[0] } else { v[0] },
@@ -243,11 +245,7 @@ fn v4_load4x3(src: &[Real]) -> (V4, V4, V4) {
 /// Worst-case downward stack bytes for an allocation of `bytes` with `alignment` (`mj_stackBytes`).
 #[inline]
 const fn stack_bytes(bytes: usize, alignment: usize) -> usize {
-    if bytes == 0 {
-        0
-    } else {
-        bytes + alignment - 1
-    }
+    if bytes == 0 { 0 } else { bytes + alignment - 1 }
 }
 
 /// Worst-case stack frame header bytes (`mj_stackFrameBytes`).
@@ -256,15 +254,22 @@ const fn stack_frame_bytes() -> usize {
     stack_bytes(2 * size_of::<usize>(), align_of::<usize>())
 }
 
+/// Reserve `count * size_of::<T>()` bytes on an `Arena`'s downward stack when `count > 0`,
+/// updating `pstack`, `maxuse_stack`, and `maxuse_arena` identically to `mjSTACKALLOC`.
+#[inline]
+fn record_stack_alloc_arena<T>(arena: &mut Arena, count: usize) {
+    if count > 0
+        && let Some(bytes) = count.checked_mul(size_of::<T>())
+    {
+        let _ = arena.alloc_stack(bytes, align_of::<T>());
+    }
+}
+
 /// Reserve `count * size_of::<T>()` bytes on `data.arena`'s downward stack when `count > 0`,
 /// updating `pstack`, `maxuse_stack`, and `maxuse_arena` identically to `mjSTACKALLOC`.
 #[inline]
 fn record_stack_alloc<T>(data: &mut MjData, count: usize) {
-    if count > 0 {
-        if let Some(bytes) = count.checked_mul(size_of::<T>()) {
-            let _ = data.arena.alloc_stack(bytes, align_of::<T>());
-        }
-    }
+    record_stack_alloc_arena::<T>(&mut data.arena, count);
 }
 
 // ------------------------------ Private BLAS, sparse & Cholesky helpers ------------------------------
@@ -554,7 +559,7 @@ fn min_degree(
 const MJ_MAX_SUPER: usize = 8;
 
 /// Column-based symbolic sparsity builder for lower-triangular `M^T * M` (`mju_sqrMatTDSparseSymbolic`).
-fn sqr_mat_td_sparse_symbolic(
+pub(crate) fn sqr_mat_td_sparse_symbolic(
     res_rownnz: &mut [i32],
     res_rowadr: &mut [i32],
     mut res_colind: Option<&mut [i32]>,
@@ -569,7 +574,7 @@ fn sqr_mat_td_sparse_symbolic(
     rowadr_t: &[i32],
     colind_t: &[i32],
     rowsuper_t: Option<&[i32]>,
-    data: &mut MjData,
+    arena: &mut Arena,
 ) -> usize {
     if nc == 0 || nr == 0 {
         if nc > 0 {
@@ -584,9 +589,9 @@ fn sqr_mat_td_sparse_symbolic(
         return 0;
     }
 
-    let mark = data.arena.mark_stack();
-    record_stack_alloc::<i32>(data, nc);
-    record_stack_alloc::<i32>(data, nr);
+    let mark = arena.mark_stack();
+    record_stack_alloc_arena::<i32>(arena, nc);
+    record_stack_alloc_arena::<i32>(arena, nr);
 
     let colsuper = rowsuper_t.filter(|cs| cs[..nc].iter().any(|&v| v != 0));
 
@@ -757,7 +762,7 @@ fn sqr_mat_td_sparse_symbolic(
     }
 
     if let (Some(out_colind), Some(diagind)) = (res_colind, res_diagind) {
-        record_stack_alloc::<i32>(data, nc);
+        record_stack_alloc_arena::<i32>(arena, nc);
         let lower_nnz = res_rownnz[..nc].to_vec();
         for r in 0..nc {
             diagind[r] = if lower_nnz[r] != 0 {
@@ -778,7 +783,7 @@ fn sqr_mat_td_sparse_symbolic(
         }
     }
 
-    let _ = data.arena.free_stack(mark);
+    let _ = arena.free_stack(mark);
     idx(res_rowadr[nc - 1] + res_rownnz[nc - 1])
 }
 
@@ -838,14 +843,7 @@ fn load_scale8(
 }
 
 #[inline]
-fn accum_off_diag4(
-    buffer: &mut [Real],
-    ind: &[i32],
-    val: &[Real],
-    sc: V4,
-    mut j: usize,
-    r: usize,
-) {
+fn accum_off_diag4(buffer: &mut [Real], ind: &[i32], val: &[Real], sc: V4, mut j: usize, r: usize) {
     loop {
         let c = idx(ind[j]);
         if c >= r {
@@ -877,7 +875,10 @@ fn accum_off_diag8(
         let vk = v4_splat(val[j]);
         let cur_lo = v4_load(&buffer[base..base + 4]);
         let cur_hi = v4_load(&buffer[base + 4..base + 8]);
-        v4_store(&mut buffer[base..base + 4], v4_add(cur_lo, v4_mul(sc_lo, vk)));
+        v4_store(
+            &mut buffer[base..base + 4],
+            v4_add(cur_lo, v4_mul(sc_lo, vk)),
+        );
         v4_store(
             &mut buffer[base + 4..base + 8],
             v4_add(cur_hi, v4_mul(sc_hi, vk)),
@@ -1118,7 +1119,7 @@ fn sqr_mat_super8(
 
 /// Supernode numeric phase for sparse weighted matrix squaring `M^T * diag(D) * M` (`mju_sqrMatTDSparseNumeric`).
 #[allow(clippy::float_cmp)]
-fn sqr_mat_td_sparse_numeric(
+pub(crate) fn sqr_mat_td_sparse_numeric(
     res: &mut [Real],
     nc: usize,
     res_rownnz: &[i32],
@@ -1135,14 +1136,14 @@ fn sqr_mat_td_sparse_numeric(
     colind_t: &[i32],
     rowsuper_t: Option<&[i32]>,
     diag: Option<&[Real]>,
-    data: &mut MjData,
+    arena: &mut Arena,
 ) {
     if nc == 0 {
         return;
     }
 
-    let mark = data.arena.mark_stack();
-    record_stack_alloc::<Real>(data, nc * MJ_MAX_SUPER);
+    let mark = arena.mark_stack();
+    record_stack_alloc_arena::<Real>(arena, nc * MJ_MAX_SUPER);
 
     let mut buffer = vec![0.0 as Real; nc * MJ_MAX_SUPER];
     let mut buf_zeroed = 0_usize;
@@ -1181,10 +1182,8 @@ fn sqr_mat_td_sparse_numeric(
 
         if ns == 1 {
             let res_adr = idx(res_rowadr[r]);
-            let res_nnz = res_diagind.map_or_else(
-                || idx(res_rownnz[r]),
-                |di| idx(di[r]) - res_adr + 1,
-            );
+            let res_nnz =
+                res_diagind.map_or_else(|| idx(res_rownnz[r]), |di| idx(di[r]) - res_adr + 1);
             let off_nnz = res_nnz - 1;
             let mut diag_r: Real = 0.0;
 
@@ -1235,10 +1234,8 @@ fn sqr_mat_td_sparse_numeric(
             for s in 0..ns {
                 let row = r + s;
                 let adr = idx(res_rowadr[row]);
-                let nnz = res_diagind.map_or_else(
-                    || idx(res_rownnz[row]),
-                    |di| idx(di[row]) - adr + 1,
-                );
+                let nnz =
+                    res_diagind.map_or_else(|| idx(res_rownnz[row]), |di| idx(di[row]) - adr + 1);
                 res_adr_s[s] = adr;
                 off_nnz_s[s] = nnz - (s + 1);
                 if off_nnz_s[s] != 0 {
@@ -1257,20 +1254,40 @@ fn sqr_mat_td_sparse_numeric(
             let col_t_r = &colind_t[adr_r..adr_r + nnz_t_r];
             if ns <= 4 {
                 sqr_mat_super4(
-                    &mut block, &mut buffer, mat, rowadr, colind, diag, &mat_t_s, col_t_r, nnz_t_r,
-                    r, ns, any_off,
+                    &mut block,
+                    &mut buffer,
+                    mat,
+                    rowadr,
+                    colind,
+                    diag,
+                    &mat_t_s,
+                    col_t_r,
+                    nnz_t_r,
+                    r,
+                    ns,
+                    any_off,
                 );
             } else {
                 sqr_mat_super8(
-                    &mut block, &mut buffer, mat, rowadr, colind, diag, &mat_t_s, col_t_r, nnz_t_r,
-                    r, ns, any_off,
+                    &mut block,
+                    &mut buffer,
+                    mat,
+                    rowadr,
+                    colind,
+                    diag,
+                    &mat_t_s,
+                    col_t_r,
+                    nnz_t_r,
+                    r,
+                    ns,
+                    any_off,
                 );
             }
 
             for s in 0..ns {
                 let off_s = off_nnz_s[s];
                 let res_ind = &res_colind[res_adr_s[s]..res_adr_s[s] + off_s];
-                let res_val = &mut res[res_adr_s[s]..res_adr_s[s] + off_s + s + 1];
+                let res_val = &mut res[res_adr_s[s]..=(res_adr_s[s] + off_s + s)];
                 for j in 0..off_s {
                     let c = idx(res_ind[j]);
                     res_val[j] = buffer[c * MJ_MAX_SUPER + s];
@@ -1286,7 +1303,7 @@ fn sqr_mat_td_sparse_numeric(
     }
 
     if let Some(diagind) = res_diagind {
-        record_stack_alloc::<i32>(data, nc);
+        record_stack_alloc_arena::<i32>(arena, nc);
         let mut upper_pos: Vec<usize> = (0..nc).map(|row| idx(diagind[row] + 1)).collect();
         for row in 0..nc {
             let adr = idx(res_rowadr[row]);
@@ -1306,7 +1323,7 @@ fn sqr_mat_td_sparse_numeric(
         }
     }
 
-    let _ = data.arena.free_stack(mark);
+    let _ = arena.free_stack(mark);
 }
 
 // ------------------------------ Symbolic & Numeric Sparse Reverse-Cholesky ------------------------------
@@ -1610,11 +1627,7 @@ fn chol_factor_symbolic(
 
 #[inline]
 fn chol_load(p: &[Real], width: usize) -> V4 {
-    if width == 4 {
-        v4_load(p)
-    } else {
-        v4_load3(p)
-    }
+    if width == 4 { v4_load(p) } else { v4_load3(p) }
 }
 
 #[inline]
@@ -1627,12 +1640,7 @@ fn chol_store(p: &mut [Real], v: V4, width: usize) {
 }
 
 #[inline]
-fn chol_splat_scales(
-    ns: usize,
-    batch: usize,
-    s_off: usize,
-    p: &[&[Real]; 4],
-) -> [[V4; 4]; 3] {
+fn chol_splat_scales(ns: usize, batch: usize, s_off: usize, p: &[&[Real]; 4]) -> [[V4; 4]; 3] {
     let mut s4 = [[[0.0 as Real; 4]; 4]; 3];
     for t in 0..ns {
         for b in 0..batch {
@@ -1679,15 +1687,15 @@ fn chol_update_step_simd(
     }
 
     chol_store(&mut dptr0[dst..], a0, width);
-    if ns >= 2 {
-        if let Some(ref mut d1) = dptr1 {
-            chol_store(&mut d1[dst..], a1, width);
-        }
+    if ns >= 2
+        && let Some(ref mut d1) = dptr1
+    {
+        chol_store(&mut d1[dst..], a1, width);
     }
-    if ns >= 3 {
-        if let Some(ref mut d2) = dptr2 {
-            chol_store(&mut d2[dst..], a2, width);
-        }
+    if ns >= 3
+        && let Some(ref mut d2) = dptr2
+    {
+        chol_store(&mut d2[dst..], a2, width);
     }
 }
 
@@ -1714,23 +1722,23 @@ fn chol_update_step_scalar(
     }
     dptr0[dst] = a0;
 
-    if ns >= 2 {
-        if let Some(ref mut d1) = dptr1 {
-            let mut a1 = d1[dst];
-            for b in 0..batch {
-                a1 -= p[b][s_off - 1] * v[b];
-            }
-            d1[dst] = a1;
+    if ns >= 2
+        && let Some(ref mut d1) = dptr1
+    {
+        let mut a1 = d1[dst];
+        for b in 0..batch {
+            a1 -= p[b][s_off - 1] * v[b];
         }
+        d1[dst] = a1;
     }
-    if ns >= 3 {
-        if let Some(ref mut d2) = dptr2 {
-            let mut a2 = d2[dst];
-            for b in 0..batch {
-                a2 -= p[b][s_off - 2] * v[b];
-            }
-            d2[dst] = a2;
+    if ns >= 3
+        && let Some(ref mut d2) = dptr2
+    {
+        let mut a2 = d2[dst];
+        for b in 0..batch {
+            a2 -= p[b][s_off - 2] * v[b];
         }
+        d2[dst] = a2;
     }
 }
 
@@ -1757,14 +1765,15 @@ fn chol_update_tail(
         }
         dptr0[pos] = a0;
 
-        if u == 0 && ns >= 3 {
-            if let Some(ref mut d1) = dptr1 {
-                let mut a1 = d1[pos];
-                for b in 0..batch {
-                    a1 -= v[b] * v[b];
-                }
-                d1[pos] = a1;
+        if u == 0
+            && ns >= 3
+            && let Some(ref mut d1) = dptr1
+        {
+            let mut a1 = d1[pos];
+            for b in 0..batch {
+                a1 -= v[b] * v[b];
             }
+            d1[pos] = a1;
         }
     }
 }
@@ -1957,61 +1966,60 @@ fn chol_init_mapped_h(
             n_match = Some(m + 1);
         }
 
-        if let Some(n_m) = n_match {
-            if (n_m == n2 || ci2[n_m] > r2)
-                && (n_m == n1 || ci1[n_m] > r2)
-                && (n_m == n0 || ci0[n_m] > r2)
-            {
-                let v0 = &h_mat[h0..h0 + n0];
-                let v1 = &h_mat[h1..h1 + n1];
-                let v2 = &h_mat[h2..h2 + n2];
-                let l1 = lptr1.as_deref_mut().expect("ns==3 has lptr1");
-                let l2 = lptr2.as_deref_mut().expect("ns==3 has lptr2");
-                let n_off = l_nnz - 3;
-                let mut j = 0_usize;
+        if let Some(n_m) = n_match
+            && (n_m == n2 || ci2[n_m] > r2)
+            && (n_m == n1 || ci1[n_m] > r2)
+            && (n_m == n0 || ci0[n_m] > r2)
+        {
+            let v0 = &h_mat[h0..h0 + n0];
+            let v1 = &h_mat[h1..h1 + n1];
+            let v2 = &h_mat[h2..h2 + n2];
+            let l1 = lptr1.as_deref_mut().expect("ns==3 has lptr1");
+            let l2 = lptr2.as_deref_mut().expect("ns==3 has lptr2");
+            let n_off = l_nnz - 3;
+            let mut j = 0_usize;
 
-                for i in 0..n_m {
-                    let c = ci2[i];
-                    while l_colptr[j] < c {
-                        lptr0[j] = 0.0;
-                        l1[j] = 0.0;
-                        l2[j] = 0.0;
-                        j += 1;
-                    }
-                    lptr0[j] = v0[i];
-                    l1[j] = v1[i];
-                    l2[j] = v2[i];
-                    j += 1;
-                }
-                while j <= n_off {
+            for i in 0..n_m {
+                let c = ci2[i];
+                while l_colptr[j] < c {
                     lptr0[j] = 0.0;
                     l1[j] = 0.0;
                     l2[j] = 0.0;
                     j += 1;
                 }
-
-                let r1_i32 = to_i32(r - 1);
-                let r0_i32 = to_i32(r);
-                l1[n_off + 1] = if n_m < n1 && ci1[n_m] == r1_i32 {
-                    v1[n_m]
-                } else {
-                    0.0
-                };
-                let mut i0 = n_m;
-                lptr0[n_off + 1] = if i0 < n0 && ci0[i0] == r1_i32 {
-                    let val = v0[i0];
-                    i0 += 1;
-                    val
-                } else {
-                    0.0
-                };
-                lptr0[n_off + 2] = if i0 < n0 && ci0[i0] == r0_i32 {
-                    v0[i0]
-                } else {
-                    0.0
-                };
-                return;
+                lptr0[j] = v0[i];
+                l1[j] = v1[i];
+                l2[j] = v2[i];
+                j += 1;
             }
+            while j <= n_off {
+                lptr0[j] = 0.0;
+                l1[j] = 0.0;
+                l2[j] = 0.0;
+                j += 1;
+            }
+
+            let r1_i32 = to_i32(r - 1);
+            let r0_i32 = to_i32(r);
+            l1[n_off + 1] = if n_m < n1 && ci1[n_m] == r1_i32 {
+                v1[n_m]
+            } else {
+                0.0
+            };
+            let mut i0 = n_m;
+            lptr0[n_off + 1] = if i0 < n0 && ci0[i0] == r1_i32 {
+                let val = v0[i0];
+                i0 += 1;
+                val
+            } else {
+                0.0
+            };
+            lptr0[n_off + 2] = if i0 < n0 && ci0[i0] == r0_i32 {
+                v0[i0]
+            } else {
+                0.0
+            };
+            return;
         }
     }
 
@@ -2745,7 +2753,8 @@ fn residual(
         while j < dim {
             let adr = idx(rowadr[i + j]);
             let nnz = idx(rownnz[i + j]);
-            res[j] = b[i + j] + dot_sparse(&ar[adr..adr + nnz], force, nnz, &colind[adr..adr + nnz]);
+            res[j] =
+                b[i + j] + dot_sparse(&ar[adr..adr + nnz], force, nnz, &colind[adr..adr + nnz]);
             j += 1;
         }
     } else {
@@ -2802,7 +2811,13 @@ fn cost_change3(a: &[Real; 9], force: &mut [Real], oldforce: &[Real; 3], res: &[
     change
 }
 
-fn cost_change(a: &[Real], force: &mut [Real], oldforce: &[Real], res: &[Real], dim: usize) -> Real {
+fn cost_change(
+    a: &[Real],
+    force: &mut [Real],
+    oldforce: &[Real],
+    res: &[Real],
+    dim: usize,
+) -> Real {
     if dim == 3 {
         let a9: [Real; 9] = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]];
         let old3: [Real; 3] = [oldforce[0], oldforce[1], oldforce[2]];
@@ -2822,7 +2837,8 @@ fn cost_change(a: &[Real], force: &mut [Real], oldforce: &[Real], res: &[Real], 
     } else {
         let mut delta = [0.0 as Real; 6];
         sub(&mut delta[..dim], &force[..dim], &oldforce[..dim]);
-        mul_vec_mat_vec(&delta[..dim], a, &delta[..dim], dim) / 2.0 + dot(&delta[..dim], &res[..dim])
+        mul_vec_mat_vec(&delta[..dim], a, &delta[..dim], dim) / 2.0
+            + dot(&delta[..dim], &res[..dim])
     };
 
     if change > 1e-10 {
@@ -2960,6 +2976,7 @@ fn dual_state_impl(
         let mut c = ne + nf;
         while c < nefc {
             let i = efclist.map_or(c, |el| idx(el[c]));
+            #[allow(clippy::if_not_else)]
             if efc_type[i] != ell_type {
                 let active = force[i] > 0.0;
                 let result = if active { quad_i32 } else { sat_i32 };
@@ -3173,33 +3190,19 @@ fn inertia_scale(model: &MjModel, data: &MjData, island: i32) -> Real {
     1.0 / mju_max(MJ_MINVAL, trace)
 }
 
-/// Sync solved `efc_force` and `efc_state` entries into `iefc_force` and `iefc_state` for `island`
-/// so separate safe-Rust `Vec`s remain consistent for both `nisland == 1` and `nisland > 1`.
-fn sync_dual_island_outputs(
-    data: &mut MjData,
-    iefcadr: usize,
-    nefc: usize,
-    efclist: Option<&[i32]>,
-) {
-    if data.iefc_force.len() >= iefcadr + nefc {
-        if let Some(el) = efclist {
-            for c in 0..nefc {
-                data.iefc_force[iefcadr + c] = data.efc_force[idx(el[c])];
-            }
-        } else if data.efc_force.len() >= iefcadr + nefc {
-            data.iefc_force[iefcadr..iefcadr + nefc]
-                .copy_from_slice(&data.efc_force[iefcadr..iefcadr + nefc]);
-        }
-    }
-    if data.iefc_state.len() >= iefcadr + nefc {
-        if let Some(el) = efclist {
-            for c in 0..nefc {
-                data.iefc_state[iefcadr + c] = data.efc_state[idx(el[c])];
-            }
-        } else if data.efc_state.len() >= iefcadr + nefc {
-            data.iefc_state[iefcadr..iefcadr + nefc]
-                .copy_from_slice(&data.efc_state[iefcadr..iefcadr + nefc]);
-        }
+/// Mirror C `mj_island`'s `single_efc` pointer aliasing (`d->iefc_force = d->efc_force` when
+/// `nisland == 1`) after a dual island solve (`sol_pgs_island` / `sol_noslip_island`).
+///
+/// In MuJoCo C (`src/engine/engine_island.c`), `iefc_state` is never aliased to `efc_state` and
+/// dual solvers (`mj_solPGS_island`, `mj_solNoSlip_island`) only write `d->efc_force` and
+/// `d->efc_state` — never `d->iefc_state`.
+fn sync_single_island_dual_force(data: &mut MjData, iefcadr: usize, nefc: usize) {
+    if data.nisland == 1
+        && data.iefc_force.len() >= iefcadr + nefc
+        && data.efc_force.len() >= iefcadr + nefc
+    {
+        data.iefc_force[iefcadr..iefcadr + nefc]
+            .copy_from_slice(&data.efc_force[iefcadr..iefcadr + nefc]);
     }
 }
 
@@ -3482,10 +3485,7 @@ fn pgs_update_elliptic_general(
                 &[oldforce[1], oldforce[2], oldforce[3]],
             )
         } else {
-            dot(
-                &ac[dst_start..dst_start + dim - 1],
-                &oldforce[1..dim],
-            )
+            dot(&ac[dst_start..dst_start + dim - 1], &oldforce[1..dim])
         };
         bc[j] += athis[(j + 1) * dim] * (fblk[0] - oldforce[0]);
     }
@@ -3496,7 +3496,13 @@ fn pgs_update_elliptic_general(
         solve_qcqp(fblk, 0, dim, &ac, &bc, mu);
     }
 
-    -cost_change(&athis[..dim * dim], fblk, &oldforce[..dim], &res[..dim], dim)
+    -cost_change(
+        &athis[..dim * dim],
+        fblk,
+        &oldforce[..dim],
+        &res[..dim],
+        dim,
+    )
 }
 
 fn pgs_sweep_elliptic_dense(
@@ -3926,7 +3932,14 @@ fn sol_pgs_core(
                 }
                 gather_real(&mut force_momentum, &force, efclist, nefc);
             } else {
-                pgs_nesterov_eq(&mut force, &mut force_prev, &mut force_momentum, efclist, beta, ne);
+                pgs_nesterov_eq(
+                    &mut force,
+                    &mut force_prev,
+                    &mut force_momentum,
+                    efclist,
+                    beta,
+                    ne,
+                );
                 pgs_nesterov_floss(
                     &mut force,
                     &mut force_prev,
@@ -4103,8 +4116,8 @@ pub fn sol_pgs(model: &MjModel, data: &mut MjData, maxiter: i32) {
 
 /// Per-island dual Projected Gauss-Seidel constraint solver (`mj_solPGS_island`).
 ///
-/// Updates `data.efc_force` and `data.efc_state` for `island` (and synchronizes `data.iefc_force`
-/// and `data.iefc_state`).
+/// Updates `data.efc_force` and `data.efc_state` for `island` (and mirrors single-island
+/// `iefc_force` aliasing when `data.nisland == 1`).
 pub fn sol_pgs_island(model: &MjModel, data: &mut MjData, island: usize, maxiter: i32) {
     let ne = idx(data.island_ne[island]);
     let nf = idx(data.island_nf[island]);
@@ -4126,7 +4139,7 @@ pub fn sol_pgs_island(model: &MjModel, data: &mut MjData, island: usize, maxiter
         efclist_vec.as_deref(),
         maxiter,
     );
-    sync_dual_island_outputs(data, iefcadr, nefc, efclist_vec.as_deref());
+    sync_single_island_dual_force(data, iefcadr, nefc);
 }
 
 // ------------------------------ Dual NoSlip Solver ------------------------------
@@ -4306,7 +4319,8 @@ fn sol_noslip_core(
 
         improvement *= scale;
         if island_stat < MJ_NISLAND {
-            let stats_iter = iter + usize::try_from(data.solver_niter[island_stat].max(0)).unwrap_or(0);
+            let stats_iter =
+                iter + usize::try_from(data.solver_niter[island_stat].max(0)).unwrap_or(0);
             save_stats(
                 data,
                 to_i32(island_stat),
@@ -4350,8 +4364,8 @@ pub fn sol_noslip(model: &MjModel, data: &mut MjData, maxiter: i32) {
 
 /// Per-island dual `NoSlip` post-processing constraint solver (`mj_solNoSlip_island`).
 ///
-/// Refines tangential friction forces in `data.efc_force` for `island` (and synchronizes
-/// `data.iefc_force` and `data.iefc_state`).
+/// Refines tangential friction forces in `data.efc_force` and updates `data.efc_state` for
+/// `island` (and mirrors single-island `iefc_force` aliasing when `data.nisland == 1`).
 pub fn sol_noslip_island(model: &MjModel, data: &mut MjData, island: usize, maxiter: i32) {
     let ne = idx(data.island_ne[island]);
     let nf = idx(data.island_nf[island]);
@@ -4373,7 +4387,7 @@ pub fn sol_noslip_island(model: &MjModel, data: &mut MjData, island: usize, maxi
         efclist_vec.as_deref(),
         maxiter,
     );
-    sync_dual_island_outputs(data, iefcadr, nefc, efclist_vec.as_deref());
+    sync_single_island_dual_force(data, iefcadr, nefc);
 }
 
 // ------------------------------ Primal Solvers (CG & Newton) ------------------------------
@@ -4841,33 +4855,7 @@ fn ctx_m_colind<'a>(model: &'a MjModel, ctx: &'a PrimalContext) -> &'a [i32] {
 
 #[inline]
 fn ctx_m_val<'a>(data: &'a MjData, ctx: &'a PrimalContext) -> &'a [Real] {
-    if ctx.copy_island {
-        &ctx.isl_m
-    } else {
-        &data.M
-    }
-}
-
-#[inline]
-fn ctx_qld<'a>(data: &'a MjData, ctx: &'a PrimalContext) -> &'a [Real] {
-    if ctx.copy_island {
-        &ctx.isl_qld
-    } else if ctx.use_qh_monolithic_island {
-        &data.qH
-    } else {
-        &data.qLD
-    }
-}
-
-#[inline]
-fn ctx_qldiag_inv<'a>(data: &'a MjData, ctx: &'a PrimalContext) -> &'a [Real] {
-    if ctx.copy_island {
-        &ctx.isl_qldiag_inv
-    } else if ctx.use_qh_monolithic_island {
-        &data.qHDiagInv[..ctx.nv]
-    } else {
-        &data.qLDiagInv[..ctx.nv]
-    }
+    if ctx.copy_island { &ctx.isl_m } else { &data.M }
 }
 
 #[inline]
@@ -4942,12 +4930,12 @@ fn ctx_hj_colind<'a>(data: &'a MjData, ctx: &'a PrimalContext) -> &'a [i32] {
 }
 
 #[inline]
-fn ctx_hjt_val<'a>(ctx: &'a PrimalContext) -> &'a [Real] {
+fn ctx_hjt_val(ctx: &PrimalContext) -> &[Real] {
     if ctx.has_perm { &ctx.hjt } else { &ctx.jt }
 }
 
 #[inline]
-fn ctx_hjt_rownnz<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
+fn ctx_hjt_rownnz(ctx: &PrimalContext) -> &[i32] {
     if ctx.has_perm {
         &ctx.hjt_rownnz
     } else {
@@ -4956,7 +4944,7 @@ fn ctx_hjt_rownnz<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
 }
 
 #[inline]
-fn ctx_hjt_rowadr<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
+fn ctx_hjt_rowadr(ctx: &PrimalContext) -> &[i32] {
     if ctx.has_perm {
         &ctx.hjt_rowadr
     } else {
@@ -4965,7 +4953,7 @@ fn ctx_hjt_rowadr<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
 }
 
 #[inline]
-fn ctx_hjt_rowsuper<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
+fn ctx_hjt_rowsuper(ctx: &PrimalContext) -> &[i32] {
     if ctx.has_perm {
         &ctx.hjt_rowsuper
     } else {
@@ -4974,7 +4962,7 @@ fn ctx_hjt_rowsuper<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
 }
 
 #[inline]
-fn ctx_hjt_colind<'a>(ctx: &'a PrimalContext) -> &'a [i32] {
+fn ctx_hjt_colind(ctx: &PrimalContext) -> &[i32] {
     if ctx.has_perm {
         &ctx.hjt_colind
     } else {
@@ -5133,7 +5121,11 @@ fn scan_cone_runs(data: &MjData, ctx: &mut PrimalContext) {
                     break;
                 }
             }
-            ctx.cone_runs[nruns] = ConeRun { start, end: pos, dim };
+            ctx.cone_runs[nruns] = ConeRun {
+                start,
+                end: pos,
+                dim,
+            };
             nruns += 1;
         } else {
             let start = pos;
@@ -5360,9 +5352,7 @@ fn primal_extract_island_j_and_transpose(data: &MjData, ctx: &mut PrimalContext)
                 tail[..nnz].copy_from_slice(&head[j_adr..j_adr + nnz]);
             }
 
-            if ns == 1
-                || idx(data.efc_J_rowadr[k + ns - 1]) == src_adr0 + (ns - 1) * nnz
-            {
+            if ns == 1 || idx(data.efc_J_rowadr[k + ns - 1]) == src_adr0 + (ns - 1) * nnz {
                 ctx.isl_j[j_adr..j_adr + ns * nnz]
                     .copy_from_slice(&data.efc_J[src_adr0..src_adr0 + ns * nnz]);
             } else {
@@ -5429,12 +5419,7 @@ fn primal_extract_island_j_and_transpose(data: &MjData, ctx: &mut PrimalContext)
     );
 }
 
-fn primal_allocate(
-    model: &MjModel,
-    data: &mut MjData,
-    ctx: &mut PrimalContext,
-    flg_newton: bool,
-) {
+fn primal_allocate(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext, flg_newton: bool) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
     let sparse = ctx.is_sparse;
@@ -6006,8 +5991,11 @@ fn primal_update_mgrad(
                 None,
             );
         } else {
-            let qld = ctx_qld(data, ctx);
-            let qld_inv = ctx_qldiag_inv(data, ctx);
+            let (qld, qld_inv): (&[Real], &[Real]) = if ctx.use_qh_monolithic_island {
+                (&data.qH, &data.qHDiagInv[..nv])
+            } else {
+                (&data.qLD, &data.qLDiagInv[..nv])
+            };
             solve_ld(
                 &mut ctx.mgrad[..nv],
                 qld,
@@ -6138,8 +6126,18 @@ fn primal_prepare_elliptic3(data: &MjData, ctx: &mut PrimalContext, start: usize
         let c3 = &data.contact[idx(efc_id[i + 9])];
 
         let vmu = v4_set(c0.mu, c1.mu, c2.mu, c3.mu);
-        let vf0 = v4_set(c0.friction[0], c1.friction[0], c2.friction[0], c3.friction[0]);
-        let vf1 = v4_set(c0.friction[1], c1.friction[1], c2.friction[1], c3.friction[1]);
+        let vf0 = v4_set(
+            c0.friction[0],
+            c1.friction[0],
+            c2.friction[0],
+            c3.friction[0],
+        );
+        let vf1 = v4_set(
+            c0.friction[1],
+            c1.friction[1],
+            c2.friction[1],
+            c3.friction[1],
+        );
 
         let dj0 = v4_mul(d0, j0);
         let dj1 = v4_mul(d1, j1);
@@ -6219,7 +6217,12 @@ fn primal_prepare_elliptic6(data: &MjData, ctx: &mut PrimalContext, start: usize
         let mut f2 = v4_load(&c2.friction);
         let mut f3 = v4_load(&c3.friction);
         v4_transpose(&mut f0, &mut f1, &mut f2, &mut f3);
-        let f4 = v4_set(c0.friction[4], c1.friction[4], c2.friction[4], c3.friction[4]);
+        let f4 = v4_set(
+            c0.friction[4],
+            c1.friction[4],
+            c2.friction[4],
+            c3.friction[4],
+        );
         let vf = [f0, f1, f2, f3, f4];
         prepare_cone_quad4(
             &mut ctx.quad[QUAD_STRIDE * i..],
@@ -6745,7 +6748,10 @@ fn elliptic_base_and_cross4(
         let cm0 = half_dm_sq4(s.dm, v4_sub(s.u0, v4_mul(s.mu, s.t0)), exact_scalar);
         let cm = half_dm_sq4(s.dm, v4_sub(s.n_val, v4_mul(s.mu, s.t_val)), exact_scalar);
 
-        c = v4_add(c, v4_select(v4_and(z.mid0, z.bot), v4_add(vdq, gap0), vzero));
+        c = v4_add(
+            c,
+            v4_select(v4_and(z.mid0, z.bot), v4_add(vdq, gap0), vzero),
+        );
         c = v4_add(c, v4_select(v4_and(z.bot0, z.mid), v4_sub(vdq, gap), vzero));
         c = v4_add(
             c,
@@ -6851,7 +6857,10 @@ fn primal_eval_elliptic3(
                 v4_mul(v4_mul(valpha, v_v1), v4_add(v_u1, v_w1)),
                 v4_mul(v4_mul(valpha, v_v2), v4_add(v_u2, v_w2)),
             );
-            vc = v4_add(vc, elliptic_mid_cost4(&s, valpha, v_tsqr_delta, m_mid0_mid, false));
+            vc = v4_add(
+                vc,
+                elliptic_mid_cost4(&s, valpha, v_tsqr_delta, m_mid0_mid, false),
+            );
         }
         acc_cost = v4_add(acc_cost, vc);
 
@@ -6937,7 +6946,10 @@ fn eval_elliptic_dim4(
                     v4_mul(v4_mul(valpha, v_arr[j]), v4_add(u_arr[j], w_arr[j])),
                 );
             }
-            vc = v4_add(vc, elliptic_mid_cost4(&s, valpha, v_tsqr_delta, m_mid0_mid, true));
+            vc = v4_add(
+                vc,
+                elliptic_mid_cost4(&s, valpha, v_tsqr_delta, m_mid0_mid, true),
+            );
         }
 
         if v4_any(z.mid) {
@@ -7104,13 +7116,7 @@ fn primal_eval(data: &MjData, ctx: &mut PrimalContext, p: &mut PrimalPnt) {
                 4 => eval_elliptic_dim4(ctx, run.start, run.end, alpha, &mut cost, &mut deriv, 4),
                 6 => eval_elliptic_dim4(ctx, run.start, run.end, alpha, &mut cost, &mut deriv, 6),
                 _ => primal_eval_elliptic_scalar(
-                    data,
-                    ctx,
-                    run.start,
-                    run.end,
-                    alpha,
-                    &mut cost,
-                    &mut deriv,
+                    data, ctx, run.start, run.end, alpha, &mut cost, &mut deriv,
                 ),
             }
         }
@@ -7502,9 +7508,17 @@ fn primal_search(
         return p1.alpha;
     }
 
-    primal_search_bracket(data, ctx, &p1, &p2, gtol, slopescl, ls_iterations, improvement)
+    primal_search_bracket(
+        data,
+        ctx,
+        &p1,
+        &p2,
+        gtol,
+        slopescl,
+        ls_iterations,
+        improvement,
+    )
 }
-
 
 // ------------------------------ Primal Hessian Assembly & Supernode MD Ordering ------------------------------
 
@@ -7791,8 +7805,7 @@ fn primal_try_reorder(
     let nv = ctx.nv;
     let nefc = ctx.nefc;
     if model.nflex <= 0
-        || nv < PRIMAL_MD_MINNV
-        || nv > 3 * PRIMAL_MD_MAXBLK
+        || !(PRIMAL_MD_MINNV..=3 * PRIMAL_MD_MAXBLK).contains(&nv)
         || (ctx.n_s == 0 && nefc < 16)
     {
         return;
@@ -7944,9 +7957,7 @@ fn primal_try_reorder(
 
         if fill_blks != 0 && lflops_nat >= PRIMAL_MD_MINFLOP {
             if !has_dyn_edges
-                && primal_seed_model_perm(
-                    model, data, ctx, nb, &bstart, &bsz, &dof2blk, &mut bperm,
-                )
+                && primal_seed_model_perm(model, data, ctx, nb, &bstart, &bsz, &dof2blk, &mut bperm)
             {
                 let (parent, rest) = deg_scratch.split_at_mut(nb);
                 let (flag, wsum) = rest.split_at_mut(nb);
@@ -8010,10 +8021,7 @@ fn primal_try_reorder(
         + stack_bytes(n_p_num * size_of::<Real>(), align_of::<Real>());
     let s_scratch = if ctx.n_s > 0 {
         stack_frame_bytes()
-            + stack_bytes(
-                (3 * nv + 1 + ctx.n_s) * size_of::<i32>(),
-                align_of::<i32>(),
-            )
+            + stack_bytes((3 * nv + 1 + ctx.n_s) * size_of::<i32>(), align_of::<i32>())
             + stack_bytes(ctx.n_s * size_of::<Real>(), align_of::<Real>())
     } else {
         0
@@ -8282,6 +8290,28 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
         {
             let mut h_rownnz = core::mem::take(&mut ctx.h_rownnz);
             let mut h_rowadr = core::mem::take(&mut ctx.h_rowadr);
+            let j_rownnz: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rownnz
+            } else {
+                &data.efc_J_rownnz[..nefc]
+            };
+            let j_rowadr: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rowadr
+            } else {
+                &data.efc_J_rowadr[..nefc]
+            };
+            let hj_colind: &[i32] = if ctx.has_perm {
+                &ctx.hj_colind
+            } else if ctx.copy_island {
+                &ctx.isl_j_colind
+            } else {
+                &data.efc_J_colind
+            };
+            let j_rowsuper: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rowsuper
+            } else {
+                &data.efc_J_rowsuper[..nefc]
+            };
             ctx.n_h = sqr_mat_td_sparse_symbolic(
                 &mut h_rownnz,
                 &mut h_rowadr,
@@ -8289,15 +8319,15 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 None,
                 nefc,
                 nv,
-                ctx_j_rownnz(data, ctx),
-                ctx_j_rowadr(data, ctx),
-                ctx_hj_colind(data, ctx),
-                Some(ctx_j_rowsuper(data, ctx)),
+                j_rownnz,
+                j_rowadr,
+                hj_colind,
+                Some(j_rowsuper),
                 ctx_hjt_rownnz(ctx),
                 ctx_hjt_rowadr(ctx),
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
-                data,
+                &mut data.arena,
             );
             ctx.h_rownnz = h_rownnz;
             ctx.h_rowadr = h_rowadr;
@@ -8338,6 +8368,36 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
             let mut h_mat = core::mem::take(&mut ctx.h_mat);
             let d_vec = core::mem::take(&mut ctx.d_vec);
 
+            let j_rownnz: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rownnz
+            } else {
+                &data.efc_J_rownnz[..nefc]
+            };
+            let j_rowadr: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rowadr
+            } else {
+                &data.efc_J_rowadr[..nefc]
+            };
+            let hj_colind: &[i32] = if ctx.has_perm {
+                &ctx.hj_colind
+            } else if ctx.copy_island {
+                &ctx.isl_j_colind
+            } else {
+                &data.efc_J_colind
+            };
+            let j_rowsuper: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rowsuper
+            } else {
+                &data.efc_J_rowsuper[..nefc]
+            };
+            let hj_val: &[Real] = if ctx.has_perm {
+                &ctx.hj
+            } else if ctx.copy_island {
+                &ctx.isl_j
+            } else {
+                &data.efc_J
+            };
+
             let _ = sqr_mat_td_sparse_symbolic(
                 &mut h_rownnz,
                 &mut h_rowadr,
@@ -8345,15 +8405,15 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 None,
                 nefc,
                 nv,
-                ctx_j_rownnz(data, ctx),
-                ctx_j_rowadr(data, ctx),
-                ctx_hj_colind(data, ctx),
-                Some(ctx_j_rowsuper(data, ctx)),
+                j_rownnz,
+                j_rowadr,
+                hj_colind,
+                Some(j_rowsuper),
                 ctx_hjt_rownnz(ctx),
                 ctx_hjt_rowadr(ctx),
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
-                data,
+                &mut data.arena,
             );
 
             sqr_mat_td_sparse_numeric(
@@ -8363,17 +8423,17 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 &h_rowadr,
                 &h_colind,
                 None,
-                ctx_hj_val(data, ctx),
-                ctx_j_rownnz(data, ctx),
-                ctx_j_rowadr(data, ctx),
-                ctx_hj_colind(data, ctx),
+                hj_val,
+                j_rownnz,
+                j_rowadr,
+                hj_colind,
                 ctx_hjt_val(ctx),
                 ctx_hjt_rownnz(ctx),
                 ctx_hjt_rowadr(ctx),
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
                 Some(&d_vec[..nefc]),
-                data,
+                &mut data.arena,
             );
 
             add_to_mat_sparse(
@@ -8655,8 +8715,7 @@ fn primal_cone_mul_j(
         let l4 = &mut rest[..nc];
         for k in 0..nc {
             let col = cols.map_or(k, |c| idx(c[k]));
-            let (x0, x1, x2, x3, x4, x5) =
-                (j0[col], j1[col], j2[col], j3[col], j4[col], j5[col]);
+            let (x0, x1, x2, x3, x4, x5) = (j0[col], j1[col], j2[col], j3[col], j4[col], j5[col]);
             l0[k] = v[0] * x0 + v[1] * x1 + v[2] * x2 + v[3] * x3 + v[4] * x4 + v[5] * x5;
             l1[k] = v[7] * x1 + v[8] * x2 + v[9] * x3 + v[10] * x4 + v[11] * x5;
             l2[k] = v[13] * x1 + v[14] * x2 + v[15] * x3 + v[16] * x4 + v[17] * x5;
@@ -8681,11 +8740,7 @@ fn primal_cone_mul_j(
             let vr = &v[r * dim..(r + 1) * dim];
             let c0 = usize::from(r > 0);
             let dst = &mut res[r * nc..(r + 1) * nc];
-            scl(
-                dst,
-                &j_mat[c0 * jstride..c0 * jstride + nc],
-                vr[c0],
-            );
+            scl(dst, &j_mat[c0 * jstride..c0 * jstride + nc], vr[c0]);
             for c in (c0 + 1)..dim {
                 add_to_scl(dst, &j_mat[c * jstride..c * jstride + nc], vr[c]);
             }
@@ -8724,7 +8779,10 @@ fn primal_add_row_outer_sparse(
                 let mut dst_idx = suf;
                 while b + 4 <= a + 1 {
                     let cur = v4_load(&hval[dst_idx..]);
-                    v4_store(&mut hval[dst_idx..], v4_add(cur, v4_mul(vva, v4_load(&val[b..]))));
+                    v4_store(
+                        &mut hval[dst_idx..],
+                        v4_add(cur, v4_mul(vva, v4_load(&val[b..]))),
+                    );
                     b += 4;
                     dst_idx += 4;
                 }
@@ -9090,6 +9148,30 @@ fn factorize_hessian(
             let mut h_colind = core::mem::take(&mut ctx.h_colind);
             let mut h_mat = core::mem::take(&mut ctx.h_mat);
             let d_vec = core::mem::take(&mut ctx.d_vec);
+            let j_rownnz: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rownnz
+            } else {
+                &data.efc_J_rownnz[..nefc]
+            };
+            let j_rowadr: &[i32] = if ctx.copy_island {
+                &ctx.isl_j_rowadr
+            } else {
+                &data.efc_J_rowadr[..nefc]
+            };
+            let hj_colind: &[i32] = if ctx.has_perm {
+                &ctx.hj_colind
+            } else if ctx.copy_island {
+                &ctx.isl_j_colind
+            } else {
+                &data.efc_J_colind
+            };
+            let hj_val: &[Real] = if ctx.has_perm {
+                &ctx.hj
+            } else if ctx.copy_island {
+                &ctx.isl_j
+            } else {
+                &data.efc_J
+            };
 
             sqr_mat_td_sparse_numeric(
                 &mut h_mat,
@@ -9098,17 +9180,17 @@ fn factorize_hessian(
                 &h_rowadr,
                 &h_colind,
                 None,
-                ctx_hj_val(data, ctx),
-                ctx_j_rownnz(data, ctx),
-                ctx_j_rowadr(data, ctx),
-                ctx_hj_colind(data, ctx),
+                hj_val,
+                j_rownnz,
+                j_rowadr,
+                hj_colind,
                 ctx_hjt_val(ctx),
                 ctx_hjt_rownnz(ctx),
                 ctx_hjt_rowadr(ctx),
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
                 Some(&d_vec[..nefc]),
-                data,
+                &mut data.arena,
             );
 
             add_to_mat_sparse(
@@ -9326,16 +9408,7 @@ fn hessian_cone_update(data: &MjData, ctx: &mut PrimalContext) {
                     let adr = idx(ctx_j_rowadr(data, ctx)[i]);
                     let hj_val = ctx_hj_val(data, ctx);
                     let hj_colind = ctx_hj_colind(data, ctx);
-                    primal_cone_mul_j(
-                        &mut ltj,
-                        &v,
-                        &hj_val[adr..],
-                        nrow,
-                        dim,
-                        nnz,
-                        nnz,
-                        None,
-                    );
+                    primal_cone_mul_j(&mut ltj, &v, &hj_val[adr..], nrow, dim, nnz, nnz, None);
                     for r in 0..nrow {
                         let _ = chol_update_sparse(
                             &mut lcone,
@@ -9364,12 +9437,7 @@ fn hessian_cone_update(data: &MjData, ctx: &mut PrimalContext) {
                     None,
                 );
                 for r in 0..nrow {
-                    let _ = chol_update(
-                        &mut lcone,
-                        &mut ltj[r * nv..(r + 1) * nv],
-                        nv,
-                        true,
-                    );
+                    let _ = chol_update(&mut lcone, &mut ltj[r * nv..(r + 1) * nv], nv, true);
                 }
                 ctx.nupdate += to_i32(nrow);
             }
@@ -9490,11 +9558,7 @@ fn hessian_incremental(
 
     let factor_cost = ctx.l_flops;
     let refactor_l = ctx.has_h && (!ctx.flg_lvalid || 10 * u_quad > factor_cost);
-    let cost_l = if refactor_l {
-        factor_cost
-    } else {
-        10 * u_quad
-    };
+    let cost_l = if refactor_l { factor_cost } else { 10 * u_quad };
     let use_fold = hessian_cone_fold(model, data, ctx, cost_l);
     if refactor_l || use_fold {
         ctx.flg_lvalid = false;
@@ -9555,10 +9619,10 @@ fn hessian_incremental(
             let rank = if ctx.is_sparse {
                 let nnz = idx(ctx_j_rownnz(data, ctx)[i]);
                 let adr = idx(ctx_j_rowadr(data, ctx)[i]);
+                let mut l_mat = core::mem::take(&mut ctx.l_mat);
                 let hj_val = ctx_hj_val(data, ctx);
                 let hj_colind = ctx_hj_colind(data, ctx);
                 scl(&mut cholupd[..nnz], &hj_val[adr..adr + nnz], efc_d_i.sqrt());
-                let mut l_mat = core::mem::take(&mut ctx.l_mat);
                 let r = chol_update_sparse(
                     &mut l_mat,
                     &cholupd[..nnz],
@@ -9614,4 +9678,894 @@ fn hessian_incremental(
     if ctx.ncone != 0 {
         hessian_cone(model, data, ctx);
     }
+}
+
+// ------------------------------ Primal CG Beta, Proximal Shift & Driver ------------------------------
+
+/// Compute the Hager-Zhang nonlinear conjugate-gradient `beta` coefficient matching
+/// `primalHagerZhangBeta` in `engine_solver.c` (`mju_dot` 4-lane + tail association).
+fn primal_hager_zhang_beta(ctx: &PrimalContext, grad_norm: Real) -> Real {
+    let nv = ctx.nv;
+    let g = &ctx.grad;
+    let go = &ctx.gradold;
+    let mg = &ctx.mgrad;
+    let mgo = &ctx.mgradold;
+    let sr = &ctx.search;
+
+    let mut d_dot_y: Real = 0.0;
+    let mut y_dot_my: Real = 0.0;
+    let mut y_dot_mgrad: Real = 0.0;
+    let mut d_dot_grad: Real = 0.0;
+    let mut k = 0_usize;
+
+    if nv >= 4 {
+        let vg = v4_load(&g[0..]);
+        let vmg = v4_load(&mg[0..]);
+        let vs = v4_load(&sr[0..]);
+        let vy = v4_sub(vg, v4_load(&go[0..]));
+        let vmy = v4_sub(vmg, v4_load(&mgo[0..]));
+        let mut s_dy = v4_mul(vs, vy);
+        let mut s_ymy = v4_mul(vy, vmy);
+        let mut s_ymg = v4_mul(vy, vmg);
+        let mut s_dg = v4_mul(vs, vg);
+        k = 4;
+        while k + 4 <= nv {
+            let vg_k = v4_load(&g[k..]);
+            let vmg_k = v4_load(&mg[k..]);
+            let vs_k = v4_load(&sr[k..]);
+            let vy_k = v4_sub(vg_k, v4_load(&go[k..]));
+            let vmy_k = v4_sub(vmg_k, v4_load(&mgo[k..]));
+            s_dy = v4_add(s_dy, v4_mul(vs_k, vy_k));
+            s_ymy = v4_add(s_ymy, v4_mul(vy_k, vmy_k));
+            s_ymg = v4_add(s_ymg, v4_mul(vy_k, vmg_k));
+            s_dg = v4_add(s_dg, v4_mul(vs_k, vg_k));
+            k += 4;
+        }
+        d_dot_y = v4_sum(s_dy);
+        y_dot_my = v4_sum(s_ymy);
+        y_dot_mgrad = v4_sum(s_ymg);
+        d_dot_grad = v4_sum(s_dg);
+    }
+
+    if k < nv {
+        let mut y = g[k] - go[k];
+        let mut my = mg[k] - mgo[k];
+        let mut t_dy = sr[k] * y;
+        let mut t_ymy = y * my;
+        let mut t_ymg = y * mg[k];
+        let mut t_dg = sr[k] * g[k];
+        k += 1;
+        while k < nv {
+            y = g[k] - go[k];
+            my = mg[k] - mgo[k];
+            t_dy += sr[k] * y;
+            t_ymy += y * my;
+            t_ymg += y * mg[k];
+            t_dg += sr[k] * g[k];
+            k += 1;
+        }
+        d_dot_y += t_dy;
+        y_dot_my += t_ymy;
+        y_dot_mgrad += t_ymg;
+        d_dot_grad += t_dg;
+    }
+
+    if d_dot_y < MJ_MINVAL {
+        return 0.0;
+    }
+
+    let eta: Real = 0.01;
+    let beta_hz = (y_dot_mgrad - 2.0 * (y_dot_my / d_dot_y) * d_dot_grad) / d_dot_y;
+    let eta_k = -1.0 / mju_max(MJ_MINVAL, ctx.snorm * mju_min(eta, grad_norm));
+    mju_max(eta_k, beta_hz)
+}
+
+/// Return `true` if the primal context contains any frictionloss or frictional contact rows
+/// (`primalHasFriction`).
+fn primal_has_friction(data: &MjData, ctx: &PrimalContext) -> bool {
+    if ctx.nf > 0 {
+        return true;
+    }
+    let efc_type = ctx_efc_type(data, ctx);
+    let ell_i32 = ConstraintType::ContactElliptic as i32;
+    let pyr_i32 = ConstraintType::ContactPyramidal as i32;
+    for &tp in &efc_type[ctx.ne..ctx.nefc] {
+        if tp == ell_i32 || tp == pyr_i32 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the next proximal reference shift on friction rows (`primalProxShift`).
+#[allow(clippy::float_cmp)]
+fn primal_prox_shift(
+    data: &MjData,
+    ctx: &PrimalContext,
+    prox_shift: &[Real],
+    new_shift: &mut [Real],
+    max_dshift: &mut Real,
+) -> Real {
+    let ne = ctx.ne;
+    let nf = ctx.nf;
+    let nefc = ctx.nefc;
+    let r = ctx_efc_r(data, ctx);
+    let d = ctx_efc_d(data, ctx);
+    let f = ctx_efc_force(data, ctx);
+    let state = ctx_efc_state(data, ctx);
+    let efc_type = ctx_efc_type(data, ctx);
+    let efc_id = ctx_efc_id(data, ctx);
+
+    let quad_i32 = ConstraintState::Quadratic as i32;
+    let cone_i32 = ConstraintState::Cone as i32;
+    let ell_i32 = ConstraintType::ContactElliptic as i32;
+    let pyr_i32 = ConstraintType::ContactPyramidal as i32;
+
+    let mut imp: Real = 0.0;
+    let mut md: Real = 0.0;
+
+    zero(&mut new_shift[..nefc]);
+
+    for i in ne..ne + nf {
+        new_shift[i] = r[i] * f[i];
+        if state[i] == quad_i32 {
+            let ds = new_shift[i] - prox_shift[i];
+            if ds != 0.0 {
+                md = mju_max(md, ds.abs());
+                imp += d[i] * ds * ds;
+            }
+        }
+    }
+
+    let mut i = ne + nf;
+    while i < nefc {
+        let tp = efc_type[i];
+        if tp == ell_i32 {
+            let dim = idx(data.contact[idx(efc_id[i])].dim);
+            let active = state[i] == quad_i32 || state[i] == cone_i32;
+            for j in 1..dim {
+                new_shift[i + j] = r[i + j] * f[i + j];
+                if active {
+                    let ds = new_shift[i + j] - prox_shift[i + j];
+                    if ds != 0.0 {
+                        md = mju_max(md, ds.abs());
+                        imp += d[i + j] * ds * ds;
+                    }
+                }
+            }
+            i += dim.max(1);
+        } else if tp == pyr_i32 {
+            let dim = idx(data.contact[idx(efc_id[i])].dim);
+            let pairs = dim.saturating_sub(1);
+            for k in 0..pairs {
+                let row = i + 2 * k;
+                let diff = r[row] * (f[row] - f[row + 1]) / 2.0;
+                new_shift[row] = diff;
+                new_shift[row + 1] = -diff;
+                if state[row] == quad_i32 || state[row + 1] == quad_i32 {
+                    for j in 0..2 {
+                        let ds = new_shift[row + j] - prox_shift[row + j];
+                        if ds != 0.0 {
+                            md = mju_max(md, ds.abs());
+                            imp += d[row + j] * ds * ds;
+                        }
+                    }
+                }
+            }
+            i += (2 * pairs).max(1);
+        } else {
+            i += 1;
+        }
+    }
+
+    *max_dshift = md;
+    ctx.scale * imp / 2.0
+}
+
+/// Initialize the Newton Hessian (or fall back to CG if arena space is exhausted)
+/// (`primalInitNewton`).
+fn primal_init_newton(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    flg_newton: &mut bool,
+    flg_hessian_ready: &mut bool,
+    flg_done: &mut bool,
+    mut flg_gap: bool,
+    flg_gradient: bool,
+    flg_mgrad_ready: bool,
+    tol: Real,
+) {
+    let nv = ctx.nv;
+    if make_hessian(model, data, ctx) {
+        factorize_hessian(model, data, ctx, false);
+        *flg_hessian_ready = true;
+        primal_update_mgrad(model, data, ctx, true);
+        *flg_done = flg_gradient
+            && mju_max(
+                0.0,
+                ctx.scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0,
+            ) < tol;
+    } else {
+        *flg_newton = false;
+        if !flg_mgrad_ready {
+            primal_update_mgrad(model, data, ctx, false);
+            flg_gap = mju_max(
+                0.0,
+                ctx.scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0,
+            ) < tol;
+        }
+        *flg_done = flg_gap && (!ctx.flg_metric || flg_gradient);
+    }
+}
+
+/// Linearized Newton predictor after shifting `Jaref` when sticking rows flip out of
+/// `QUADRATIC` (`primalProxPredict`).
+fn primal_prox_predict(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    oldstate: &[i32],
+    old_ncone: i32,
+) -> bool {
+    let nv = ctx.nv;
+    let nefc = ctx.nefc;
+    let quad_i32 = ConstraintState::Quadratic as i32;
+    let mut n_flip_out = 0_usize;
+
+    {
+        let efc_state = ctx_efc_state(data, ctx);
+        let efc_d = ctx_efc_d(data, ctx);
+        let efc_force = ctx_efc_force(data, ctx);
+        for i in 0..nefc {
+            if oldstate[i] == quad_i32 && efc_state[i] != quad_i32 {
+                ctx.jv[i] = -efc_d[i] * ctx.jaref[i] - efc_force[i];
+                n_flip_out += 1;
+            } else {
+                ctx.jv[i] = 0.0;
+            }
+        }
+    }
+    if n_flip_out == 0 {
+        return false;
+    }
+
+    if ctx.is_sparse {
+        mul_mat_vec_sparse(
+            &mut ctx.mv[..nv],
+            &ctx.jt,
+            &ctx.jv[..nefc],
+            nv,
+            &ctx.jt_rownnz,
+            &ctx.jt_rowadr,
+            &ctx.jt_colind,
+            Some(&ctx.jt_rowsuper),
+        );
+    } else {
+        let j_mat: &[Real] = if ctx.copy_island {
+            &ctx.isl_j
+        } else {
+            &data.efc_J
+        };
+        mul_mat_t_vec(&mut ctx.mv[..nv], j_mat, &ctx.jv[..nefc], nefc, nv);
+    }
+
+    for i in 0..nv {
+        ctx.grad[i] -= ctx.mv[i];
+    }
+    let new_ncone = ctx.ncone;
+    ctx.ncone = old_ncone;
+    primal_update_mgrad(model, data, ctx, true);
+    ctx.ncone = new_ncone;
+    for i in 0..nv {
+        ctx.grad[i] += ctx.mv[i];
+    }
+    scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+
+    dot(&ctx.search[..nv], &ctx.grad[..nv]) < 0.0
+}
+
+/// Run one inner primal solve pass (Newton or CG) and return the number of accepted iterations
+/// (`primalSolvePass`).
+#[allow(clippy::float_cmp)]
+fn primal_solve_pass(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    island: i32,
+    maxiter: i32,
+    flg_newton: bool,
+    tol: Real,
+    total_iter: &mut i32,
+    flg_done: &mut bool,
+    used_pred: &mut bool,
+) -> i32 {
+    let nv = ctx.nv;
+    let nefc = ctx.nefc;
+    let scale = ctx.scale;
+    let mut inner_iter = 0_i32;
+
+    if !flg_newton && !*flg_done && *total_iter < maxiter && !ctx.has_cg_vecs {
+        ctx.gradold = vec![0.0; nv];
+        ctx.mgradold = vec![0.0; nv];
+        ctx.has_cg_vecs = true;
+    }
+
+    while !*flg_done && *total_iter < maxiter {
+        let mut ls_improvement: Real = 0.0;
+        let alpha = primal_search(
+            model,
+            data,
+            ctx,
+            tol * model.opt.ls_tolerance,
+            model.opt.ls_iterations,
+            &mut ls_improvement,
+        );
+
+        if alpha == 0.0 {
+            if *used_pred {
+                *used_pred = false;
+                let oldstate = core::mem::take(&mut ctx.oldstate);
+                hessian_incremental(model, data, ctx, &oldstate);
+                ctx.oldstate = oldstate;
+                primal_update_mgrad(model, data, ctx, true);
+                scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+                continue;
+            }
+            break;
+        }
+
+        add_to_scl(ctx_qacc_mut(data, ctx), &ctx.search[..nv], alpha);
+        add_to_scl(&mut ctx.ma[..nv], &ctx.mv[..nv], alpha);
+        add_to_scl(&mut ctx.jaref[..nefc], &ctx.jv[..nefc], alpha);
+
+        if !flg_newton {
+            core::mem::swap(&mut ctx.gradold, &mut ctx.grad);
+            core::mem::swap(&mut ctx.mgradold, &mut ctx.mgrad);
+        }
+        let was_pred = *used_pred;
+        if !was_pred {
+            let src = ctx_efc_state(data, ctx);
+            ctx.oldstate[..nefc].copy_from_slice(src);
+        }
+        *used_pred = false;
+
+        primal_update_constraint(data, ctx);
+        if flg_newton {
+            let oldstate = core::mem::take(&mut ctx.oldstate);
+            hessian_incremental(model, data, ctx, &oldstate);
+            ctx.oldstate = oldstate;
+        }
+        primal_update_gradient(model, data, ctx, flg_newton);
+
+        let mut nchange = 0_i32;
+        {
+            let efc_state = ctx_efc_state(data, ctx);
+            for i in 0..nefc {
+                nchange += i32::from(efc_state[i] != ctx.oldstate[i]);
+            }
+        }
+
+        let improvement = scale * ls_improvement;
+        let grad_norm = norm(&ctx.grad[..nv]);
+        let gradient = scale * grad_norm;
+        save_stats(
+            data,
+            island,
+            usize::try_from(*total_iter).unwrap_or(0),
+            improvement,
+            gradient,
+            ctx.ls_slope,
+            ctx.nactive,
+            nchange,
+            ctx.ls_iter,
+            ctx.nupdate,
+        );
+
+        let decrement = if flg_newton {
+            mju_max(0.0, (scale / 2.0) * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]))
+        } else {
+            0.0
+        };
+
+        inner_iter += 1;
+        *total_iter += 1;
+
+        if (!was_pred && improvement > 0.0 && improvement < tol)
+            || gradient < tol
+            || (flg_newton && decrement < tol)
+        {
+            break;
+        }
+
+        if flg_newton {
+            scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+        } else {
+            let beta = primal_hager_zhang_beta(ctx, grad_norm);
+            let mut i = 0_usize;
+            if nv >= 4 {
+                let vbeta = v4_splat(beta);
+                while i + 4 <= nv {
+                    let vnmg = v4_xorsign(v4_load(&ctx.mgrad[i..]), true, true, true, true);
+                    let next = v4_add(vnmg, v4_mul(vbeta, v4_load(&ctx.search[i..])));
+                    v4_store(&mut ctx.search[i..], next);
+                    i += 4;
+                }
+            }
+            while i < nv {
+                ctx.search[i] = -ctx.mgrad[i] + beta * ctx.search[i];
+                i += 1;
+            }
+        }
+    }
+
+    inner_iter
+}
+
+/// Core primal solver driver shared by monolithic and per-island `CG` and `Newton` (`mj_solPrimal`).
+#[allow(clippy::float_cmp)]
+fn sol_primal(
+    model: &MjModel,
+    data: &mut MjData,
+    island: i32,
+    maxiter: i32,
+    flg_newton_in: bool,
+    flg_skip_smooth: i32,
+) {
+    let mut flg_newton = flg_newton_in;
+    let mut total_iter = 0_i32;
+    let mut flg_hessian_ready = false;
+    let mark = data.arena.mark_stack();
+
+    let mut ctx = PrimalContext::new();
+    primal_pointers(model, data, &mut ctx, island, flg_skip_smooth);
+
+    // Unconstrained metric island fast path: `qacc = qacc_smooth`, `qfrc_constraint = 0`.
+    if island >= 0 && ctx.nefc == 0 {
+        let nv = ctx.nv;
+        let d0 = ctx.idofadr;
+        let d1 = d0 + nv;
+        for i in d0..d1 {
+            data.iacc[i] = data.iacc_smooth[i];
+            data.ifrc_constraint[i] = 0.0;
+        }
+        let isl = idx(island);
+        if isl < MJ_NISLAND {
+            data.solver_niter[isl] = 0;
+        }
+        let _ = data.arena.free_stack(mark);
+        return;
+    }
+
+    // Proximal friction outer loop (`mjENBL_PRIMALNOSLIP` with `noslip_iterations > 0`).
+    let prox_maxiter = if model_enabled(model, EnableFlags::PRIMALNOSLIP)
+        && model.opt.noslip_iterations > 0
+        && primal_has_friction(data, &ctx)
+    {
+        model.opt.noslip_iterations
+    } else {
+        0
+    };
+    let mut prox_shift = Vec::new();
+    let mut prox_new = Vec::new();
+    if prox_maxiter > 0 {
+        record_stack_alloc::<Real>(data, 2 * ctx.nefc);
+        prox_shift = vec![0.0 as Real; ctx.nefc];
+        prox_new = vec![0.0 as Real; ctx.nefc];
+    }
+
+    primal_allocate(model, data, &mut ctx, flg_newton);
+
+    let nv = ctx.nv;
+    let nefc = ctx.nefc;
+
+    // Initial `Ma = Mtilde * qacc` and `Jaref = J * qacc - aref`.
+    {
+        let qacc_init = ctx_qacc(data, &ctx).to_vec();
+        let mut ma_buf = core::mem::take(&mut ctx.ma);
+        primal_mul_mtilde(model, data, &ctx, &mut ma_buf[..nv], &qacc_init[..nv]);
+        ctx.ma = ma_buf;
+        let mut jaref_buf = core::mem::take(&mut ctx.jaref);
+        primal_mul_j(data, &ctx, &mut jaref_buf[..nefc], &qacc_init[..nv]);
+        sub_from(&mut jaref_buf[..nefc], ctx_efc_aref(data, &ctx));
+        ctx.jaref = jaref_buf;
+    }
+
+    primal_update_constraint(data, &mut ctx);
+    primal_update_grad(data, &mut ctx);
+
+    let scale = inertia_scale(model, data, island);
+    ctx.scale = scale;
+
+    // CG: fold constraint rows and rank-1 classes into the solver's copy of the metric blocks.
+    if ctx.has_ep_l {
+        let mut ep_l = core::mem::take(&mut ctx.ep_l);
+        let ok = if ctx.copy_island {
+            let efc_d = data.iefc_D[ctx.iefcadr..ctx.iefcadr + nefc].to_vec();
+            crate::metric::eff_prec_fold(
+                model,
+                data,
+                &mut ep_l[..ctx.nep],
+                ctx.nep,
+                island,
+                nefc,
+                &efc_d,
+                ctx.is_sparse,
+                &ctx.isl_j,
+                &ctx.isl_j_rownnz,
+                &ctx.isl_j_rowadr,
+                &ctx.isl_j_colind,
+            )
+        } else {
+            let efc_d_vec = if ctx.island < 0 {
+                core::mem::take(&mut data.efc_D)
+            } else {
+                core::mem::take(&mut data.iefc_D)
+            };
+            let efc_j_vec = core::mem::take(&mut data.efc_J);
+            let efc_j_rownnz_vec = core::mem::take(&mut data.efc_J_rownnz);
+            let efc_j_rowadr_vec = core::mem::take(&mut data.efc_J_rowadr);
+            let efc_j_colind_vec = core::mem::take(&mut data.efc_J_colind);
+
+            let efc_d_slice = if ctx.island < 0 {
+                &efc_d_vec[..nefc]
+            } else {
+                &efc_d_vec[ctx.iefcadr..ctx.iefcadr + nefc]
+            };
+            let j_rownnz_slice = if ctx.is_sparse {
+                &efc_j_rownnz_vec[..nefc]
+            } else {
+                &[][..]
+            };
+            let j_rowadr_slice = if ctx.is_sparse {
+                &efc_j_rowadr_vec[..nefc]
+            } else {
+                &[][..]
+            };
+            let j_colind_slice = if ctx.is_sparse {
+                efc_j_colind_vec.as_slice()
+            } else {
+                &[][..]
+            };
+            let res = crate::metric::eff_prec_fold(
+                model,
+                data,
+                &mut ep_l[..ctx.nep],
+                ctx.nep,
+                island,
+                nefc,
+                efc_d_slice,
+                ctx.is_sparse,
+                &efc_j_vec,
+                j_rownnz_slice,
+                j_rowadr_slice,
+                j_colind_slice,
+            );
+            if ctx.island < 0 {
+                data.efc_D = efc_d_vec;
+            } else {
+                data.iefc_D = efc_d_vec;
+            }
+            data.efc_J = efc_j_vec;
+            data.efc_J_rownnz = efc_j_rownnz_vec;
+            data.efc_J_rowadr = efc_j_rowadr_vec;
+            data.efc_J_colind = efc_j_colind_vec;
+            res
+        };
+        ctx.ep_l = ep_l;
+        if !ok {
+            ctx.has_ep_l = false;
+        }
+    }
+
+    let mut flg_gradient = scale * norm(&ctx.grad[..nv]) < model.opt.tolerance;
+    let mut flg_gap = false;
+    let skip_newton_mgrad = flg_newton && flg_skip_smooth != 0;
+    let mut flg_mgrad_ready = !flg_newton || flg_gradient;
+    if flg_mgrad_ready {
+        if skip_newton_mgrad {
+            copy(&mut ctx.mgrad[..nv], &ctx.grad[..nv]);
+            if ctx.copy_island {
+                solve_ld(
+                    &mut ctx.mgrad[..nv],
+                    &ctx.isl_qld,
+                    &ctx.isl_qldiag_inv,
+                    nv,
+                    1,
+                    &ctx.isl_m_rownnz,
+                    &ctx.isl_m_rowadr,
+                    &ctx.isl_m_colind,
+                    None,
+                );
+            } else {
+                let (qld, qld_inv): (&[Real], &[Real]) = if ctx.use_qh_monolithic_island {
+                    (&data.qH, &data.qHDiagInv[..nv])
+                } else {
+                    (&data.qLD, &data.qLDiagInv[..nv])
+                };
+                solve_ld(
+                    &mut ctx.mgrad[..nv],
+                    qld,
+                    qld_inv,
+                    nv,
+                    1,
+                    &model.M_rownnz[..nv],
+                    &model.M_rowadr[..nv],
+                    &model.M_colind,
+                    None,
+                );
+            }
+            flg_mgrad_ready = false;
+        } else {
+            primal_update_mgrad(model, data, &mut ctx, false);
+        }
+
+        flg_gap = mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
+            < model.opt.tolerance;
+    }
+    let flg_certificate = flg_gap && (!(flg_newton || ctx.flg_metric) || flg_gradient);
+    let mut flg_done = flg_certificate;
+
+    if !flg_done && flg_newton {
+        primal_init_newton(
+            model,
+            data,
+            &mut ctx,
+            &mut flg_newton,
+            &mut flg_hessian_ready,
+            &mut flg_done,
+            flg_gap,
+            flg_gradient,
+            flg_mgrad_ready,
+            model.opt.tolerance,
+        );
+    }
+
+    if !flg_done {
+        scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+    }
+
+    let mut used_pred = false;
+    let mut shift_pending = false;
+    let mut inner_tol = if prox_maxiter > 0 {
+        mju_max(model.opt.tolerance, 1e-3 as Real)
+    } else {
+        model.opt.tolerance
+    };
+
+    let mut outer = 0_i32;
+    loop {
+        let inner_iter = primal_solve_pass(
+            model,
+            data,
+            &mut ctx,
+            island,
+            maxiter,
+            flg_newton,
+            inner_tol,
+            &mut total_iter,
+            &mut flg_done,
+            &mut used_pred,
+        );
+
+        if shift_pending {
+            if inner_iter == 0 {
+                for i in 0..nefc {
+                    ctx.jaref[i] += prox_new[i] - prox_shift[i];
+                }
+                primal_update_constraint(data, &mut ctx);
+                break;
+            }
+            copy(&mut prox_shift[..nefc], &prox_new[..nefc]);
+            shift_pending = false;
+        }
+
+        if outer >= prox_maxiter || total_iter >= maxiter {
+            break;
+        }
+
+        let mut max_dshift: Real = 0.0;
+        let prox_imp = primal_prox_shift(
+            data,
+            &ctx,
+            &prox_shift[..nefc],
+            &mut prox_new[..nefc],
+            &mut max_dshift,
+        );
+        let outer_converged = max_dshift == 0.0
+            || (model.opt.noslip_tolerance >= 0.0 && prox_imp < model.opt.noslip_tolerance);
+        if outer_converged {
+            if inner_tol > model.opt.tolerance {
+                inner_tol = model.opt.tolerance;
+                flg_gradient = scale * norm(&ctx.grad[..nv]) < inner_tol;
+                if flg_newton && flg_hessian_ready {
+                    flg_done = flg_gradient
+                        && mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
+                            < inner_tol;
+                } else {
+                    flg_gap = mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
+                        < inner_tol;
+                    flg_done = flg_gap && (!(flg_newton || ctx.flg_metric) || flg_gradient);
+                }
+                if !flg_done {
+                    if flg_newton && !flg_hessian_ready {
+                        primal_init_newton(
+                            model,
+                            data,
+                            &mut ctx,
+                            &mut flg_newton,
+                            &mut flg_hessian_ready,
+                            &mut flg_done,
+                            flg_gap,
+                            flg_gradient,
+                            !skip_newton_mgrad,
+                            inner_tol,
+                        );
+                    }
+                    if !flg_done {
+                        scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        if outer + 1 >= prox_maxiter
+            || (model.opt.noslip_tolerance > 0.0 && prox_imp < 10.0 * model.opt.noslip_tolerance)
+        {
+            inner_tol = model.opt.tolerance;
+        } else {
+            inner_tol = mju_max(model.opt.tolerance, mju_min(0.1 * prox_imp, 1e-3 as Real));
+        }
+
+        let src_state = ctx_efc_state(data, &ctx);
+        ctx.oldstate[..nefc].copy_from_slice(src_state);
+        let old_ncone = ctx.ncone;
+        for i in 0..nefc {
+            let ds = prox_new[i] - prox_shift[i];
+            if ds != 0.0 {
+                ctx.jaref[i] -= ds;
+            }
+        }
+        shift_pending = true;
+
+        primal_update_constraint(data, &mut ctx);
+        primal_update_grad(data, &mut ctx);
+        flg_gradient = scale * norm(&ctx.grad[..nv]) < inner_tol;
+        used_pred = false;
+
+        let pred_ok = if flg_newton && flg_hessian_ready && !flg_gradient {
+            let oldstate = core::mem::take(&mut ctx.oldstate);
+            let ok = primal_prox_predict(model, data, &mut ctx, &oldstate, old_ncone);
+            ctx.oldstate = oldstate;
+            ok
+        } else {
+            false
+        };
+
+        if pred_ok {
+            flg_done = false;
+            used_pred = true;
+        } else if flg_newton {
+            if flg_hessian_ready {
+                let oldstate = core::mem::take(&mut ctx.oldstate);
+                hessian_incremental(model, data, &mut ctx, &oldstate);
+                ctx.oldstate = oldstate;
+                primal_update_mgrad(model, data, &mut ctx, true);
+                flg_done = flg_gradient
+                    && mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
+                        < inner_tol;
+            } else {
+                primal_init_newton(
+                    model,
+                    data,
+                    &mut ctx,
+                    &mut flg_newton,
+                    &mut flg_hessian_ready,
+                    &mut flg_done,
+                    false,
+                    flg_gradient,
+                    false,
+                    inner_tol,
+                );
+            }
+            if !flg_done {
+                scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+            }
+        } else {
+            primal_update_mgrad(model, data, &mut ctx, false);
+            flg_gap =
+                mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0) < inner_tol;
+            flg_done = flg_gap && (!ctx.flg_metric || flg_gradient);
+            if !flg_done {
+                scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+            }
+        }
+
+        if flg_done && inner_tol > model.opt.tolerance {
+            inner_tol = model.opt.tolerance;
+            flg_gradient = scale * norm(&ctx.grad[..nv]) < inner_tol;
+            if flg_newton && flg_hessian_ready {
+                flg_done = flg_gradient
+                    && mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
+                        < inner_tol;
+            } else {
+                flg_gap =
+                    mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0) < inner_tol;
+                flg_done = flg_gap && (!(flg_newton || ctx.flg_metric) || flg_gradient);
+                if !flg_done && flg_newton && !flg_hessian_ready {
+                    primal_init_newton(
+                        model,
+                        data,
+                        &mut ctx,
+                        &mut flg_newton,
+                        &mut flg_hessian_ready,
+                        &mut flg_done,
+                        flg_gap,
+                        flg_gradient,
+                        true,
+                        inner_tol,
+                    );
+                }
+            }
+            if !flg_done {
+                scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
+            }
+        }
+
+        outer += 1;
+    }
+
+    if island < to_i32(MJ_NISLAND) {
+        let island_stat = usize::try_from(island.max(0)).unwrap_or(0);
+        data.solver_niter[island_stat] += total_iter;
+        if flg_newton && flg_hessian_ready {
+            if is_sparse(model) {
+                let num_factors = 1 + usize::from(ctx.has_lcone);
+                data.solver_nnz[island_stat] = to_i32(num_factors * ctx.n_l + ctx.n_h);
+            } else {
+                data.solver_nnz[island_stat] = to_i32(nv * nv);
+            }
+        } else {
+            data.solver_nnz[island_stat] = to_i32(ctx.n_j);
+        }
+    }
+
+    let _ = data.arena.free_stack(mark);
+}
+
+// ------------------------------ Public Primal Solver Entry Points ------------------------------
+
+/// Nonlinear conjugate-gradient (`CG`) primal constraint solver (`mj_solCG`).
+pub fn sol_cg(model: &MjModel, data: &mut MjData, maxiter: i32, flg_skip_smooth: i32) {
+    sol_primal(model, data, -1, maxiter, false, flg_skip_smooth);
+}
+
+/// Nonlinear conjugate-gradient (`CG`) primal constraint solver on a single island
+/// (`mj_solCG_island`).
+pub fn sol_cg_island(
+    model: &MjModel,
+    data: &mut MjData,
+    island: usize,
+    maxiter: i32,
+    flg_skip_smooth: i32,
+) {
+    sol_primal(model, data, to_i32(island), maxiter, false, flg_skip_smooth);
+}
+
+/// Exact-Hessian primal `Newton` constraint solver (`mj_solNewton`).
+pub fn sol_newton(model: &MjModel, data: &mut MjData, maxiter: i32, flg_skip_smooth: i32) {
+    sol_primal(model, data, -1, maxiter, true, flg_skip_smooth);
+}
+
+/// Exact-Hessian primal `Newton` constraint solver on a single island (`mj_solNewton_island`).
+pub fn sol_newton_island(
+    model: &MjModel,
+    data: &mut MjData,
+    island: usize,
+    maxiter: i32,
+    flg_skip_smooth: i32,
+) {
+    sol_primal(model, data, to_i32(island), maxiter, true, flg_skip_smooth);
 }

@@ -58,15 +58,15 @@ use crate::smooth::{
     camlight, com_pos, com_vel, factor_m, flex, kinematics, make_m, rne_into_bias, tendon,
     tendon_bias_into_bias, transmission,
 };
-use crate::solve::{
-    factor_i, factor_lu_sparse, factor_lu6, solve_ld, solve_lu_sparse, solve_lu6,
-};
+use crate::solve::{factor_i, factor_lu_sparse, factor_lu6, solve_ld, solve_lu_sparse, solve_lu6};
 use crate::solver::{
     dual_finish, sol_cg, sol_cg_island, sol_newton, sol_newton_island, sol_noslip,
     sol_noslip_island, sol_pgs, sol_pgs_island,
 };
 use crate::sparse::{copy_sparse, dot_sparse, mul_mat_t_vec_sparse, mul_mat_vec_sparse};
-use crate::spatial::{axis_angle_2_quat, cross, deriv_expmap, quat_integrate, rot_vec_quat, sub_quat};
+use crate::spatial::{
+    axis_angle_2_quat, cross, deriv_expmap, quat_integrate, rot_vec_quat, sub_quat,
+};
 use crate::support::{
     actuator_disabled, history_insert, integrate_pos, integrate_pos_ind, mul_m, read_ctrl,
     reset_data, xfrc_accumulate,
@@ -1406,6 +1406,7 @@ fn scatter(res: &mut [Real], vec: &[Real], ind: &[i32], n: usize) {
 
 /// Assemble unconstrained generalized smooth force `qfrc_smooth` and solve for `qacc_smooth`
 /// (`fwdAcceleration`, `skip_smooth`: `0` = all, `1` = skip, `2` = unconstrained tail only).
+#[allow(clippy::too_many_lines)]
 fn fwd_acceleration_impl(model: &MjModel, data: &mut MjData, skip_smooth: i32) {
     let full_nv = mjsize_usize(model.nv);
     let sleep_filter =
@@ -1568,13 +1569,7 @@ fn warmstart(model: &MjModel, data: &mut MjData) {
                 None,
             );
         } else {
-            mul_mat_vec(
-                &mut arf,
-                &data.efc_AR,
-                &data.efc_force[..nefc],
-                nefc,
-                nefc,
-            );
+            mul_mat_vec(&mut arf, &data.efc_AR, &data.efc_force[..nefc], nefc, nefc);
         }
         pgs_warmstart += dot(&data.efc_force[..nefc], &arf) / 2.0;
 
@@ -1614,11 +1609,7 @@ fn warmstart(model: &MjModel, data: &mut MjData) {
 }
 
 fn solve_island_task(model: &MjModel, data: &mut MjData, skip_smooth: i32, island_id: usize) {
-    let flg_skip = if skip_smooth != 0 && data.island_nefc[island_id] > 0 {
-        1
-    } else {
-        0
-    };
+    let flg_skip = i32::from(skip_smooth != 0 && data.island_nefc[island_id] > 0);
     if model.opt.solver == (SolverType::Newton as i32) {
         sol_newton_island(model, data, island_id, model.opt.iterations, flg_skip);
     } else if model.opt.solver == (SolverType::Cg as i32) {
@@ -1630,10 +1621,7 @@ fn solve_island_task(model: &MjModel, data: &mut MjData, skip_smooth: i32, islan
 
 fn discrete_gyro(model: &MjModel, data: &mut MjData) {
     let ntree = mjsize_usize(model.ntree);
-    if model.opt.integrator != (Integrator::Discrete as i32)
-        || data.efm_active == 0
-        || ntree == 0
-    {
+    if model.opt.integrator != (Integrator::Discrete as i32) || data.efm_active == 0 || ntree == 0 {
         return;
     }
 
@@ -1729,7 +1717,7 @@ fn fwd_constraint_core(
     let islands_supported = flg_island
         && nisland > 0
         && !model_enabled(model, EnableFlags::IPC)
-        && !eff_cg_monolithic(model, data, solver);
+        && !eff_cg_monolithic(model, data, solver as i32);
 
     if islands_supported {
         match solver {
@@ -1792,10 +1780,7 @@ fn fwd_constraint_core(
 
                 if nisland == 1 && nidof == nv {
                     copy(&mut data.qacc[..nv], &data.iacc[..nv]);
-                    copy(
-                        &mut data.qfrc_constraint[..nv],
-                        &data.ifrc_constraint[..nv],
-                    );
+                    copy(&mut data.qfrc_constraint[..nv], &data.ifrc_constraint[..nv]);
                 } else {
                     scatter(
                         &mut data.qacc[..nv],
@@ -1868,8 +1853,9 @@ fn fwd_constraint_checked(model: &MjModel, data: &mut MjData, skip_smooth: i32) 
     let solver = if data.nefc == 0 {
         SolverType::try_from(model.opt.solver).unwrap_or(SolverType::Newton)
     } else {
-        SolverType::try_from(model.opt.solver)
-            .unwrap_or_else(|_| panic!("mj_fwdConstraint: unknown solver type {}", model.opt.solver))
+        SolverType::try_from(model.opt.solver).unwrap_or_else(|_| {
+            panic!("mj_fwdConstraint: unknown solver type {}", model.opt.solver)
+        })
     };
     fwd_constraint_core(
         model,
@@ -1947,6 +1933,7 @@ fn advance_start(
 
             if interval > 0.0 {
                 // Negated `<=` preserves NaN skip semantics matching C `!(buf[0] + interval <= d->time)`.
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
                 if !(data.history[hadr] + interval <= data.time) {
                     continue;
                 }
@@ -2021,9 +2008,9 @@ fn advance_start(
             } else if model.actuator_gaintype[i] == (GainType::So3 as i32) && actnum >= 3 {
                 let angle = norm3(&slice3(&data.act, actadr));
                 if angle > MJ_PI {
-                    let scale =
-                        (angle - 2.0 * MJ_PI * i32_to_real(mju_round(angle / (2.0 * MJ_PI))))
-                            / angle;
+                    let scale = (angle
+                        - 2.0 * MJ_PI * i32_to_real(mju_round(angle / (2.0 * MJ_PI))))
+                        / angle;
                     for k in 0..3 {
                         data.act[actadr + k] *= scale;
                     }
@@ -2033,12 +2020,28 @@ fn advance_start(
     }
 
     // Put islands to sleep according to velocity tolerance (`D-RK4-SLEEP`: under `RK4`, re-evaluate
-    // from `Stage::None` so position-dependent kinematics correspond to `X[0]` rather than stage 3).
+    // from `Stage::None` so position-dependent kinematics correspond to `X[0]` rather than stage 3;
+    // temporarily hide newly-created `tree_asleep >= 0` cycles across `forward_skip(Stage::None)`
+    // so `kinematics -> wake` does not mistake the intentional `tree_asleep >= 0 && tree_awake != 0`
+    // state for a user perturbation and immediately wake the newly slept trees).
     if sleep(model, data).unwrap_or(0) > 0 {
-        let skip_stage = if from_rk4 { Stage::None } else { Stage::Pos };
-        forward_skip(model, data, skip_stage, false);
-
         let ntree = mjsize_usize(model.ntree);
+        if from_rk4 {
+            let mut newly_slept = Vec::new();
+            for i in 0..ntree {
+                if data.tree_asleep[i] >= 0 && data.tree_awake[i] != 0 {
+                    newly_slept.push((i, data.tree_asleep[i]));
+                    data.tree_asleep[i] = -1;
+                }
+            }
+            forward_skip(model, data, Stage::None, false);
+            for (i, cycle_next) in newly_slept {
+                data.tree_asleep[i] = cycle_next;
+            }
+        } else {
+            forward_skip(model, data, Stage::Pos, false);
+        }
+
         for i in 0..ntree {
             if data.tree_asleep[i] >= 0 && data.tree_awake[i] != 0 {
                 let adr = idx(model.tree_dofadr[i]);
@@ -2085,16 +2088,14 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
 
     // Carry the twist reference of 1D DER rods to the configuration of this step.
     if model.nplastic > 0 {
-        let sleep_filter =
-            model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
+        let sleep_filter = model_enabled(model, EnableFlags::SLEEP)
+            && MjSize::from(data.ntree_awake) < model.ntree;
         for f in 0..nflex {
-            if model.flex_dim[f] != 1
-                || model.flex_plasticadr[f] < 0
-                || !rod_has_twist(model, f)
-            {
+            if model.flex_dim[f] != 1 || model.flex_plasticadr[f] < 0 || !rod_has_twist(model, f) {
                 continue;
             }
-            if sleep_filter && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
+            if sleep_filter
+                && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
             {
                 continue;
             }
@@ -2104,8 +2105,8 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
 
     // Advance plastic spring references (return mapping).
     if model.nplastic > 0 && !model_disabled(model, DisableFlags::SPRING) {
-        let sleep_filter =
-            model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
+        let sleep_filter = model_enabled(model, EnableFlags::SLEEP)
+            && MjSize::from(data.ntree_awake) < model.ntree;
 
         // Joints.
         let njnt = mjsize_usize(model.njnt);
@@ -2204,7 +2205,8 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
             let Ok(p_adr) = usize::try_from(model.flex_plasticadr[f]) else {
                 continue;
             };
-            if sleep_filter && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
+            if sleep_filter
+                && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
             {
                 continue;
             }
@@ -2462,8 +2464,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                 for t in 0..elemnum {
                     let packed = &k_all[stride * t..stride * (t + 1)];
                     let te = &eelem[nedge * t..nedge * (t + 1)];
-                    let splastic =
-                        &mut data.plastic[p_adr + nedge * t..p_adr + nedge * (t + 1)];
+                    let splastic = &mut data.plastic[p_adr + nedge * t..p_adr + nedge * (t + 1)];
 
                     let mut g = [0.0 as Real; 6];
                     let mut s_el = [0.0 as Real; 6];
@@ -2541,7 +2542,10 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         tr_pk = g[0] * g[0] * packed[0]
                             + g[1] * g[1] * packed[3]
                             + g[2] * g[2] * packed[5]
-                            + 0.5 * (d01 * d01 * packed[1] + d02 * d02 * packed[2] + d12 * d12 * packed[4]);
+                            + 0.5
+                                * (d01 * d01 * packed[1]
+                                    + d02 * d02 * packed[2]
+                                    + d12 * d12 * packed[4]);
                     }
 
                     let g_h = dot(&g[..nedge], &h_vec[..nedge]);
@@ -2608,8 +2612,8 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                                     let m2_cubed = m2 * m2 * m2;
                                     let q2 = q * q;
                                     if q >= 0.0 && q2 >= m2_cubed {
-                                        let w =
-                                            (q + mju_max(0.0, q2 - m2_cubed).sqrt()).powf(one_third);
+                                        let w = (q + mju_max(0.0, q2 - m2_cubed).sqrt())
+                                            .powf(one_third);
                                         u = if w > MJ_MINVAL { w + m2 / w } else { 0.0 };
                                     } else if m2 > MJ_MINVAL {
                                         let m_val = m2.sqrt();
@@ -2626,7 +2630,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                                     mju_max(sp_dev[e] + (u - 1.0) * g[e], -min_ratio * g[e]);
                             }
                         }
-                        data.flex_hessian_valid[f] = 0;
+                        data.flex_hessian_valid[f] = false;
                     }
                 }
             }
@@ -2666,8 +2670,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         let x1 = slice3(&xpos, 3 * v1);
                         let x2 = slice3(&xpos, 3 * v2);
                         let x3 = slice3(&xpos, 3 * v3);
-                        let Some(theta) =
-                            dihedral_angle_grad(&x0, &x1, &x2, &x3, &mut dummy_grad)
+                        let Some(theta) = dihedral_angle_grad(&x0, &x1, &x2, &x3, &mut dummy_grad)
                         else {
                             continue;
                         };
@@ -2730,7 +2733,14 @@ fn advance_with_delay(
     };
     if let Some(v) = qvel {
         let body_ind = sleep_filter.then_some(&data.body_awake_ind[..nbody]);
-        integrate_pos_ind(model, &mut data.qpos, v, model.opt.timestep, body_ind, nbody);
+        integrate_pos_ind(
+            model,
+            &mut data.qpos,
+            v,
+            model.opt.timestep,
+            body_ind,
+            nbody,
+        );
         advance_finish(model, data, v);
     } else {
         let mut qpos = core::mem::take(&mut data.qpos);
@@ -2817,6 +2827,7 @@ pub fn dof_damping_deriv(model: &MjModel, data: &MjData, dof: usize) -> Real {
 
 /// Semi-implicit `Euler` integrator, optionally reusing the previous `M + h*diag(B)` factorization
 /// (`mj_EulerSkip`).
+#[allow(clippy::too_many_lines, clippy::if_not_else)]
 pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
     let full_nv = mjsize_usize(model.nv);
     let mut qfrc = vec![0.0 as Real; full_nv];
@@ -2905,12 +2916,7 @@ pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
 
         if sleep_filter {
             let awake = &data.dof_awake_ind[..nv];
-            add_ind(
-                &mut qfrc,
-                &data.qfrc_smooth,
-                &data.qfrc_constraint,
-                awake,
-            );
+            add_ind(&mut qfrc, &data.qfrc_smooth, &data.qfrc_constraint, awake);
             copy_ind(&mut qacc, &qfrc, awake);
             solve_ld(
                 &mut qacc,
@@ -3053,10 +3059,10 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
 
     let ntendon = mjsize_usize(model.ntendon);
     let njten = mjsize_usize(model.nJten);
-    let ten_length0 = (model.nplastic > 0 && ntendon > 0)
-        .then(|| data.ten_length[..ntendon].to_vec());
-    let ten_j0 = (model.nplastic > 0 && ntendon > 0 && njten > 0)
-        .then(|| data.ten_J[..njten].to_vec());
+    let ten_length0 =
+        (model.nplastic > 0 && ntendon > 0).then(|| data.ten_length[..ntendon].to_vec());
+    let ten_j0 =
+        (model.nplastic > 0 && ntendon > 0 && njten > 0).then(|| data.ten_J[..njten].to_vec());
 
     let nflexvert = mjsize_usize(model.nflexvert);
     let nbody = mjsize_usize(model.nbody);
@@ -3152,9 +3158,7 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
         if let Some(ref c0) = cdof0 {
             copy(&mut data.cdof[..6 * nv], c0);
         }
-        if let (Some(sc0), Some(xp0), Some(xq0), Some(xm0)) =
-            (subtree_com0, xpos0, xquat0, xmat0)
-        {
+        if let (Some(sc0), Some(xp0), Some(xq0), Some(xm0)) = (subtree_com0, xpos0, xquat0, xmat0) {
             copy(&mut data.subtree_com[..3 * nbody], &sc0);
             copy(&mut data.xpos[..3 * nbody], &xp0);
             copy(&mut data.xquat[..4 * nbody], &xq0);
@@ -3259,8 +3263,7 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
                 for r in 0..6 {
                     let rowadr = idx(model.M_rowadr[adr + r]);
                     let rownnz = idx(model.M_rownnz[adr + r]);
-                    qh[rowadr..rowadr + rownnz]
-                        .copy_from_slice(&data.M[rowadr..rowadr + rownnz]);
+                    qh[rowadr..rowadr + rownnz].copy_from_slice(&data.M[rowadr..rowadr + rownnz]);
                 }
             }
             data.qH = qh;

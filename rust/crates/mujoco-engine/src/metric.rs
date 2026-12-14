@@ -45,7 +45,9 @@ use crate::derivative::{
     flex_stiff_assemble_gen, flex_stiff_assemble_gen_arena, flex_stiff_assemble_gen_stack,
     flex_stretch_mul, flex_stretch_mul_range, inertia_box_fluid,
 };
-use crate::flex_util::{flex_cage_edge_len0, flex_cage_topo_model, rod_hinge_vert, shell_bend_patch};
+use crate::flex_util::{
+    flex_cage_edge_len0, flex_cage_topo_model, rod_hinge_vert, shell_bend_patch,
+};
 use crate::math::{
     add_scl, add_to, add_to_scl, copy, dot, mju_max, mju_min, mul_mat_mat, norm3, normalize4, scl,
     scl_in_place, sub3, zero,
@@ -446,8 +448,8 @@ fn chol_factor_symbolic_blocked(
     l_rownnz: &mut [i32],
     l_rowadr: &mut [i32],
     bt_adr: &mut [i32],
-    mut bt_row: Option<&mut [i32]>,
-    mut bt_off: Option<&mut [i32]>,
+    bt_row: Option<&mut [i32]>,
+    bt_off: Option<&mut [i32]>,
     rownnz: &[i32],
     rowadr: &[i32],
     colind: &[i32],
@@ -503,12 +505,8 @@ fn chol_factor_symbolic_blocked(
         return nnz;
     };
 
-    let bt_row = bt_row
-        .as_deref_mut()
-        .expect("BT_row required in fill phase");
-    let bt_off = bt_off
-        .as_deref_mut()
-        .expect("BT_off required in fill phase");
+    let bt_row = bt_row.expect("BT_row required in fill phase");
+    let bt_off = bt_off.expect("BT_off required in fill phase");
     let bs_i32 = to_i32(bs);
 
     for q in (0..nb).rev() {
@@ -565,11 +563,11 @@ fn chol_factor_symbolic(
     l_colind: Option<&mut [i32]>,
     l_rownnz: &mut [i32],
     l_rowadr: &mut [i32],
-    mut lt_colind: Option<&mut [i32]>,
+    lt_colind: Option<&mut [i32]>,
     lt_rownnz: &mut [i32],
     lt_rowadr: &mut [i32],
-    mut lt_map: Option<&mut [i32]>,
-    mut l_super: Option<&mut [i32]>,
+    lt_map: Option<&mut [i32]>,
+    l_super: Option<&mut [i32]>,
     rownnz: &[i32],
     rowadr: &[i32],
     colind: &[i32],
@@ -655,15 +653,9 @@ fn chol_factor_symbolic(
         return nnz;
     };
 
-    let lt_colind = lt_colind
-        .as_deref_mut()
-        .expect("LT_colind required in fill phase");
-    let lt_map = lt_map
-        .as_deref_mut()
-        .expect("LT_map required in fill phase");
-    let l_super = l_super
-        .as_deref_mut()
-        .expect("L_super required in fill phase");
+    let lt_colind = lt_colind.expect("LT_colind required in fill phase");
+    let lt_map = lt_map.expect("LT_map required in fill phase");
+    let l_super = l_super.expect("L_super required in fill phase");
 
     let (parent, rest) = scratch.split_at_mut(n);
     let (flag, cursor) = rest.split_at_mut(n);
@@ -1763,6 +1755,7 @@ fn eff_chol_no_mf(data: &MjData) -> bool {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)]
 struct EffIslandLayout {
     cov_adr_off: usize,
     cov_ind_off: usize,
@@ -1932,7 +1925,7 @@ fn eff_con_k_next_bundle(ind: &[i32], nefmcon: usize, adr: usize) -> (usize, usi
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn eff_con_k_hash(col: &[i32]) -> u32 {
-    let mut h = 2_166_136_261_u32 ^ (col.len() as u32);
+    let mut h = 0x811c_9dc5_u32 ^ (col.len() as u32);
     for &c in col {
         h ^= c as u32;
         h = h.wrapping_mul(16_777_619_u32);
@@ -2129,17 +2122,14 @@ fn eff_con_k_reserve_frac(model: &MjModel, data: &mut MjData, frac_shift: u32) {
                 }
             }
             rownnz[i] = cnt;
-            total += cnt as u64;
+            total += u64::try_from(cnt).unwrap_or(0);
         }
         total
     };
 
     let budget = data.arena.bytes_available() >> frac_shift;
     let max_i32_u64 = i32::MAX as u64;
-    if nnz_tot == 0
-        || nnz_tot > max_i32_u64
-        || nnz_tot > ((budget / size_of::<Real>()) as u64)
-    {
+    if nnz_tot == 0 || nnz_tot > max_i32_u64 || nnz_tot > ((budget / size_of::<Real>()) as u64) {
         stack_free(&mut data.arena, mark);
         return;
     }
@@ -2487,7 +2477,12 @@ fn eff_con_k_island_empty(data: &MjData, ck: &EffConKLayout, island: usize) -> b
 
 /// Apply aggregated passive-contact `CSR` `res += K_con * vec` when beneficial (`effConKMulAdd`).
 #[allow(clippy::float_cmp)]
-fn eff_con_k_mul_add(data: &mut MjData, res: &mut [Real], vec: &[Real], island: Option<usize>) -> bool {
+fn eff_con_k_mul_add(
+    data: &mut MjData,
+    res: &mut [Real],
+    vec: &[Real],
+    island: Option<usize>,
+) -> bool {
     if !eff_con_k_reserved(data) {
         return false;
     }
@@ -3026,7 +3021,7 @@ fn eff_chol_bend_flaps(model: &MjModel, data: &mut MjData, f: usize) -> bool {
         &model.flex_vertbodyid
     };
 
-    const DIAG_IDX: [usize; 3] = [0, 3, 5];
+    let diag_idx: [usize; 3] = [0, 3, 5];
     let mut found = false;
     let min_sq = MJ_MINVAL * MJ_MINVAL;
     for t in 0..nt {
@@ -3037,8 +3032,7 @@ fn eff_chol_bend_flaps(model: &MjModel, data: &mut MjData, f: usize) -> bool {
         let l0 = rest[idx(eedges[3 * t])];
         let l1 = rest[idx(eedges[3 * t + 1])];
         let l2 = rest[idx(eedges[3 * t + 2])];
-        let two_a_sq =
-            ((l0 + l1 + l2) / 4.0) * (-l0 + l1 + l2) * (l0 - l1 + l2) * (l0 + l1 - l2);
+        let two_a_sq = ((l0 + l1 + l2) / 4.0) * (-l0 + l1 + l2) * (l0 - l1 + l2) * (l0 + l1 - l2);
         if two_a_sq <= min_sq {
             continue;
         }
@@ -3049,7 +3043,7 @@ fn eff_chol_bend_flaps(model: &MjModel, data: &mut MjData, f: usize) -> bool {
             if flap[1] == -1 {
                 continue;
             }
-            let q = scale * 2.0 * mt[DIAG_IDX[k]].abs() * (ls[k] * ls[k]) / two_a_sq;
+            let q = scale * 2.0 * mt[diag_idx[k]].abs() * (ls[k] * ls[k]) / two_a_sq;
             let b0 = bodyid[vadr + idx(flap[0])];
             let b1 = bodyid[vadr + idx(flap[1])];
             let m0 = if b0 >= 0 && model.body_dofnum[idx(b0)] == 3 {
@@ -3137,8 +3131,8 @@ fn eff_pair_csr(arena: &mut Arena, nb: usize, apair: &[i32], np: usize) -> (Vec<
     }
     for k in 0..nb {
         ea[k + 1] += ea[k];
-        cur[k] = ea[k];
     }
+    cur[..nb].copy_from_slice(&ea[..nb]);
     for x in 0..np {
         let u = idx(apair[2 * x]);
         let v = idx(apair[2 * x + 1]);
@@ -3169,6 +3163,7 @@ fn eff_pair_csr(arena: &mut Arena, nb: usize, apair: &[i32], np: usize) -> (Vec<
 }
 
 /// Build the allowed flex edge `CSR` `(eadr, enbr)` and optional `K` vertex graph `(kadr, knbr)` (`effCholGraph`).
+#[allow(clippy::type_complexity)]
 fn eff_chol_graph(
     model: &MjModel,
     data: &mut MjData,
@@ -3248,8 +3243,14 @@ fn eff_chol_graph(
         let mut cage_topo = crate::flex_util::FlexCageTopo::default();
         if is_cage {
             let mark = stack_mark(&mut data.arena);
-            cage_topo =
-                cage_topo_on_stack(model, &mut data.arena, f, need_flaps, need_flaps, need_flaps);
+            cage_topo = cage_topo_on_stack(
+                model,
+                &mut data.arena,
+                f,
+                need_flaps,
+                need_flaps,
+                need_flaps,
+            );
             cage_mark = Some(mark);
         }
 
@@ -3437,11 +3438,7 @@ fn eff_chol_begin(
         let mut mark_arr = vec![-1_i32; nb];
         let mut adr = vec![0_i32; nb];
         let mut cnt = vec![0_i32; nb];
-        let mut amark = if order {
-            vec![-1_i32; nb]
-        } else {
-            Vec::new()
-        };
+        let mut amark = if order { vec![-1_i32; nb] } else { Vec::new() };
 
         let c_graph = if np_con > 0 {
             stack_account::<i32>(&mut data.arena, (2 * np_con).max(1));
@@ -3764,19 +3761,19 @@ pub fn eff_chol_set_const(model: &mut MjModel, data: &mut MjData) {
     model.efmC_perm[..ncap].fill(-1);
 
     let nflex = mjsize_usize(model.nflex);
-    let mut gen = false;
+    let mut use_gen = false;
     if model.opt.solver == (SolverType::Newton as i32) {
         for f in 0..nflex {
             if model.flex_interp[f] <= 0
                 && flex_stiff_active_gen(model, f, true, true, true)
                 && !flex_simple(model, f)
             {
-                gen = true;
+                use_gen = true;
                 break;
             }
         }
     }
-    if !eff_chol_dim_ok(model, true, true, gen) {
+    if !eff_chol_dim_ok(model, true, true, use_gen) {
         return;
     }
 
@@ -3784,8 +3781,8 @@ pub fn eff_chol_set_const(model: &mut MjModel, data: &mut MjData) {
     let avail = data.arena.bytes_available();
     let mut need = c_stack_frame_bytes() + 3 * eff_int_bytes(nv) + eff_int_bytes(ncap + 1);
 
-    if gen && avail < need + flex_stiff_assemble_gen_stack(model, true, true, false) {
-        gen = false;
+    if use_gen && avail < need + flex_stiff_assemble_gen_stack(model, true, true, false) {
+        use_gen = false;
     }
     if avail < need {
         stack_free(&mut data.arena, mark);
@@ -3815,7 +3812,7 @@ pub fn eff_chol_set_const(model: &mut MjModel, data: &mut MjData) {
         true,
         true,
         None,
-        gen,
+        use_gen,
     );
     blk.copy_from_slice(&k_rownnz);
 
@@ -3854,9 +3851,8 @@ pub fn eff_chol_set_const(model: &mut MjModel, data: &mut MjData) {
     for k in 0..nb {
         kcap += idx(k_rownnz[idx(dofid[k])]);
     }
-    need += eff_int_bytes(n_k)
-        + eff_int_bytes(nb)
-        + eff_chol_analysis_bytes(model, data, nb, kcap, 0);
+    need +=
+        eff_int_bytes(n_k) + eff_int_bytes(nb) + eff_chol_analysis_bytes(model, data, nb, kcap, 0);
     if avail < need {
         stack_free(&mut data.arena, mark);
         warning(data, WarningType::CnstrFull, arena_info(data.narena));
@@ -3879,21 +3875,11 @@ pub fn eff_chol_set_const(model: &mut MjModel, data: &mut MjData) {
         true,
         true,
         None,
-        gen,
+        use_gen,
     );
     eff_covered(nv, nb, &dofid, &mut blk);
     if eff_chol_begin(
-        model,
-        data,
-        nb,
-        &dofid,
-        &blk,
-        &k_rownnz,
-        &k_rowadr,
-        &k_colind,
-        0,
-        true,
-        &mut perm,
+        model, data, nb, &dofid, &blk, &k_rownnz, &k_rowadr, &k_colind, 0, true, &mut perm,
     )
     .is_some()
     {
@@ -3941,21 +3927,9 @@ fn eff_chol_numeric_blocked(
             let qa1 = idx(packed_read_i32(meta, c.l_rowadr_off + qrow + 1));
             let qa2 = idx(packed_read_i32(meta, c.l_rowadr_off + qrow + 2));
 
-            let (l00, l01, l02) = (
-                l_val[qa0 + off],
-                l_val[qa0 + off + 1],
-                l_val[qa0 + off + 2],
-            );
-            let (l10, l11, l12) = (
-                l_val[qa1 + off],
-                l_val[qa1 + off + 1],
-                l_val[qa1 + off + 2],
-            );
-            let (l20, l21, l22) = (
-                l_val[qa2 + off],
-                l_val[qa2 + off + 1],
-                l_val[qa2 + off + 2],
-            );
+            let (l00, l01, l02) = (l_val[qa0 + off], l_val[qa0 + off + 1], l_val[qa0 + off + 2]);
+            let (l10, l11, l12) = (l_val[qa1 + off], l_val[qa1 + off + 1], l_val[qa1 + off + 2]);
+            let (l20, l21, l22) = (l_val[qa2 + off], l_val[qa2 + off + 1], l_val[qa2 + off + 2]);
 
             let suffix_match = !used_dense
                 && (off == 0
@@ -4223,16 +4197,12 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
                 let pq = 3 * idx(packed_read_i32(meta, c.perm_off + qlist[idx_q]));
                 let acc = &scratch[6 * idx_q..6 * idx_q + 6];
                 for a in 0..3 {
-                    let dk = idx(
-                        packed_read_i32(meta, c.l_rowadr_off + pk + a)
-                            + packed_read_i32(meta, c.l_rownnz_off + pk + a)
-                            - 1,
-                    );
-                    let dq = idx(
-                        packed_read_i32(meta, c.l_rowadr_off + pq + a)
-                            + packed_read_i32(meta, c.l_rownnz_off + pq + a)
-                            - 1,
-                    );
+                    let dk = idx(packed_read_i32(meta, c.l_rowadr_off + pk + a)
+                        + packed_read_i32(meta, c.l_rownnz_off + pk + a)
+                        - 1);
+                    let dq = idx(packed_read_i32(meta, c.l_rowadr_off + pq + a)
+                        + packed_read_i32(meta, c.l_rownnz_off + pq + a)
+                        - 1);
                     h_val[dk] += acc[a];
                     h_val[dq] += acc[3 + a];
                 }
@@ -4253,13 +4223,10 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
             let k_raw = blk[dof];
             if k_raw >= 0 {
                 let k = idx(k_raw);
-                let row =
-                    3 * idx(packed_read_i32(meta, c.perm_off + k)) + (dof - idx(dofid[k]));
-                let diag_pos = idx(
-                    packed_read_i32(meta, c.l_rowadr_off + row)
-                        + packed_read_i32(meta, c.l_rownnz_off + row)
-                        - 1,
-                );
+                let row = 3 * idx(packed_read_i32(meta, c.perm_off + k)) + (dof - idx(dofid[k]));
+                let diag_pos = idx(packed_read_i32(meta, c.l_rowadr_off + row)
+                    + packed_read_i32(meta, c.l_rownnz_off + row)
+                    - 1);
                 let tj = data.ten_J[j];
                 h_val[diag_pos] += s * tj * tj;
             }
@@ -4287,11 +4254,9 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
                     let k = idx(k_raw);
                     let row =
                         3 * idx(packed_read_i32(meta, c.perm_off + k)) + (dof - idx(dofid[k]));
-                    let diag_pos = idx(
-                        packed_read_i32(meta, c.l_rowadr_off + row)
-                            + packed_read_i32(meta, c.l_rownnz_off + row)
-                            - 1,
-                    );
+                    let diag_pos = idx(packed_read_i32(meta, c.l_rowadr_off + row)
+                        + packed_read_i32(meta, c.l_rownnz_off + row)
+                        - 1);
                     let mj = data.actuator_moment[j];
                     h_val[diag_pos] += s * mj * mj;
                 }
@@ -4324,7 +4289,9 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
                         break;
                     }
                     let k = idx(k_raw);
-                    let u = if qmark[k] != cid {
+                    let u = if qmark[k] == cid {
+                        qpos[k]
+                    } else {
                         qmark[k] = cid;
                         let u_new = mvert;
                         mvert += 1;
@@ -4334,8 +4301,6 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
                         scratch[3 * u_new + 1] = 0.0;
                         scratch[3 * u_new + 2] = 0.0;
                         u_new
-                    } else {
-                        qpos[k]
                     };
                     scratch[3 * u + (dof - idx(dofid[k]))] += rv[a];
                 }
@@ -4411,11 +4376,9 @@ fn eff_chol_fill(model: &MjModel, data: &mut MjData, c: &EffCholLayout) {
 
         let mut maxdiag: Real = 0.0;
         for r in 0..n {
-            let diag_pos = idx(
-                packed_read_i32(meta, c.l_rowadr_off + r)
-                    + packed_read_i32(meta, c.l_rownnz_off + r)
-                    - 1,
-            );
+            let diag_pos = idx(packed_read_i32(meta, c.l_rowadr_off + r)
+                + packed_read_i32(meta, c.l_rownnz_off + r)
+                - 1);
             maxdiag = mju_max(maxdiag, h_val[diag_pos]);
         }
         let mindiag = mju_max(MJ_MINVAL, EFF_CHOL_PIVOT * maxdiag);
@@ -4539,17 +4502,7 @@ fn eff_chol_reserve(
     let k_rowadr = core::mem::take(&mut data.efm_K_rowadr);
     let k_colind = core::mem::take(&mut data.efm_K_colind);
     let pass_opt = eff_chol_begin(
-        model,
-        data,
-        nb,
-        dofid,
-        &blk,
-        &k_rownnz,
-        &k_rowadr,
-        &k_colind,
-        np_con,
-        false,
-        &mut perm,
+        model, data, nb, dofid, &blk, &k_rownnz, &k_rowadr, &k_colind, np_con, false, &mut perm,
     );
     data.efm_K_rownnz = k_rownnz;
     data.efm_K_rowadr = k_rowadr;
@@ -5283,13 +5236,7 @@ pub fn eff_prec(model: &MjModel, data: &mut MjData, x: &mut [Real], b: &[Real]) 
 }
 
 #[inline]
-fn eff_invert_triple_diag(
-    model: &MjModel,
-    data: &MjData,
-    i: usize,
-    li: usize,
-    l_buf: &mut [Real],
-) {
+fn eff_invert_triple_diag(model: &MjModel, data: &MjData, i: usize, li: usize, l_buf: &mut [Real]) {
     let has_sdiag = !data.efm_sdiag.is_empty();
     for r in 0..3 {
         let row = i + r;
@@ -5426,7 +5373,10 @@ fn eff_prec_fold_tree_blocks(
     j_colind: &[i32],
 ) {
     let isl_opt = usize::try_from(island).ok();
-    let ntree = isl_opt.map_or_else(|| mjsize_usize(model.ntree), |isl| idx(data.island_ntree[isl]));
+    let ntree = isl_opt.map_or_else(
+        || mjsize_usize(model.ntree),
+        |isl| idx(data.island_ntree[isl]),
+    );
     let max_blk = ntree.min(cap / 3);
     if max_blk == 0 {
         return;
@@ -5749,20 +5699,14 @@ pub fn eff_prec_fold(
             }
         }
     } else {
-        let mut it = EffRank1Iter {
-            cls: 2,
-            i: 0,
-            k: 0,
-        };
+        let mut it = EffRank1Iter { cls: 2, i: 0, k: 0 };
         while let Some(e) = eff_rank1_next(model, data, &mut it, true) {
             if it.cls != 2 {
                 break;
             }
             let ci = e.colind();
             let rv = e.val();
-            if isl_opt.is_some()
-                && data.tree_island[idx(model.dof_treeid[idx(ci[0])])] != island
-            {
+            if isl_opt.is_some() && data.tree_island[idx(model.dof_treeid[idx(ci[0])])] != island {
                 continue;
             }
             for a in 0..e.nnz {
@@ -6169,9 +6113,8 @@ fn eff_solve_sgs(
                     } else {
                         0.0
                     });
-                let d0 = data.M[mdiag]
-                    + diag_df
-                    + data.efm_K_val[idx(data.efm_K_rowadr[row]) + pos + r];
+                let d0 =
+                    data.M[mdiag] + diag_df + data.efm_K_val[idx(data.efm_K_rowadr[row]) + pos + r];
                 let extra = if has_sdiag {
                     mju_max(0.0, data.efm_sdiag[row] - diag_df)
                 } else {
@@ -6652,10 +6595,7 @@ pub fn eff_lower(
                     r0
                 };
                 let lr = usize::try_from(lr_i32).expect("metric rank-1 mismatch in eff_lower");
-                assert!(
-                    e.nnz == 1 && lr < nv,
-                    "metric rank-1 mismatch in eff_lower"
-                );
+                assert!(e.nnz == 1 && lr < nv, "metric rank-1 mismatch in eff_lower");
                 let v = e.val()[0];
                 d1_diag[lr] += (e.scale * v) * v;
             }
@@ -7339,11 +7279,11 @@ pub fn eff_solve(model: &MjModel, data: &mut MjData, x: &mut [Real], b: &[Real])
     zero(&mut x[..nv]);
 
     #[cfg(feature = "single-precision")]
-    const TOL_FLOOR: Real = 1e-5;
+    let tol_floor: Real = 1e-5;
     #[cfg(not(feature = "single-precision"))]
-    const TOL_FLOOR: Real = 1e-15;
+    let tol_floor: Real = 1e-15;
 
-    let tolerance = mju_max(model.opt.tolerance, TOL_FLOOR);
+    let tolerance = mju_max(model.opt.tolerance, tol_floor);
     let tol = tolerance * tolerance * bn;
     let mut capped = true;
     let use_sgs = data.nefmK > 0 && !chol_ready;
@@ -7544,8 +7484,8 @@ pub fn eff_skip_qacc_smooth(model: &MjModel, data: &MjData) -> i32 {
             nv
         };
         let nisland = idx(data.nisland);
-        let all_constrained = idx(data.nidof) == nv_expected
-            && (0..nisland).all(|i| data.island_nefc[i] != 0);
+        let all_constrained =
+            idx(data.nidof) == nv_expected && (0..nisland).all(|i| data.island_nefc[i] != 0);
         if all_constrained {
             1
         } else if eff_skip_unconstrained_ok(model, data) {
@@ -7553,10 +7493,8 @@ pub fn eff_skip_qacc_smooth(model: &MjModel, data: &MjData) -> i32 {
         } else {
             0
         }
-    } else if model_enabled(model, EnableFlags::SLEEP) && idx(data.nv_awake) < nv {
-        0
     } else {
-        1
+        i32::from(!(model_enabled(model, EnableFlags::SLEEP) && idx(data.nv_awake) < nv))
     }
 }
 
@@ -7663,8 +7601,9 @@ pub fn eff_mul_add_scratch(model: &MjModel, data: &MjData) -> usize {
                 let ne = flex_cage_edge_num(model, f);
                 let topo_scratch =
                     frame + c_stack_bytes(size_of::<i32>() * 17 * nn, align_of::<i32>());
-                let b_stretch_topo = 2 * c_stack_bytes(size_of::<i32>() * 3 * nce, align_of::<i32>())
-                    + c_stack_bytes(size_of::<i32>() * 2 * ne, align_of::<i32>());
+                let b_stretch_topo =
+                    2 * c_stack_bytes(size_of::<i32>() * 3 * nce, align_of::<i32>())
+                        + c_stack_bytes(size_of::<i32>() * 2 * ne, align_of::<i32>());
                 let b_stretch_work = c_stack_bytes(size_of::<Real>() * ne, align_of::<Real>())
                     + 3 * c_stack_bytes(size_of::<Real>() * 3 * nn, align_of::<Real>())
                     + c_stack_bytes(size_of::<Real>() * 6 * nn, align_of::<Real>())
@@ -7684,9 +7623,8 @@ pub fn eff_mul_add_scratch(model: &MjModel, data: &MjData) -> usize {
                     frame + 2 * c_stack_bytes(size_of::<Real>() * 3 * vnum, align_of::<Real>());
                 let mut extra = 0_usize;
                 if model.flex_dim[f] == 2 && model.flex_bendingadr[f] >= 0 {
-                    extra = extra.max(
-                        2 * c_stack_bytes(size_of::<Real>() * edgenum, align_of::<Real>()),
-                    );
+                    extra = extra
+                        .max(2 * c_stack_bytes(size_of::<Real>() * edgenum, align_of::<Real>()));
                 }
                 if model.flex_dim[f] >= 2 && model.flex_stiffnessadr[f] >= 0 && edgenum > 0 {
                     extra = extra.max(
@@ -7797,10 +7735,7 @@ fn eff_diag_stiff(model: &MjModel, data: &mut MjData) -> bool {
         };
         match jtype {
             JointType::Free => {
-                let dif = sub3(
-                    &slice3(&data.qpos, padr),
-                    &slice3(qspring, qspring_off),
-                );
+                let dif = sub3(&slice3(&data.qpos, padr), &slice3(qspring, qspring_off));
                 let k = mju_max(0.0, x_poly_force(stiffness, spoly, norm3(&dif), false));
                 let hk = h * k;
                 data.efm_ck[dadr] = hk;
@@ -8039,7 +7974,15 @@ fn eff_shift_flex_csr(model: &MjModel, data: &mut MjData, h: Real) -> bool {
             if model.flex_interp[f] > 0 {
                 if !interp_asm && flex_interp_processed(model, f) {
                     flex_interp_mul_range(
-                        model, data, &mut efm_c, &qvel, h, 0.0, krot_opt, f, f + 1,
+                        model,
+                        data,
+                        &mut efm_c,
+                        &qvel,
+                        h,
+                        0.0,
+                        krot_opt,
+                        f,
+                        f + 1,
                     );
                 }
             } else if !flex_stiff_active(model, f, true, true) {
@@ -8091,8 +8034,7 @@ pub fn eff_shift(model: &MjModel, data: &mut MjData) {
                 if model.flex_rigid[f]
                     || !rod_has_twist(model, f)
                     || (sleep_filter
-                        && sleep_state_or_awake(model, data, ObjType::Flex, f)
-                            != SleepState::Awake)
+                        && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake)
                 {
                     continue;
                 }
@@ -8163,15 +8105,15 @@ pub fn eff_shift(model: &MjModel, data: &mut MjData) {
         } else {
             if !model_disabled(model, DisableFlags::SPRING) {
                 let length = data.ten_length[i];
-                let [lower, upper] =
-                    if let Ok(pl_adr) = usize::try_from(model.tendon_plasticadr[i]) {
-                        [data.plastic[pl_adr], data.plastic[pl_adr + 1]]
-                    } else {
-                        [
-                            model.tendon_lengthspring[2 * i],
-                            model.tendon_lengthspring[2 * i + 1],
-                        ]
-                    };
+                let [lower, upper] = if let Ok(pl_adr) = usize::try_from(model.tendon_plasticadr[i])
+                {
+                    [data.plastic[pl_adr], data.plastic[pl_adr + 1]]
+                } else {
+                    [
+                        model.tendon_lengthspring[2 * i],
+                        model.tendon_lengthspring[2 * i + 1],
+                    ]
+                };
                 let x = if length > upper {
                     length - upper
                 } else if length < lower {
@@ -8181,17 +8123,21 @@ pub fn eff_shift(model: &MjModel, data: &mut MjData) {
                 };
                 if x != 0.0 {
                     let spoly = &model.tendon_stiffnesspoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)];
-                    k_stiff = mju_max(0.0, x_poly_force(model.tendon_stiffness[i], spoly, x, false));
+                    k_stiff = mju_max(
+                        0.0,
+                        x_poly_force(model.tendon_stiffness[i], spoly, x, false),
+                    );
                 }
             }
             if !model_disabled(model, DisableFlags::DAMPER) {
                 let mut dpoly = [0.0 as Real; MJ_NPOLY];
-                dpoly.copy_from_slice(
-                    &model.tendon_dampingpoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)],
-                );
+                dpoly.copy_from_slice(&model.tendon_dampingpoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)]);
                 let damping = model.tendon_damping[i]
                     + actuator_damping(model, ObjType::Tendon, i, &mut dpoly);
-                b_damp = mju_max(0.0, x_poly_force(damping, &dpoly, data.ten_velocity[i], true));
+                b_damp = mju_max(
+                    0.0,
+                    x_poly_force(damping, &dpoly, data.ten_velocity[i], true),
+                );
             }
         }
 
@@ -8344,11 +8290,7 @@ pub fn eff_actuation(model: &MjModel, data: &mut MjData, flg_factor: bool) {
                 }
             }
 
-            let mut it_tw = EffRank1Iter {
-                cls: 3,
-                i: 0,
-                k: 0,
-            };
+            let mut it_tw = EffRank1Iter { cls: 3, i: 0, k: 0 };
             while let Some(e_tw) = eff_rank1_next(model, data, &mut it_tw, false) {
                 let ci: [i32; 2] = match e_tw.nnz {
                     1 => [e_tw.colind()[0], 0],
@@ -8380,9 +8322,7 @@ pub fn eff_actuation(model: &MjModel, data: &mut MjData, flg_factor: bool) {
         if data.nefmK > 0 {
             let mut i = 0_usize;
             while i < nv {
-                if eff_simple_triple(model, i)
-                    && model.tree_dofnum[idx(model.dof_treeid[i])] == 3
-                {
+                if eff_simple_triple(model, i) && model.tree_dofnum[idx(model.dof_treeid[i])] == 3 {
                     for r in 0..3 {
                         let row = i + r;
                         let adr = idx(data.efm_K_rowadr[row]);
@@ -8490,8 +8430,7 @@ fn flex_matrix_free(
     if model.flex_interp[f] > 0 {
         return !interp_asm && flex_interp_processed(model, f);
     }
-    flex_stiff_active_gen(model, f, true, true, true)
-        && (data.nefmK == 0 || !flex_simple(model, f))
+    flex_stiff_active_gen(model, f, true, true, true) && (data.nefmK == 0 || !flex_simple(model, f))
 }
 
 /// Build `CSR`-style per-island lists of covered triples and matrix-free flexes in `data.efm_L`
@@ -8886,17 +8825,12 @@ pub fn eff_mul_add_island(
                 }
             }
         }
-        assert!(
-            !col_err,
-            "flex stiffness column outside island {island}"
-        );
+        assert!(!col_err, "flex stiffness column outside island {island}");
     }
 
     let nflex = mjsize_usize(model.nflex);
     let interp_asm = data.nefmK > 0 && (gen_csr || flex_interp_assemblable(model));
-    let mut has_mf = if !gen_csr
-        && let Some(ref isl) = isl_opt
-    {
+    let mut has_mf = if !gen_csr && let Some(ref isl) = isl_opt {
         packed_read_i32(&data.efm_L, isl.flex_adr_off + island)
             < packed_read_i32(&data.efm_L, isl.flex_adr_off + island + 1)
     } else {
@@ -8955,9 +8889,7 @@ pub fn eff_mul_add_island(
         let krot_opt = (!krot.is_empty()).then_some(krot.as_slice());
         for f in flex_list {
             if model.flex_interp[f] > 0 {
-                flex_interp_mul_range(
-                    model, data, &mut gres, &gvec, -s1, -s2, krot_opt, f, f + 1,
-                );
+                flex_interp_mul_range(model, data, &mut gres, &gvec, -s1, -s2, krot_opt, f, f + 1);
             } else {
                 flex_bend_mul_range(model, data, &mut gres, &gvec, s1, s2, f, f + 1);
                 flex_stretch_mul_range(model, data, &mut gres, &gvec, s1, s2, f, f + 1);
@@ -9437,10 +9369,10 @@ fn eff_contact_build(model: &MjModel, data: &mut MjData, h: Real) {
         let o = model.flex_interp[f];
         flex_scale[f] = flex_contact_scale(model, data, f);
         if o != 0 {
-            let sn = if o < 0 || o >= 2 {
-                MJ_MAX_FLEX_INTERP_W
-            } else {
+            let sn = if (0..2).contains(&o) {
                 8
+            } else {
+                MJ_MAX_FLEX_INTERP_W
             };
             max_side = max_side.max(sn);
         }
@@ -9739,15 +9671,8 @@ pub fn eff_contact_passive(model: &MjModel, data: &mut MjData) {
                 scale_mark = Some(mark);
             }
             let con = &data.contact[idx(con_idx)];
-            let k = flex_contact_stiffness(
-                model,
-                data,
-                con,
-                flex_scale.as_deref(),
-                None,
-                None,
-                None,
-            );
+            let k =
+                flex_contact_stiffness(model, data, con, flex_scale.as_deref(), None, None, None);
             let s = flex_contact_slack(k, con.dist, 0.0);
             hk = h * k;
             fn_val = -k * flex_contact_residual(k, con.dist, s, 0.0);
@@ -10013,10 +9938,7 @@ pub fn eff_build(model: &MjModel, data: &mut MjData, active: bool, flg_factor: b
         && data.nefmA == 0
         && (eff_chol_reserved(data) || eff_chol_can_reserve(model, data))
         && eff_chol_covers_metric(model, data);
-    if flg_factor
-        && data.nefmcon > 0
-        && !model_enabled(model, EnableFlags::IPC)
-        && !chol_covers_all
+    if flg_factor && data.nefmcon > 0 && !model_enabled(model, EnableFlags::IPC) && !chol_covers_all
     {
         eff_con_k_reserve(model, data);
     }
@@ -10486,7 +10408,7 @@ mod tests {
             model.dof_bodyid[j] = if j < 3 { 1 } else { 2 };
             model.dof_jntid[j] = to_i32(j);
             model.dof_parentid[j] = -1;
-            model.dof_treeid[j] = if j < 3 { 0 } else { 1 };
+            model.dof_treeid[j] = i32::from(j >= 3);
             model.dof_Madr[j] = to_i32(j);
             model.dof_M0[j] = if j < 3 { 1.5 } else { 2.5 };
             model.M_rownnz[j] = 1;

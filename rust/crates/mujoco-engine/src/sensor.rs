@@ -18,11 +18,10 @@
 use core::cmp::Ordering;
 
 use mujoco_types::{
-    ConDataField, ConstraintType, DataType, DisableFlags, EnableFlags, GeomType,
-    MJ_CONDATA_SIZE, MJ_MAXCONPAIR, MJ_MAXVAL, MJ_MINVAL, MJ_NCONDATA, MJ_NSENS, MJ_PI, MjContact,
-    MjData, MjModel, MjPreContact, MjSize, ObjType, ProjectionType, RayDataField, Real, SdfType,
-    SensorType, SleepState, Stage, TrnType, condata_size, f64_to_real, i32_to_real,
-    usize_to_real,
+    ConDataField, ConstraintType, DataType, DisableFlags, EnableFlags, GeomType, MJ_CONDATA_SIZE,
+    MJ_MAXCONPAIR, MJ_MAXVAL, MJ_MINVAL, MJ_NCONDATA, MJ_NSENS, MJ_PI, MjContact, MjData, MjModel,
+    MjPreContact, MjSize, ObjType, ProjectionType, RayDataField, Real, SdfType, SensorType,
+    SleepState, Stage, TrnType, condata_size, f64_to_real, i32_to_real, usize_to_real,
 };
 
 use crate::collision::{
@@ -366,7 +365,9 @@ fn geom_distance_pair(
 
     let mut con = [MjPreContact::default(); MJ_MAXCONPAIR];
     let num = match kind {
-        DistCollider::PlaneSphere => primitive::plane_sphere(model, data, &mut con, g1, g2, distmax),
+        DistCollider::PlaneSphere => {
+            primitive::plane_sphere(model, data, &mut con, g1, g2, distmax)
+        }
         DistCollider::PlaneCapsule => {
             primitive::plane_capsule(model, data, &mut con, g1, g2, distmax)
         }
@@ -864,7 +865,12 @@ fn apply_cutoff(model: &MjModel, i: usize, data_buf: &mut [Real]) {
     }
 }
 
-fn get_xpos_xmat(data: &MjData, type_raw: i32, id: usize, sensor_id: usize) -> ([Real; 3], [Real; 9]) {
+fn get_xpos_xmat(
+    data: &MjData,
+    type_raw: i32,
+    id: usize,
+    sensor_id: usize,
+) -> ([Real; 3], [Real; 9]) {
     match ObjType::try_from(type_raw) {
         Ok(ObjType::XBody) => (slice3(&data.xpos, 3 * id), slice9(&data.xmat, 9 * id)),
         Ok(ObjType::Body) => (slice3(&data.xipos, 3 * id), slice9(&data.ximat, 9 * id)),
@@ -884,7 +890,13 @@ fn get_xpos_xmat(data: &MjData, type_raw: i32, id: usize, sensor_id: usize) -> (
     }
 }
 
-fn get_xquat(model: &MjModel, data: &MjData, type_raw: i32, id: usize, sensor_id: usize) -> [Real; 4] {
+fn get_xquat(
+    model: &MjModel,
+    data: &MjData,
+    type_raw: i32,
+    id: usize,
+    sensor_id: usize,
+) -> [Real; 4] {
     match ObjType::try_from(type_raw) {
         Ok(ObjType::XBody) => slice4(&data.xquat, 4 * id),
         Ok(ObjType::Body) => slice4(&data.xiquat, 4 * id),
@@ -973,8 +985,7 @@ fn match_contact(
     }
 
     let con = &data.contact[conid];
-    if type1 == (ObjType::Site as i32)
-        && (id1 < 0 || !inside_site(model, data, idx(id1), &con.pos))
+    if type1 == (ObjType::Site as i32) && (id1 < 0 || !inside_site(model, data, idx(id1), &con.pos))
     {
         return 0;
     }
@@ -1080,10 +1091,10 @@ fn copy_sensor_data(
         let mut linvel = [0.0 as Real; 3];
         let mut angvel = [0.0 as Real; 3];
 
-        let side0_single = con.geom[0] >= 0
-            || (con.vert[0] >= 0 && model.flex_interp[idx(con.flex[0])] == 0);
-        let side1_single = con.geom[1] >= 0
-            || (con.vert[1] >= 0 && model.flex_interp[idx(con.flex[1])] == 0);
+        let side0_single =
+            con.geom[0] >= 0 || (con.vert[0] >= 0 && model.flex_interp[idx(con.flex[0])] == 0);
+        let side1_single =
+            con.geom[1] >= 0 || (con.vert[1] >= 0 && model.flex_interp[idx(con.flex[1])] == 0);
 
         if side0_single && side1_single {
             let mut vel = [[0.0 as Real; 6]; 2];
@@ -1102,8 +1113,14 @@ fn copy_sensor_data(
                     None,
                 );
             }
-            angvel = sub3(&[vel[1][0], vel[1][1], vel[1][2]], &[vel[0][0], vel[0][1], vel[0][2]]);
-            linvel = sub3(&[vel[1][3], vel[1][4], vel[1][5]], &[vel[0][3], vel[0][4], vel[0][5]]);
+            angvel = sub3(
+                &[vel[1][0], vel[1][1], vel[1][2]],
+                &[vel[0][0], vel[0][1], vel[0][2]],
+            );
+            linvel = sub3(
+                &[vel[1][3], vel[1][4], vel[1][5]],
+                &[vel[0][3], vel[0][4], vel[0][5]],
+            );
         } else if model.nv > 0 {
             let nv = mjsize_usize(model.nv);
             let issparse = is_sparse(model);
@@ -1114,18 +1131,18 @@ fn copy_sensor_data(
             } else {
                 Vec::new()
             };
-            let mut chain = if issparse { vec![0_i32; nv] } else { Vec::new() };
+            let mut chain = if issparse {
+                vec![0_i32; nv]
+            } else {
+                Vec::new()
+            };
             let nv_chain = contact_jacobian_vel(
                 model,
                 data,
                 con,
                 need_ang,
                 &mut jacdifp,
-                if need_ang {
-                    Some(&mut jacdifr)
-                } else {
-                    None
-                },
+                if need_ang { Some(&mut jacdifr) } else { None },
                 &mut chain,
             );
             if nv_chain > 0 {
@@ -1399,13 +1416,7 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
         SensorType::Magnetometer => {
             let objid = idx(objid_raw);
             let xmat = slice9(&data.site_xmat, 9 * objid);
-            mul_mat_t_vec(
-                &mut sensordata[..3],
-                &xmat,
-                &model.opt.magnetic,
-                3,
-                3,
-            );
+            mul_mat_t_vec(&mut sensordata[..3], &xmat, &model.opt.magnetic, 3, 3);
         }
 
         SensorType::CamProjection => {
@@ -1453,11 +1464,7 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                     true,
                     model.site_bodyid[objid],
                     &mut geomid,
-                    if want_normal {
-                        Some(&mut normal)
-                    } else {
-                        None
-                    },
+                    if want_normal { Some(&mut normal) } else { None },
                 );
                 let _ = fill_raydata(sensordata, dataspec, dist, &origin, &rvec, &normal, None);
             } else {
@@ -1570,11 +1577,7 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                                 true,
                                 bodyexclude,
                                 &mut geomid,
-                                if want_normal {
-                                    Some(&mut normal)
-                                } else {
-                                    None
-                                },
+                                if want_normal { Some(&mut normal) } else { None },
                             );
                             out_off += fill_raydata(
                                 &mut sensordata[out_off..],
@@ -1705,8 +1708,10 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                         let mut max_dist = -MJ_MAXVAL;
                         for g in id1..(id1 + n1) {
                             let mut obj1 = init_ccd_obj(model, Some(data), to_i32(g), 0.0);
-                            max_dist =
-                                mju_max(max_dist, hausdorff(&mut obj1, &mut obj2, niter, step, tol));
+                            max_dist = mju_max(
+                                max_dist,
+                                hausdorff(&mut obj1, &mut obj2, niter, step, tol),
+                            );
                         }
                         sensordata[0] = max_dist;
                     }
@@ -1830,8 +1835,7 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
     match stype {
         SensorType::Velocimeter | SensorType::Gyro => {
             let objid = idx(objid_raw);
-            let xvel =
-                object_velocity(model, data, ObjType::Site, objid, true).unwrap_or([0.0; 6]);
+            let xvel = object_velocity(model, data, ObjType::Site, objid, true).unwrap_or([0.0; 6]);
             if stype == SensorType::Velocimeter {
                 sensordata[..3].copy_from_slice(&xvel[3..6]);
             } else {
@@ -1868,8 +1872,8 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
             } else {
                 ConstraintType::LimitTendon
             };
-            sensordata[0] = find_limit_constraint(data, ctype, objid_raw)
-                .map_or(0.0, |j| data.efc_vel[j]);
+            sensordata[0] =
+                find_limit_constraint(data, ctype, objid_raw).map_or(0.0, |j| data.efc_vel[j]);
         }
 
         SensorType::FrameLinVel | SensorType::FrameAngVel => {
@@ -2111,8 +2115,8 @@ fn compute_sensor_acc(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
             } else {
                 ConstraintType::LimitTendon
             };
-            sensordata[0] = find_limit_constraint(data, ctype, objid_raw)
-                .map_or(0.0, |j| data.efc_force[j]);
+            sensordata[0] =
+                find_limit_constraint(data, ctype, objid_raw).map_or(0.0, |j| data.efc_force[j]);
         }
 
         SensorType::FrameLinAcc | SensorType::FrameAngAcc => {
@@ -2120,8 +2124,7 @@ fn compute_sensor_acc(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
             let Ok(obj_t) = ObjType::try_from(objtype) else {
                 panic!("invalid object type {objtype} in sensor {i}");
             };
-            let tmp =
-                object_acceleration(model, data, obj_t, objid, false).unwrap_or([0.0; 6]);
+            let tmp = object_acceleration(model, data, obj_t, objid, false).unwrap_or([0.0; 6]);
             if stype == SensorType::FrameLinAcc {
                 sensordata[..3].copy_from_slice(&tmp[3..6]);
             } else {
@@ -2289,7 +2292,7 @@ mod tests {
     use std::sync::Arc;
 
     use mujoco_types::{
-        DataType, DisableFlags, GeomType, JointType, MjModelSizes, ObjType, RayDataField, Real,
+        DataType, DisableFlags, GeomType, JointType, MjModelSizes, ObjType, RayDataField,
         SensorType, Stage, f64_to_real,
     };
 
@@ -2303,6 +2306,7 @@ mod tests {
             nv: 1,
             nbody: 2,
             njnt: 1,
+            ntree: 1,
             nsite: 1,
             nsensor: 5,
             nsensordata: 8,
@@ -2319,8 +2323,12 @@ mod tests {
         model.body_jntnum.copy_from_slice(&[0, 1]);
         model.body_dofadr.copy_from_slice(&[-1, 0]);
         model.body_dofnum.copy_from_slice(&[0, 1]);
-        model.body_quat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        model.body_iquat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .body_quat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .body_iquat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
         model.body_mass.copy_from_slice(&[0.0, 2.0]);
         model.body_subtreemass.copy_from_slice(&[2.0, 2.0]);
 
@@ -2405,7 +2413,7 @@ mod tests {
         assert_eq!(data.sensordata[7], -5.0);
 
         // Disabling SENSOR leaves sensordata untouched.
-        model.opt.disableflags |= DisableFlags::SENSOR.bits();
+        model.opt.disableflags |= i32::try_from(DisableFlags::SENSOR.bits()).unwrap_or(0);
         data.time = 9.0;
         sensor_pos(&model, &mut data);
         assert_eq!(data.sensordata[0], f64_to_real(1.25));
@@ -2425,27 +2433,56 @@ mod tests {
         let mut model = MjModel::make_from_sizes(&sizes).expect("geom/site sensor model");
         model.body_mocapid.fill(-1);
         model.body_treeid.copy_from_slice(&[-1, -1]);
-        model.body_quat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        model.body_iquat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model.body_bvhadr.fill(-1);
+        model.body_geomadr.copy_from_slice(&[1, 0]);
+        model.body_geomnum.copy_from_slice(&[1, 1]);
+        model
+            .body_quat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .body_iquat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
 
         // Geom 0: sphere of radius 0.5 at z=0 on body 1; Geom 1: sphere of radius 0.5 at z=2.5 on body 0.
-        model.geom_type.copy_from_slice(&[GeomType::Sphere as i32, GeomType::Sphere as i32]);
+        model
+            .geom_type
+            .copy_from_slice(&[GeomType::Sphere as i32, GeomType::Sphere as i32]);
         model.geom_bodyid.copy_from_slice(&[1, 0]);
         model.geom_dataid.fill(-1);
-        model.geom_size.copy_from_slice(&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]);
+        model
+            .geom_size
+            .copy_from_slice(&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]);
         model.geom_rbound.copy_from_slice(&[0.5, 0.5]);
-        model.geom_pos.copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.5]);
-        model.geom_quat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        model.geom_rgba.copy_from_slice(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        model.geom_aabb.copy_from_slice(&[
+            0.0, 0.0, 0.0, 0.5, 0.5, 0.5, // geom 0
+            0.0, 0.0, 0.0, 0.5, 0.5, 0.5, // geom 1
+        ]);
+        model
+            .geom_pos
+            .copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.5]);
+        model
+            .geom_quat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .geom_rgba
+            .copy_from_slice(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         model.geom_matid.fill(-1);
 
         // Site 0: rangefinder on body 1 at z=0 pointing along +Z; Site 1: box zone enclosing z=0.
         model.site_bodyid.copy_from_slice(&[1, 0]);
-        model.site_type.copy_from_slice(&[GeomType::Sphere as i32, GeomType::Box as i32]);
+        model
+            .site_type
+            .copy_from_slice(&[GeomType::Sphere as i32, GeomType::Box as i32]);
         model.site_dataid.fill(-1);
-        model.site_size.copy_from_slice(&[0.05, 0.05, 0.05, 1.0, 1.0, 1.0]);
-        model.site_pos.copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        model.site_quat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .site_size
+            .copy_from_slice(&[0.05, 0.05, 0.05, 1.0, 1.0, 1.0]);
+        model
+            .site_pos
+            .copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        model
+            .site_quat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
 
         // Sensor 0: Rangefinder (dist + depth, dim=2)
         model.sensor_type[0] = SensorType::Rangefinder as i32;

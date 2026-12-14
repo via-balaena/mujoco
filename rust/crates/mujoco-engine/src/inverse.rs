@@ -161,7 +161,7 @@ fn discrete_acc(model: &MjModel, data: &mut MjData) {
             }
         }
 
-        Err(_) => panic!("invalid integrator {}", model.opt.integrator),
+        Err(err) => panic!("invalid integrator {}: {err}", model.opt.integrator),
     }
 
     let mut qacc_new = data.qacc[..nv].to_vec();
@@ -288,8 +288,8 @@ pub fn inverse_skip(model: &MjModel, data: &mut MjData, skipstage: Stage, skipse
         }
     }
 
-    for i in 0..nv {
-        data.qfrc_inverse[i] += ma[i] - data.qfrc_passive[i] - data.qfrc_constraint[i];
+    for (i, &ma_i) in ma.iter().enumerate().take(nv) {
+        data.qfrc_inverse[i] += ma_i - data.qfrc_passive[i] - data.qfrc_constraint[i];
     }
 
     if let Some(saved) = saved_qacc {
@@ -324,7 +324,11 @@ pub fn compare_fwd_inv(model: &MjModel, data: &mut MjData) {
     let mut qforce = vec![0.0 as Real; nv];
     let mut dif = vec![0.0 as Real; nv];
 
-    add(&mut qforce, &data.qfrc_applied[..nv], &data.qfrc_actuator[..nv]);
+    add(
+        &mut qforce,
+        &data.qfrc_applied[..nv],
+        &data.qfrc_actuator[..nv],
+    );
     xfrc_accumulate(model, data, &mut qforce);
 
     let save_qfrc_constraint = data.qfrc_constraint[..nv].to_vec();

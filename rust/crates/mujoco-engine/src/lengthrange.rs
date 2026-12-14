@@ -82,10 +82,16 @@ impl fmt::Display for LengthRangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ActuatorOutOfBounds { index, nactuator } => {
-                write!(f, "invalid actuator index {index} (nactuator = {nactuator})")
+                write!(
+                    f,
+                    "invalid actuator index {index} (nactuator = {nactuator})"
+                )
             }
             Self::InvalidOption { field } => {
-                write!(f, "invalid non-finite or out-of-range lengthrange option `{field}`")
+                write!(
+                    f,
+                    "invalid non-finite or out-of-range lengthrange option `{field}`"
+                )
             }
             Self::UnstableSimulation { actuator } => {
                 write!(f, "Unstable lengthrange simulation in actuator {actuator}")
@@ -352,11 +358,18 @@ mod tests {
             nD: 1,
             nB: 1,
             nactuator: 1,
+            nout: 1,
+            nJmom: 1,
             narena: 4096,
             ..MjModelSizes::default()
         };
         let mut model = MjModel::make_from_sizes(&sizes).expect("1-dof actuator model");
         model.body_mocapid.fill(-1);
+        model.body_plugin.fill(-1);
+        model.body_bvhadr.fill(-1);
+        model.body_geomadr.fill(-1);
+        model.jnt_actuatorid.fill(-1);
+        model.jnt_plasticadr.fill(-1);
         model.body_parentid.copy_from_slice(&[0, 0]);
         model.body_rootid.copy_from_slice(&[0, 1]);
         model.body_weldid.copy_from_slice(&[0, 1]);
@@ -365,11 +378,17 @@ mod tests {
         model.body_jntnum.copy_from_slice(&[0, 1]);
         model.body_dofadr.copy_from_slice(&[-1, 0]);
         model.body_dofnum.copy_from_slice(&[0, 1]);
-        model.body_quat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        model.body_iquat.copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .body_quat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        model
+            .body_iquat
+            .copy_from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
         model.body_mass.copy_from_slice(&[0.0, 1.0]);
         model.body_subtreemass.copy_from_slice(&[1.0, 1.0]);
-        model.body_inertia.copy_from_slice(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        model
+            .body_inertia
+            .copy_from_slice(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
 
         model.tree_bodyadr[0] = 1;
         model.tree_bodynum[0] = 1;
@@ -406,6 +425,9 @@ mod tests {
         model.actuator_ctrladr[0] = 0;
         model.actuator_outnum[0] = 1;
         model.actuator_outadr[0] = 0;
+        model.actuator_actadr[0] = -1;
+        model.actuator_plugin[0] = -1;
+        model.actuator_historyadr[0] = -1;
         model.actuator_gear[0] = 1.0;
 
         model
@@ -462,7 +484,9 @@ mod tests {
         opt.mode = LrMode::All as i32;
         opt.uselimit = 1;
         model.jnt_limited[0] = true;
-        model.jnt_range.copy_from_slice(&[f64_to_real(-0.75), f64_to_real(1.25)]);
+        model
+            .jnt_range
+            .copy_from_slice(&[f64_to_real(-0.75), f64_to_real(1.25)]);
         assert_eq!(set_length_range(&mut model, &mut data, 0, &opt), Ok(()));
         assert_eq!(
             model.actuator_lengthrange,
