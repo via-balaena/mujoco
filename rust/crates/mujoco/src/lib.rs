@@ -4,6 +4,10 @@
 
 pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
+pub use mujoco_compile::{
+    CompileOutput, DefaultClass, DefaultTree, MjSpec, SpecError, compile_spec,
+    compile_spec_with_warnings,
+};
 pub use mujoco_engine as engine;
 pub use mujoco_engine::derivative::{
     actuator_vel, passive_vel, quat_integrate_deriv, rne_vel_dense, smooth_vel, sub_quat_deriv,
