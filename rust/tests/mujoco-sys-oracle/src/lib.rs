@@ -5473,6 +5473,19 @@ impl OracleData<'_> {
         }
     }
 
+    /// Whether the last `mj_effBuild` allocated `efm_fluid` (the metric's fluid drag blocks).
+    #[must_use]
+    pub fn efm_fluid_allocated(&self) -> bool {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            !(*self.ptr).efm_fluid.is_null()
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            false
+        }
+    }
+
     #[must_use]
     pub fn efm_counts(&self) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
         #[cfg(has_c_oracle)]

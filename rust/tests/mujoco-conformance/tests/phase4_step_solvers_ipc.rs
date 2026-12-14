@@ -1385,6 +1385,49 @@ fn check_ellipsoid_fluid_qderiv(density: f64, viscosity: f64) {
     );
 }
 
+/// The Discrete integrator's fluid drag term keeps C's positive-only medium gate (`any_fluid` in
+/// `mj_effBuild`), unlike `passive_vel`, which gates on nonzero (`D-FLUID-ELLIPSOID-DERIV`). This
+/// pins C parity so the two gates are not unified by analogy. The positive case guards against a
+/// vacuous pass where the metric path never allocates the term.
+#[test]
+fn discrete_metric_fluid_gate_stays_positive_only() {
+    for (density, viscosity, expect_fluid) in
+        [(1.25, 0.0, true), (-1.25, 0.0, false), (0.0, -0.015, false)]
+    {
+        let xml = format!(
+            r#"
+            <mujoco>
+              <option integrator="discrete" density="{density}" viscosity="{viscosity}"/>
+              <worldbody>
+                <body pos="0 0 1">
+                  <freejoint/>
+                  <geom type="ellipsoid" size="0.14 0.09 0.06" mass="1.1"
+                        fluidshape="ellipsoid" fluidcoef="0.35 0.5 1.5 1.7 1.0"/>
+                </body>
+              </worldbody>
+            </mujoco>
+            "#
+        );
+        let (c_model, r_model) = load_both_from_xml(&xml);
+        let mut c_data = c_model.make_data().expect("c make_data");
+        let mut r_data = make_data(&r_model);
+        c_data.forward();
+        forward(&r_model, &mut r_data);
+
+        let ctx = format!("density={density} viscosity={viscosity}");
+        assert_eq!(
+            c_data.efm_fluid_allocated(),
+            expect_fluid,
+            "{ctx}: C efm_fluid allocation"
+        );
+        assert_eq!(
+            !r_data.efm_fluid.is_empty(),
+            expect_fluid,
+            "{ctx}: Rust efm_fluid allocation must match C"
+        );
+    }
+}
+
 /// `D-INIT-SLEEP-MOCAP`: `make_data` / `reset_data` initializes `mocap_pos` and `mocap_quat`
 /// before running the `sleep="init"` forward pass so mocap-welded or mocap-positioned bodies see
 /// their authored pose rather than `(0, 0, 0)` / `(0, 0, 0, 0)`.
