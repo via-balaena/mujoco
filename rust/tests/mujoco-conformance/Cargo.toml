@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-mujoco = { workspace = true }
+mujoco = { workspace = true, features = ["qhull"] }
 mujoco-types = { workspace = true }
 mujoco-sys-oracle = { workspace = true }
 
