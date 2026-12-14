@@ -7,6 +7,7 @@
 use core::fmt;
 use std::sync::Arc;
 
+use crate::enums::Stage;
 use crate::scalar::Real;
 
 /// Axis-aligned 3D bounding box in local geom coordinates.
@@ -98,6 +99,11 @@ pub type ControlCallback = Arc<dyn Fn(Real, &[Real], &[Real], &mut [Real]) + Sen
 /// Per-model contact filter callback; returns `true` to **keep** the contact, `false` to reject it.
 pub type ContactFilterCallback = Arc<dyn Fn(ContactPairCandidate) -> bool + Send + Sync>;
 
+/// Per-model user sensor callback (`Stage` `stage`, `&[Real]` `qpos`, `&[Real]` `qvel`,
+/// `&[Real]` `qacc`, `&mut [Real]` `sensordata`).
+pub type SensorCallback =
+    Arc<dyn Fn(Stage, &[Real], &[Real], &[Real], &mut [Real]) + Send + Sync>;
+
 /// Thread-safe (`Send + Sync`) per-model pipeline callbacks replacing C MuJoCo's global `mjcb_*`.
 #[derive(Clone, Default)]
 pub struct ModelCallbacks {
@@ -107,6 +113,8 @@ pub struct ModelCallbacks {
     pub control: Option<ControlCallback>,
     /// Custom geom-pair contact filter.
     pub contact_filter: Option<ContactFilterCallback>,
+    /// Custom user sensor evaluator invoked during `mj_sensorPos` / `mj_sensorVel` / `mj_sensorAcc`.
+    pub sensor: Option<SensorCallback>,
 }
 
 impl fmt::Debug for ModelCallbacks {
@@ -115,6 +123,7 @@ impl fmt::Debug for ModelCallbacks {
             .field("passive", &self.passive.is_some())
             .field("control", &self.control.is_some())
             .field("contact_filter", &self.contact_filter.is_some())
+            .field("sensor", &self.sensor.is_some())
             .finish()
     }
 }

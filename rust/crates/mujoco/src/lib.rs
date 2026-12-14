@@ -6,10 +6,17 @@ pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
 pub use mujoco_engine as engine;
 pub use mujoco_engine::forward::{
-    check_acc, check_pos, check_vel, forward, fwd_acceleration, fwd_actuation, fwd_kinematics,
-    fwd_position, fwd_velocity, next_activation,
+    advance, check_acc, check_pos, check_vel, commit, discrete, euler, euler_skip, forward,
+    forward_skip, fwd_acceleration, fwd_actuation, fwd_constraint, fwd_constraint_stage,
+    fwd_kinematics, fwd_metric_acc, fwd_position, fwd_velocity, implicit, implicit_matrix,
+    implicit_skip, next_activation, runge_kutta,
 };
+pub use mujoco_engine::inverse::{
+    compare_fwd_inv, inv_constraint, inv_position, inv_velocity, inverse, inverse_skip,
+};
+pub use mujoco_engine::lengthrange::{LengthRangeError, set_length_range};
 pub use mujoco_engine::passive::{energy_pos, energy_vel, passive};
+pub use mujoco_engine::sensor::{compute_sensor, sensor_acc, sensor_pos, sensor_vel};
 pub use mujoco_engine::setconst::{
     SCGROUP_ALL, SCGROUP_FIXED, SCGROUP_INERT0, SCGROUP_KIN0, SCGROUP_SPRING, set_compiled_const,
     set_const, set_const_groups,
@@ -18,23 +25,25 @@ pub use mujoco_engine::smooth::{
     camlight, com_pos, com_vel, crb, factor_m, flex, kinematics, make_m, rne, rne_post_constraint,
     solve_m, solve_m2, subtree_vel, tendon, tendon_bias, tendon_dot, transmission,
 };
+pub use mujoco_engine::step::{step, step_skip, step1, step2};
 pub use mujoco_engine::support::{
     load_model_mjb, make_data, reset_data, reset_data_keyframe, save_model_mjb, size_model_mjb,
     try_make_data,
 };
 pub use mujoco_engine::{
-    collision, contact_param, core_util, flex_util, forward as forward_pipeline, math,
-    passive as passive_forces, ray, setconst, sleep, smooth, solve, sort, sparse, spatial, support,
-    wrap,
+    collision, constraint, contact_param, core_util, derivative, flex_util,
+    forward as forward_pipeline, inverse as inverse_pipeline, ipc, island, lengthrange, math,
+    metric, passive as passive_forces, ray, sensor, setconst, sleep, smooth, solve, solver, sort,
+    sparse, spatial, step as step_pipeline, support, wrap,
 };
 pub use mujoco_types as types;
 pub use mujoco_types::enums::*;
 pub use mujoco_types::{
-    Aabb, ActuatorPlugin, ActuatorView, Arena, ArenaError, ArenaSpan, ContactPairCandidate,
-    DisableFlags, EnableFlags, MJ_MAXVAL, MJ_MINVAL, MJ_PI, MJ_VERSION_HEADER, MJ_VERSION_STRING,
-    MJDATA_NARENA_PTR, MJDATA_NPTR, MJMODEL_NPTR, MJMODEL_NSIZE, MjByte, MjContact, MjData,
-    MjLROpt, MjModel, MjModelSizes, MjOption, MjPreContact, MjSize, MjSolverStat, MjStatistic,
-    MjTimerStat, MjVisual, MjWarningStat, MjbError, ModelCallbacks, ModelLayoutError, Real,
-    SdfPlugin, StackMark, StateError, StateSpec, default_solimp, default_solref, extract_state,
-    state_size,
+    Aabb, ActuatorPlugin, ActuatorView, Arena, ArenaError, ArenaSpan, ContactFilterCallback,
+    ContactPairCandidate, ControlCallback, DisableFlags, EnableFlags, MJ_MAXVAL, MJ_MINVAL, MJ_PI,
+    MJ_VERSION_HEADER, MJ_VERSION_STRING, MJDATA_NARENA_PTR, MJDATA_NPTR, MJMODEL_NPTR,
+    MJMODEL_NSIZE, MjByte, MjContact, MjData, MjLROpt, MjModel, MjModelSizes, MjOption,
+    MjPreContact, MjSize, MjSolverStat, MjStatistic, MjTimerStat, MjVisual, MjWarningStat,
+    MjbError, ModelCallbacks, ModelLayoutError, PassiveCallback, Real, SdfPlugin, SensorCallback,
+    StackMark, StateError, StateSpec, default_solimp, default_solref, extract_state, state_size,
 };

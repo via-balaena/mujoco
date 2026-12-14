@@ -1,8 +1,12 @@
-//! Forward dynamics pipeline (`mj_forward`, `mj_fwdKinematics`, `mj_fwdPosition`,
-//! `mj_fwdVelocity`, `mj_fwdActuation`, `mj_fwdAcceleration`), state sanity checks
-//! (`mj_checkPos`, `mj_checkVel`, `mj_checkAcc`), activation integration (`mj_nextActivation`),
-//! and Hill-type muscle / DC motor / PID / `SO(3)` actuator models.
+//! Forward dynamics pipeline (`mj_forward`, `mj_forwardSkip`, `mj_fwdKinematics`, `mj_fwdPosition`,
+//! `mj_fwdVelocity`, `mj_fwdActuation`, `mj_fwdAcceleration`, `mj_fwdConstraint`), state sanity
+//! checks (`mj_checkPos`, `mj_checkVel`, `mj_checkAcc`), activation & state advancement
+//! (`mj_nextActivation`, `mj_advance`, `mj_commit`), plastic spring return mapping, integrators
+//! (`mj_Euler`, `mj_EulerSkip`, `mj_RungeKutta`, `mj_implicit`, `mj_implicitSkip`, `mj_discrete`),
+//! and Hill-type muscle / DC motor / PID / `SO(3)` / [`ActuatorPlugin`](mujoco_types::ActuatorPlugin)
+//! actuator models.
 
+#![forbid(unsafe_code)]
 #![allow(
     clippy::manual_midpoint,
     clippy::many_single_char_names,
@@ -12,30 +16,61 @@
 )]
 
 use mujoco_types::{
-    BiasType, CtrlChart, DisableFlags, DynType, EnableFlags, GainType, JointType, MJ_MINVAL,
-    MJ_NBIAS, MJ_NDYN, MJ_NGAIN, MJ_NISLAND, MJ_PI, MjData, MjModel, MjSize, Real, SleepState,
-    TrnType, WarningType, ctrl_input, i32_to_real,
+    ActuatorView, BiasType, CtrlChart, DisableFlags, DynType, EnableFlags, GainType, Integrator,
+    JointType, MJ_MINVAL, MJ_NBIAS, MJ_NDYN, MJ_NGAIN, MJ_NISLAND, MJ_NPOLY, MJ_PI, MjData,
+    MjModel, MjSize, ObjType, Real, SleepState, SolverType, Stage, TimerType, TrnType, WarningType,
+    WrapType, ctrl_input, f64_to_real, i32_to_real,
 };
 
+use crate::collision::continuous::ipc_owns_flex_flex;
+use crate::constraint::{
+    constraint_update, make_constraint, project_constraint, reference_constraint,
+    regularize_constraint, velocity_constraint,
+};
 use crate::core_util::{
-    dcmotor_resistance, dcmotor_slots, is_bad, model_disabled, model_enabled, sigmoid, warning,
+    actuator_damping, check_discrete, dcmotor_resistance, dcmotor_slots, flex_cage_edge_num,
+    flex_cage_elem_num, flex_gather, flex_gather_state, flex_has_stiffness, flex_node_gather,
+    is_bad, is_dual, is_free_body, is_metric, is_sparse, is_zero, model_disabled, model_enabled,
+    mul_jac_vec, rod_has_twist, sigmoid, warning, wrap_angle, x_poly_force,
 };
+use crate::derivative::{free_gyro_joints, free_mhat, smooth_vel};
+use crate::flex_util::{
+    dihedral_angle_grad, flex_cage_edge_len0, flex_cage_topo_model, rod_chain_advance_state,
+    rod_plastic_return, stretch_tension3, stretch_tension6,
+};
+use crate::island::island;
 use crate::math::{
-    add, add_to, copy, copy_ind, mju_clip, mju_max, mju_min, mju_round, norm3, normalize4, scl3,
-    sub, zero,
+    add, add_scl, add_to, add_to_scl, add_to_scl3, add_to3, copy, copy_ind, dot, dot3, mju_clip,
+    mju_max, mju_min, mju_round, mul_mat_vec, mul_mat_vec3, norm3, normalize4, scl3, sub, sub_from,
+    sub3, zero,
 };
-use crate::passive::{energy_pos, energy_vel, passive};
+use crate::metric::{
+    eff_actuation, eff_build, eff_cg_monolithic, eff_mul_add, eff_shift, eff_skip_qacc_smooth,
+    eff_solve, eff_solve_unconstrained,
+};
+use crate::passive::{def_gradient, energy_pos, energy_vel, flex_gather_cell_state, passive};
+use crate::sensor::{compute_sensor, sensor_acc, sensor_pos, sensor_vel};
 use crate::sleep::{
-    actuator_sleep_state, update_sleep, wake_collision, wake_equality, wake_tendon,
+    actuator_sleep_state, sleep, sleep_state_or_awake, tendon_sleep_state, update_sleep,
+    wake_collision, wake_equality, wake_tendon,
 };
 use crate::smooth::{
     camlight, com_pos, com_vel, factor_m, flex, kinematics, make_m, rne_into_bias, tendon,
     tendon_bias_into_bias, transmission,
 };
-use crate::solve::solve_ld;
-use crate::sparse::{mul_mat_t_vec_sparse, mul_mat_vec_sparse};
-use crate::spatial::{axis_angle_2_quat, sub_quat};
-use crate::support::{actuator_disabled, read_ctrl, reset_data, xfrc_accumulate};
+use crate::solve::{
+    factor_i, factor_lu_sparse, factor_lu6, solve_ld, solve_lu_sparse, solve_lu6,
+};
+use crate::solver::{
+    dual_finish, sol_cg, sol_cg_island, sol_newton, sol_newton_island, sol_noslip,
+    sol_noslip_island, sol_pgs, sol_pgs_island,
+};
+use crate::sparse::{copy_sparse, dot_sparse, mul_mat_t_vec_sparse, mul_mat_vec_sparse};
+use crate::spatial::{axis_angle_2_quat, cross, deriv_expmap, quat_integrate, rot_vec_quat, sub_quat};
+use crate::support::{
+    actuator_disabled, history_insert, integrate_pos, integrate_pos_ind, mul_m, read_ctrl,
+    reset_data, xfrc_accumulate,
+};
 
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -172,7 +207,7 @@ pub fn check_acc(model: &MjModel, data: &mut MjData) -> bool {
         };
         if is_bad(data.qacc[i]) {
             if warn_and_reset(model, data, WarningType::BadQacc, to_i32(i)) {
-                forward_core(model, data);
+                forward(model, data);
                 return true;
             }
             return false;
@@ -406,13 +441,16 @@ pub fn fwd_kinematics(model: &MjModel, data: &mut MjData) {
 ///
 /// Evaluates smooth kinematics, composite rigid body + tendon armature inertia (`make_m`,
 /// `factor_m`), collision detection (`collision`) with sleeping-tree wakeups (`wake_collision`),
-/// equality sleep wakeups, and actuator transmissions. Downstream constraint assembly counters
-/// (`nefc`, islands, `efm_*`) are cleared by `collision` until Phase 4 constraint stages are enabled.
+/// equality sleep wakeups, constraint assembly (`make_constraint`), constraint islands (`island`),
+/// constraint inertia projection (`project_constraint`), actuator transmissions (`transmission`),
+/// and implicit effective-metric construction (`eff_build`).
 pub fn fwd_position(model: &MjModel, data: &mut MjData) {
     data.flg_energypos = false;
     data.flg_energyvel = false;
 
     fwd_kinematics(model, data);
+    let tm_kin = &mut data.timer[TimerType::PosKinematics as usize];
+    tm_kin.number = tm_kin.number.saturating_add(1);
 
     make_m(model, data);
     factor_m(model, data);
@@ -428,7 +466,21 @@ pub fn fwd_position(model: &MjModel, data: &mut MjData) {
         update_sleep(model, data);
     }
 
+    make_constraint(model, data);
+    island(model, data);
+    let tm_make = &mut data.timer[TimerType::PosMake as usize];
+    tm_make.number = tm_make.number.saturating_add(1);
+
+    project_constraint(model, data);
+    let tm_proj = &mut data.timer[TimerType::PosProject as usize];
+    tm_proj.number = tm_proj.number.saturating_add(1);
+
     transmission(model, data);
+
+    eff_build(model, data, is_metric(model), true);
+
+    let tm_pos = &mut data.timer[TimerType::Position as usize];
+    tm_pos.number = tm_pos.number.saturating_add(1);
 }
 
 /// Run velocity-stage forward dynamics (`mj_fwdVelocity`): flex-edge, tendon, and actuator
@@ -499,8 +551,19 @@ pub fn fwd_velocity(model: &MjModel, data: &mut MjData) {
     com_vel(model, data);
     passive(model, data);
 
+    if is_metric(model) {
+        velocity_constraint(model, data);
+    } else {
+        reference_constraint(model, data);
+    }
+
     rne_into_bias(model, data);
     tendon_bias_into_bias(model, data);
+
+    eff_shift(model, data);
+
+    let tm_vel = &mut data.timer[TimerType::Velocity as usize];
+    tm_vel.number = tm_vel.number.saturating_add(1);
 }
 
 // ------------------------------ Actuation stage helpers ------------------------------
@@ -976,6 +1039,8 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
         if !model_disabled(model, DisableFlags::ACTUATION) {
             act_gravcomp(model, data);
         }
+        let tm_act = &mut data.timer[TimerType::Actuation as usize];
+        tm_act.number = tm_act.number.saturating_add(1);
         return;
     }
 
@@ -1024,12 +1089,79 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
         act_dynamics(model, data, &mut ctrl, sleep_filter);
     }
 
+    // Evaluate `act_dot` for stateful custom actuator plugins.
+    for i in 0..nactuator {
+        if model.actuator_plugin[i] < 0 || actuator_disabled(model, i) {
+            continue;
+        }
+        if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
+            continue;
+        }
+        let actnum = idx(model.actuator_actnum[i]);
+        if actnum == 0 {
+            continue;
+        }
+        let Ok(act_first) = usize::try_from(model.actuator_actadr[i]) else {
+            continue;
+        };
+        if let Some(plugin) = model.actuator_plugin_for(i) {
+            let uadr = idx(model.actuator_ctrladr[i]);
+            let oadr = idx(model.actuator_outadr[i]);
+            let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
+                ctrl[uadr]
+            } else {
+                0.0
+            };
+            let view = ActuatorView {
+                actuator_id: i,
+                length: data.actuator_length[oadr],
+                velocity: data.actuator_velocity[oadr],
+                ctrl: ctrl_val,
+                act: &data.act[act_first..act_first + actnum],
+            };
+            plugin.act_dot(view, &mut data.act_dot[act_first..act_first + actnum]);
+        }
+    }
+
     // Compute actuator_force = gain .* [ctrl / act] + bias.
     for i in 0..nactuator {
         if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
             continue;
         }
-        if actuator_disabled(model, i) || model.actuator_plugin[i] >= 0 {
+        if actuator_disabled(model, i) {
+            continue;
+        }
+        if model.actuator_plugin[i] >= 0 {
+            if ntendon > 0
+                && !tendon_frclimited
+                && model.actuator_trntype[i] == (TrnType::Tendon as i32)
+            {
+                tendon_frclimited = model.tendon_actfrclimited[idx(model.actuator_trnid[2 * i])];
+            }
+            if let Some(plugin) = model.actuator_plugin_for(i) {
+                let uadr = idx(model.actuator_ctrladr[i]);
+                let oadr = idx(model.actuator_outadr[i]);
+                let actnum = idx(model.actuator_actnum[i]);
+                let act_slice = if actnum > 0 {
+                    let act_first = idx(model.actuator_actadr[i]);
+                    &data.act[act_first..act_first + actnum]
+                } else {
+                    &[]
+                };
+                let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
+                    ctrl[uadr]
+                } else {
+                    0.0
+                };
+                let view = ActuatorView {
+                    actuator_id: i,
+                    length: data.actuator_length[oadr],
+                    velocity: data.actuator_velocity[oadr],
+                    ctrl: ctrl_val,
+                    act: act_slice,
+                };
+                data.actuator_force[oadr] = plugin.compute_force(view);
+            }
             continue;
         }
 
@@ -1210,12 +1342,71 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
     data.actuator_force = force_buf;
 
     act_gravcomp(model, data);
+
+    let tm_act = &mut data.timer[TimerType::Actuation as usize];
+    tm_act.number = tm_act.number.saturating_add(1);
 }
 
-/// Assemble unconstrained generalized smooth force `qfrc_smooth` (`qfrc_passive - qfrc_bias +
-/// qfrc_applied + qfrc_actuator + J^T * xfrc_applied`) and solve `M * qacc_smooth = qfrc_smooth`
-/// (`mj_fwdAcceleration`).
-pub fn fwd_acceleration(model: &MjModel, data: &mut MjData) {
+#[inline]
+const fn slice9(s: &[Real], offset: usize) -> [Real; 9] {
+    [
+        s[offset],
+        s[offset + 1],
+        s[offset + 2],
+        s[offset + 3],
+        s[offset + 4],
+        s[offset + 5],
+        s[offset + 6],
+        s[offset + 7],
+        s[offset + 8],
+    ]
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn add_to_scl_ind(res: &mut [Real], vec: &[Real], ind: &[i32], scl: Real) {
+    for &i in ind {
+        let k = i as usize;
+        res[k] += vec[k] * scl;
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn gather(res: &mut [Real], vec: &[Real], ind: &[i32], n: usize) {
+    for i in 0..n {
+        res[i] = vec[ind[i] as usize];
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn gather_masked(res: &mut [Real], vec: &[Real], ind: &[i32], n: usize) {
+    for i in 0..n {
+        let k = ind[i];
+        res[i] = if k >= 0 { vec[k as usize] } else { 0.0 };
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn gather_int(res: &mut [i32], vec: &[i32], ind: &[i32], n: usize) {
+    for i in 0..n {
+        res[i] = vec[ind[i] as usize];
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn scatter(res: &mut [Real], vec: &[Real], ind: &[i32], n: usize) {
+    for i in 0..n {
+        res[ind[i] as usize] = vec[i];
+    }
+}
+
+/// Assemble unconstrained generalized smooth force `qfrc_smooth` and solve for `qacc_smooth`
+/// (`fwdAcceleration`, `skip_smooth`: `0` = all, `1` = skip, `2` = unconstrained tail only).
+fn fwd_acceleration_impl(model: &MjModel, data: &mut MjData, skip_smooth: i32) {
     let full_nv = mjsize_usize(model.nv);
     let sleep_filter =
         model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
@@ -1251,6 +1442,54 @@ pub fn fwd_acceleration(model: &MjModel, data: &mut MjData) {
     xfrc_accumulate(model, data, &mut qfrc_smooth[..full_nv]);
     data.qfrc_smooth = qfrc_smooth;
 
+    if data.efm_active != 0 {
+        if skip_smooth == 1 {
+            if sleep_filter {
+                let nv_awake = idx(data.nv_awake);
+                for j in 0..nv_awake {
+                    let k = idx(data.dof_awake_ind[j]);
+                    data.qacc_smooth[k] = 0.0;
+                }
+            } else {
+                zero(&mut data.qacc_smooth[..full_nv]);
+            }
+            return;
+        }
+        if skip_smooth == 2 {
+            let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
+            eff_solve_unconstrained(model, data, &mut qacc_smooth[..full_nv]);
+            data.qacc_smooth = qacc_smooth;
+            return;
+        }
+
+        let mut qfrc_eff = vec![0.0 as Real; full_nv];
+        if sleep_filter {
+            let nv_awake = idx(data.nv_awake);
+            let awake = &data.dof_awake_ind[..nv_awake];
+            add_ind(&mut qfrc_eff, &data.qfrc_smooth, &data.efm_c, awake);
+            if !data.efm_ca.is_empty() {
+                add_to_ind(&mut qfrc_eff, &data.efm_ca, awake);
+            }
+            let mut qacc_eff = vec![0.0 as Real; full_nv];
+            eff_solve(model, data, &mut qacc_eff, &qfrc_eff);
+            let awake = &data.dof_awake_ind[..nv_awake];
+            copy_ind(&mut data.qacc_smooth, &qacc_eff, awake);
+        } else {
+            add(
+                &mut qfrc_eff[..full_nv],
+                &data.qfrc_smooth[..full_nv],
+                &data.efm_c[..full_nv],
+            );
+            if !data.efm_ca.is_empty() {
+                add_to(&mut qfrc_eff[..full_nv], &data.efm_ca[..full_nv]);
+            }
+            let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
+            eff_solve(model, data, &mut qacc_smooth[..full_nv], &qfrc_eff);
+            data.qacc_smooth = qacc_smooth;
+        }
+        return;
+    }
+
     if sleep_filter {
         let nv_awake = idx(data.nv_awake);
         let awake = &data.dof_awake_ind[..nv_awake];
@@ -1285,54 +1524,1399 @@ pub fn fwd_acceleration(model: &MjModel, data: &mut MjData) {
     }
 }
 
-fn forward_core(model: &MjModel, data: &mut MjData) {
-    fwd_position(model, data);
+/// Assemble unconstrained generalized smooth force `qfrc_smooth` (`qfrc_passive - qfrc_bias +
+/// qfrc_applied + qfrc_actuator + J^T * xfrc_applied`) and solve `M * qacc_smooth = qfrc_smooth`
+/// (or `(M + K) * qacc_smooth = qfrc_smooth + c` when the discrete effective metric is active)
+/// (`mj_fwdAcceleration`).
+pub fn fwd_acceleration(model: &MjModel, data: &mut MjData) {
+    fwd_acceleration_impl(model, data, 0);
+}
 
-    if !data.flg_energypos {
-        if model_enabled(model, EnableFlags::ENERGY) {
-            energy_pos(model, data);
+// ------------------------------ Constraint stage & warmstart ------------------------------
+
+fn warmstart(model: &MjModel, data: &mut MjData) {
+    let nv = mjsize_usize(model.nv);
+    let nefc = idx(data.nefc);
+
+    if model_disabled(model, DisableFlags::WARMSTART) {
+        copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
+        zero(&mut data.efc_force[..nefc]);
+        return;
+    }
+
+    copy(&mut data.qacc[..nv], &data.qacc_warmstart[..nv]);
+
+    let mut jar = vec![0.0 as Real; nefc];
+    mul_jac_vec(model, data, &mut jar, &data.qacc_warmstart[..nv]);
+    sub_from(&mut jar, &data.efc_aref[..nefc]);
+
+    let mut cost_warmstart: Real = 0.0;
+    constraint_update(model, data, &jar, Some(&mut cost_warmstart));
+
+    if model.opt.solver == (SolverType::Pgs as i32) {
+        let mut pgs_warmstart = dot(&data.efc_force[..nefc], &data.efc_b[..nefc]);
+        let mut arf = vec![0.0 as Real; nefc];
+        if is_sparse(model) {
+            mul_mat_vec_sparse(
+                &mut arf,
+                &data.efc_AR,
+                &data.efc_force[..nefc],
+                nefc,
+                &data.efc_AR_rownnz[..nefc],
+                &data.efc_AR_rowadr[..nefc],
+                &data.efc_AR_colind,
+                None,
+            );
         } else {
-            data.energy = [0.0, 0.0];
+            mul_mat_vec(
+                &mut arf,
+                &data.efc_AR,
+                &data.efc_force[..nefc],
+                nefc,
+                nefc,
+            );
+        }
+        pgs_warmstart += dot(&data.efc_force[..nefc], &arf) / 2.0;
+
+        if pgs_warmstart > 0.0 {
+            zero(&mut data.efc_force[..nefc]);
+        }
+    } else {
+        let mut da = vec![0.0 as Real; nv];
+        let mut mda = vec![0.0 as Real; nv];
+        sub(&mut da, &data.qacc_warmstart[..nv], &data.qacc_smooth[..nv]);
+        mul_m(model, data, &mut mda, &da);
+        if data.efm_active != 0 {
+            eff_mul_add(model, data, &mut mda, &da, true);
+        }
+        cost_warmstart += dot(&da, &mda) / 2.0;
+
+        let efc_b = data.efc_b[..nefc].to_vec();
+        let mut cost_smooth: Real = 0.0;
+        constraint_update(model, data, &efc_b, Some(&mut cost_smooth));
+
+        if cost_warmstart > cost_smooth {
+            copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
         }
     }
 
-    fwd_velocity(model, data);
+    // `constraint_update` populates `qfrc_constraint`; `fwd_constraint_core` owns `qfrc_constraint`
+    // and expects unconstrained tail DOFs to remain zero when islands scatter only `nidof` DOFs.
+    zero(&mut data.qfrc_constraint[..nv]);
 
-    if model_enabled(model, EnableFlags::ENERGY) && !data.flg_energyvel {
-        energy_vel(model, data);
+    if data.nisland > 0 {
+        let nidof = idx(data.nidof);
+        for i in nidof..nv {
+            let dof = idx(data.map_idof2dof[i]);
+            data.qacc[dof] = data.qacc_smooth[dof];
+        }
     }
+}
 
-    if !model_disabled(model, DisableFlags::ACTUATION)
-        && let Some(ref cb) = model.callbacks.control
-    {
-        cb(data.time, &data.qpos, &data.qvel, &mut data.ctrl);
-    }
-
-    fwd_actuation(model, data);
-    fwd_acceleration(model, data);
-
-    let full_nv = mjsize_usize(model.nv);
-    if data.nefc == 0 {
-        zero(&mut data.qfrc_constraint[..full_nv]);
-        copy(&mut data.qacc[..full_nv], &data.qacc_smooth[..full_nv]);
-        data.solver_niter[..MJ_NISLAND].fill(0);
+fn solve_island_task(model: &MjModel, data: &mut MjData, skip_smooth: i32, island_id: usize) {
+    let flg_skip = if skip_smooth != 0 && data.island_nefc[island_id] > 0 {
+        1
     } else {
+        0
+    };
+    if model.opt.solver == (SolverType::Newton as i32) {
+        sol_newton_island(model, data, island_id, model.opt.iterations, flg_skip);
+    } else if model.opt.solver == (SolverType::Cg as i32) {
+        sol_cg_island(model, data, island_id, model.opt.iterations, flg_skip);
+    } else {
+        sol_pgs_island(model, data, island_id, model.opt.iterations);
+    }
+}
+
+fn discrete_gyro(model: &MjModel, data: &mut MjData) {
+    let ntree = mjsize_usize(model.ntree);
+    if model.opt.integrator != (Integrator::Discrete as i32)
+        || data.efm_active == 0
+        || ntree == 0
+    {
+        return;
+    }
+
+    let mut jnts = vec![0_usize; ntree];
+    let njnt = free_gyro_joints(model, data, &mut jnts);
+    for &j in &jnts[..njnt] {
+        let mut a_mat = [0.0 as Real; 36];
+        if !free_mhat(model, data, j, model.opt.timestep, &mut a_mat, true) {
+            continue;
+        }
+
+        let adr = idx(model.jnt_dofadr[j]);
+        let mut rhs = [0.0 as Real; 6];
+        add(
+            &mut rhs,
+            &data.qfrc_smooth[adr..adr + 6],
+            &data.efm_c[adr..adr + 6],
+        );
+        if !data.efm_ca.is_empty() {
+            add_to(&mut rhs, &data.efm_ca[adr..adr + 6]);
+        }
+
+        let mut pivot = [0_usize; 6];
+        if factor_lu6(&mut a_mat, &mut pivot) {
+            let x = solve_lu6(&a_mat, &rhs, &pivot);
+            data.qacc[adr..adr + 6].copy_from_slice(&x);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn fwd_constraint_core(
+    model: &MjModel,
+    data: &mut MjData,
+    solver: SolverType,
+    flg_island: bool,
+    skip_smooth: i32,
+) {
+    let nv = mjsize_usize(model.nv);
+    let nefc = idx(data.nefc);
+    let nisland = idx(data.nisland);
+
+    zero(&mut data.qfrc_constraint[..nv]);
+
+    if nefc == 0 {
+        copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
+        data.solver_niter[..MJ_NISLAND].fill(0);
+        discrete_gyro(model, data);
+        let tm_con = &mut data.timer[TimerType::Constraint as usize];
+        tm_con.number = tm_con.number.saturating_add(1);
+        return;
+    }
+
+    // D-SKIP-AFTER-INVERSE safety guard: if `inv_position` ran without `DIAGEXACT`, `efc_AR` was
+    // left unpopulated (`clear_efc`); lazily project `efc_AR` before any dual (`PGS`) or `NoSlip`
+    // pass reads it.
+    let needs_ar = is_dual(model)
+        || (model.opt.noslip_iterations > 0
+            && (solver == SolverType::Pgs || !model_enabled(model, EnableFlags::PRIMALNOSLIP)));
+    if needs_ar && data.efc_AR.is_empty() {
+        project_constraint(model, data);
+    }
+
+    if skip_smooth != 0 {
+        zero(&mut data.efc_b[..nefc]);
+        copy(&mut data.qacc[..nv], &data.qacc_warmstart[..nv]);
+        let nidof = idx(data.nidof);
+        if nisland > 0 && nidof < nv {
+            if skip_smooth == 2 {
+                let sleep_on = model_enabled(model, EnableFlags::SLEEP);
+                for i in nidof..nv {
+                    let dof = idx(data.map_idof2dof[i]);
+                    let asleep = sleep_on && data.tree_awake[idx(model.dof_treeid[dof])] == 0;
+                    data.qacc[dof] = if asleep { 0.0 } else { data.qacc_smooth[dof] };
+                }
+            } else if model_enabled(model, EnableFlags::SLEEP) {
+                for i in nidof..nv {
+                    let dof = idx(data.map_idof2dof[i]);
+                    data.qacc[dof] = 0.0;
+                }
+            }
+        }
+    } else {
+        let mut efc_b = core::mem::take(&mut data.efc_b);
+        mul_jac_vec(model, data, &mut efc_b[..nefc], &data.qacc_smooth[..nv]);
+        sub_from(&mut efc_b[..nefc], &data.efc_aref[..nefc]);
+        data.efc_b = efc_b;
+
+        warmstart(model, data);
+    }
+    data.solver_niter[..MJ_NISLAND].fill(0);
+
+    let islands_supported = flg_island
+        && nisland > 0
+        && !model_enabled(model, EnableFlags::IPC)
+        && !eff_cg_monolithic(model, data, solver);
+
+    if islands_supported {
+        match solver {
+            SolverType::Pgs => {
+                for isl in 0..nisland {
+                    solve_island_task(model, data, skip_smooth, isl);
+                }
+            }
+            SolverType::Cg | SolverType::Newton => {
+                let nidof = idx(data.nidof);
+                if nisland == 1 && nidof == nv {
+                    copy(&mut data.ifrc_smooth[..nv], &data.qfrc_smooth[..nv]);
+                    if skip_smooth == 1 {
+                        zero(&mut data.iacc_smooth[..nv]);
+                    } else {
+                        copy(&mut data.iacc_smooth[..nv], &data.qacc_smooth[..nv]);
+                    }
+                    copy(&mut data.iacc[..nv], &data.qacc[..nv]);
+                } else {
+                    gather(
+                        &mut data.ifrc_smooth[..nidof],
+                        &data.qfrc_smooth[..nv],
+                        &data.map_idof2dof,
+                        nidof,
+                    );
+                    if skip_smooth == 1 {
+                        zero(&mut data.iacc_smooth[..nidof]);
+                    } else {
+                        gather(
+                            &mut data.iacc_smooth[..nidof],
+                            &data.qacc_smooth[..nv],
+                            &data.map_idof2dof,
+                            nidof,
+                        );
+                    }
+                    gather(
+                        &mut data.iacc[..nidof],
+                        &data.qacc[..nv],
+                        &data.map_idof2dof,
+                        nidof,
+                    );
+                }
+
+                // Always synchronize `efc_aref -> iefc_aref` because Rust stores separate `Vec`s
+                // even when `nisland == 1`.
+                if nisland == 1 {
+                    copy(&mut data.iefc_aref[..nefc], &data.efc_aref[..nefc]);
+                } else {
+                    gather(
+                        &mut data.iefc_aref[..nefc],
+                        &data.efc_aref[..nefc],
+                        &data.map_iefc2efc,
+                        nefc,
+                    );
+                }
+
+                for isl in 0..nisland {
+                    solve_island_task(model, data, skip_smooth, isl);
+                }
+
+                if nisland == 1 && nidof == nv {
+                    copy(&mut data.qacc[..nv], &data.iacc[..nv]);
+                    copy(
+                        &mut data.qfrc_constraint[..nv],
+                        &data.ifrc_constraint[..nv],
+                    );
+                } else {
+                    scatter(
+                        &mut data.qacc[..nv],
+                        &data.iacc[..nidof],
+                        &data.map_idof2dof,
+                        nidof,
+                    );
+                    scatter(
+                        &mut data.qfrc_constraint[..nv],
+                        &data.ifrc_constraint[..nidof],
+                        &data.map_idof2dof,
+                        nidof,
+                    );
+                }
+
+                // Always synchronize `iefc_force -> efc_force` and `iefc_state -> efc_state`
+                // (`D-ISLAND-EFC-STATE` fix: unconditional across all integrators, not gated on
+                // `skip_smooth`).
+                if nisland == 1 {
+                    copy(&mut data.efc_force[..nefc], &data.iefc_force[..nefc]);
+                    data.efc_state[..nefc].copy_from_slice(&data.iefc_state[..nefc]);
+                } else {
+                    gather(
+                        &mut data.efc_force[..nefc],
+                        &data.iefc_force[..nefc],
+                        &data.map_efc2iefc,
+                        nefc,
+                    );
+                    gather_int(
+                        &mut data.efc_state[..nefc],
+                        &data.iefc_state[..nefc],
+                        &data.map_efc2iefc,
+                        nefc,
+                    );
+                }
+            }
+        }
+
+        if model.opt.noslip_iterations > 0
+            && (solver == SolverType::Pgs || !model_enabled(model, EnableFlags::PRIMALNOSLIP))
+        {
+            for isl in 0..nisland {
+                sol_noslip_island(model, data, isl, model.opt.noslip_iterations);
+            }
+        }
+    } else {
+        match solver {
+            SolverType::Pgs => sol_pgs(model, data, model.opt.iterations),
+            SolverType::Cg => sol_cg(model, data, model.opt.iterations, skip_smooth),
+            SolverType::Newton => sol_newton(model, data, model.opt.iterations, skip_smooth),
+        }
+
+        if model.opt.noslip_iterations > 0
+            && (solver == SolverType::Pgs || !model_enabled(model, EnableFlags::PRIMALNOSLIP))
+        {
+            sol_noslip(model, data, model.opt.noslip_iterations);
+        }
+    }
+
+    if is_dual(model) {
+        dual_finish(model, data);
+    }
+
+    discrete_gyro(model, data);
+    let tm_con = &mut data.timer[TimerType::Constraint as usize];
+    tm_con.number = tm_con.number.saturating_add(1);
+}
+
+fn fwd_constraint_checked(model: &MjModel, data: &mut MjData, skip_smooth: i32) {
+    let solver = if data.nefc == 0 {
+        SolverType::try_from(model.opt.solver).unwrap_or(SolverType::Newton)
+    } else {
+        SolverType::try_from(model.opt.solver)
+            .unwrap_or_else(|_| panic!("mj_fwdConstraint: unknown solver type {}", model.opt.solver))
+    };
+    fwd_constraint_core(
+        model,
+        data,
+        solver,
+        !model_disabled(model, DisableFlags::ISLAND),
+        skip_smooth,
+    );
+}
+
+/// Solve constraints for `efc_force`, `efc_state`, `qfrc_constraint`, and constrained `qacc`
+/// using the model's configured [`SolverType`] and island policy (`mj_fwdConstraint`).
+pub fn fwd_constraint(model: &MjModel, data: &mut MjData) {
+    fwd_constraint_checked(model, data, 0);
+}
+
+// ------------------------------ State advancement & plasticity ------------------------------
+
+#[inline]
+fn is_delayed_sensor_due(model: &MjModel, data: &MjData, i: usize) -> bool {
+    if model.sensor_history[2 * i] <= 0 || model.sensor_delay[i] <= 0.0 {
+        return false;
+    }
+    let interval = model.sensor_interval[2 * i];
+    let hadr = idx(model.sensor_historyadr[i]);
+    interval <= 0.0 || data.history[hadr] + interval <= data.time
+}
+
+#[allow(clippy::too_many_lines)]
+fn advance_start(
+    model: &MjModel,
+    data: &mut MjData,
+    act_dot: &[Real],
+    sensordata_delay: Option<&[Real]>,
+    from_rk4: bool,
+) {
+    let nactuator = mjsize_usize(model.nactuator);
+    let nsensor = mjsize_usize(model.nsensor);
+
+    // Advance circular control & sensor history buffers (`D-HISTORY-NEGATIVE-NSAMPLE` guarded).
+    if model.nhistory > 0 {
+        for i in 0..nactuator {
+            let nsample_i = model.actuator_history[2 * i];
+            if nsample_i <= 0 {
+                continue;
+            }
+            let nsample = idx(nsample_i);
+            let dim = idx(model.actuator_ctrlnum[i]);
+            if dim == 0 {
+                continue;
+            }
+            let hadr = idx(model.actuator_historyadr[i]);
+            let cadr = idx(model.actuator_ctrladr[i]);
+            let t = data.time;
+            let slot = history_insert(&mut data.history[hadr..], nsample, dim, t);
+            if slot.len() >= dim {
+                slot[..dim].copy_from_slice(&data.ctrl[cadr..cadr + dim]);
+            }
+        }
+
+        let mut delay_offset = 0_usize;
+        for i in 0..nsensor {
+            let nsample_i = model.sensor_history[2 * i];
+            if nsample_i <= 0 {
+                continue;
+            }
+            let nsample = idx(nsample_i);
+            let dim = idx(model.sensor_dim[i]);
+            if dim == 0 {
+                continue;
+            }
+            let hadr = idx(model.sensor_historyadr[i]);
+            let delay = model.sensor_delay[i];
+            let interval = model.sensor_interval[2 * i];
+
+            if interval > 0.0 {
+                // Negated `<=` preserves NaN skip semantics matching C `!(buf[0] + interval <= d->time)`.
+                if !(data.history[hadr] + interval <= data.time) {
+                    continue;
+                }
+                data.history[hadr] += interval;
+            }
+
+            if delay > 0.0 {
+                if let Some(delay_buf) = sensordata_delay {
+                    let t = data.time;
+                    let slot = history_insert(&mut data.history[hadr..], nsample, dim, t);
+                    if slot.len() >= dim {
+                        slot[..dim].copy_from_slice(&delay_buf[delay_offset..delay_offset + dim]);
+                    }
+                    delay_offset += dim;
+                } else {
+                    let mut tmp = vec![0.0 as Real; dim];
+                    compute_sensor(model, data, i, &mut tmp);
+                    let t = data.time;
+                    let slot = history_insert(&mut data.history[hadr..], nsample, dim, t);
+                    if slot.len() >= dim {
+                        slot[..dim].copy_from_slice(&tmp);
+                    }
+                }
+            } else {
+                let sadr = idx(model.sensor_adr[i]);
+                let t = data.time;
+                let (sensordata_ref, history_mut) = (&data.sensordata, &mut data.history);
+                let slot = history_insert(&mut history_mut[hadr..], nsample, dim, t);
+                if slot.len() >= dim {
+                    slot[..dim].copy_from_slice(&sensordata_ref[sadr..sadr + dim]);
+                }
+            }
+        }
+    }
+
+    // Advance actuator activations.
+    if model.na > 0 && !model_disabled(model, DisableFlags::ACTUATION) {
+        for i in 0..nactuator {
+            let Ok(actadr) = usize::try_from(model.actuator_actadr[i]) else {
+                continue;
+            };
+            let actnum = idx(model.actuator_actnum[i]);
+            let disabled = actuator_disabled(model, i);
+            for j in actadr..actadr + actnum {
+                let rate = if disabled { 0.0 } else { act_dot[j] };
+                data.act[j] = next_activation(model, data, i, j, rate);
+            }
+        }
+
+        // Wrap rotational setpoints stored in `act` to bounded canonical representatives.
+        for i in 0..nactuator {
+            let dyntype = model.actuator_dyntype[i];
+            if dyntype != (DynType::Integrator as i32)
+                && dyntype != (DynType::Filter as i32)
+                && dyntype != (DynType::FilterExact as i32)
+            {
+                continue;
+            }
+            let Ok(actadr) = usize::try_from(model.actuator_actadr[i]) else {
+                continue;
+            };
+            let actnum = idx(model.actuator_actnum[i]);
+            if actnum == 0 {
+                continue;
+            }
+
+            let period = wrap_period(model, i);
+            if period > 0.0 {
+                let adr = actadr + actnum - 1;
+                let oadr = idx(model.actuator_outadr[i]);
+                data.act[adr] = wrap_setpoint(data.act[adr], data.actuator_length[oadr], period);
+            } else if model.actuator_gaintype[i] == (GainType::So3 as i32) && actnum >= 3 {
+                let angle = norm3(&slice3(&data.act, actadr));
+                if angle > MJ_PI {
+                    let scale =
+                        (angle - 2.0 * MJ_PI * i32_to_real(mju_round(angle / (2.0 * MJ_PI))))
+                            / angle;
+                    for k in 0..3 {
+                        data.act[actadr + k] *= scale;
+                    }
+                }
+            }
+        }
+    }
+
+    // Put islands to sleep according to velocity tolerance (`D-RK4-SLEEP`: under `RK4`, re-evaluate
+    // from `Stage::None` so position-dependent kinematics correspond to `X[0]` rather than stage 3).
+    if sleep(model, data).unwrap_or(0) > 0 {
+        let skip_stage = if from_rk4 { Stage::None } else { Stage::Pos };
+        forward_skip(model, data, skip_stage, false);
+
+        let ntree = mjsize_usize(model.ntree);
+        for i in 0..ntree {
+            if data.tree_asleep[i] >= 0 && data.tree_awake[i] != 0 {
+                let adr = idx(model.tree_dofadr[i]);
+                let num = idx(model.tree_dofnum[i]);
+                zero(&mut data.qacc[adr..adr + num]);
+                zero(&mut data.qacc_smooth[adr..adr + num]);
+            }
+        }
+        data.flg_rnepost = false;
+        update_sleep(model, data);
+    }
+}
+
+/// Gram determinant and optional gradient for 6 squared edge lengths in `mj_stretchEdges[1]` order.
+fn gram_det_3d(grad: Option<&mut [Real; 6]>, q: &[Real; 6]) -> Real {
+    let a = q[0];
+    let b = q[2];
+    let c = q[4];
+    let d = (q[0] + q[2] - q[1]) / 2.0;
+    let e = (q[0] + q[4] - q[5]) / 2.0;
+    let f = (q[2] + q[4] - q[3]) / 2.0;
+    let c0 = b * c - f * f;
+    let c1 = a * c - e * e;
+    let c2 = a * b - d * d;
+    let c3 = e * f - c * d;
+    let c4 = d * f - b * e;
+    let c5 = d * e - a * f;
+    if let Some(g) = grad {
+        g[0] = c0 + c3 + c4;
+        g[1] = -c3;
+        g[2] = c1 + c3 + c5;
+        g[3] = -c5;
+        g[4] = c2 + c4 + c5;
+        g[5] = -c4;
+    }
+    a * c0 + d * c3 + e * c4
+}
+
+#[allow(clippy::too_many_lines)]
+fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
+    data.time += model.opt.timestep;
+
+    let nflex = mjsize_usize(model.nflex);
+
+    // Carry the twist reference of 1D DER rods to the configuration of this step.
+    if model.nplastic > 0 {
         let sleep_filter =
-            model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
+            model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
+        for f in 0..nflex {
+            if model.flex_dim[f] != 1
+                || model.flex_plasticadr[f] < 0
+                || !rod_has_twist(model, f)
+            {
+                continue;
+            }
+            if sleep_filter && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
+            {
+                continue;
+            }
+            let _ = rod_chain_advance_state(model, data, f);
+        }
+    }
+
+    // Advance plastic spring references (return mapping).
+    if model.nplastic > 0 && !model_disabled(model, DisableFlags::SPRING) {
+        let sleep_filter =
+            model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
+
+        // Joints.
+        let njnt = mjsize_usize(model.njnt);
+        for j in 0..njnt {
+            let Ok(p_adr) = usize::try_from(model.jnt_plasticadr[j]) else {
+                continue;
+            };
+            let body_id = idx(model.jnt_bodyid[j]);
+            if sleep_filter && data.body_awake[body_id] != (SleepState::Awake as i32) {
+                continue;
+            }
+            let padr = idx(model.jnt_qposadr[j]);
+            let yld = mju_max(0.0, model.jnt_springyield[j]);
+
+            match JointType::try_from(model.jnt_type[j]) {
+                Ok(JointType::Slide | JointType::Hinge) => {
+                    let x = data.qpos[padr] - data.plastic[p_adr];
+                    if x > yld {
+                        data.plastic[p_adr] = data.qpos[padr] - yld;
+                    } else if x < -yld {
+                        data.plastic[p_adr] = data.qpos[padr] + yld;
+                    }
+                }
+                Ok(JointType::Ball) => {
+                    let mut quat = slice4(&data.qpos, padr);
+                    let _ = normalize4(&mut quat);
+                    let mut qspring = slice4(&data.plastic, p_adr);
+                    let dif = sub_quat(&quat, &qspring);
+                    let r = norm3(&dif);
+                    if r > yld {
+                        quat_integrate(&mut qspring, &dif, (r - yld) / r);
+                        let _ = normalize4(&mut qspring);
+                        data.plastic[p_adr..p_adr + 4].copy_from_slice(&qspring);
+                    }
+                }
+                Ok(JointType::Free) | Err(_) => {}
+            }
+        }
+
+        // Tendons.
+        let ntendon = mjsize_usize(model.ntendon);
+        for i in 0..ntendon {
+            let Ok(p_adr) = usize::try_from(model.tendon_plasticadr[i]) else {
+                continue;
+            };
+            if sleep_filter && tendon_sleep_state(model, data, i) != SleepState::Awake {
+                continue;
+            }
+            let yld = mju_max(0.0, model.tendon_springyield[i]);
+            let adr = idx(model.tendon_adr[i]);
+            let l_next = if model.wrap_type[adr] == (WrapType::Joint as i32) {
+                let num = idx(model.tendon_num[i]);
+                let mut sum: Real = 0.0;
+                for j in 0..num {
+                    let jntid = idx(model.wrap_objid[adr + j]);
+                    sum += model.wrap_prm[adr + j] * data.qpos[idx(model.jnt_qposadr[jntid])];
+                }
+                sum
+            } else {
+                let rownnz = idx(model.ten_J_rownnz[i]);
+                let rowadr = idx(model.ten_J_rowadr[i]);
+                data.ten_length[i]
+                    + model.opt.timestep
+                        * dot_sparse(
+                            &data.ten_J[rowadr..rowadr + rownnz],
+                            qvel,
+                            rownnz,
+                            &model.ten_J_colind[rowadr..rowadr + rownnz],
+                        )
+            };
+
+            let lower = data.plastic[p_adr];
+            let upper = data.plastic[p_adr + 1];
+            let x = if l_next > upper {
+                l_next - upper
+            } else if l_next < lower {
+                l_next - lower
+            } else {
+                0.0
+            };
+            if x > yld {
+                let delta = x - yld;
+                if lower != 0.0 || upper <= 0.0 {
+                    data.plastic[p_adr] += delta;
+                }
+                data.plastic[p_adr + 1] += delta;
+            } else if x < -yld {
+                let delta = x + yld;
+                data.plastic[p_adr] += delta;
+                data.plastic[p_adr + 1] += delta;
+            }
+        }
+
+        // Flexes.
+        for f in 0..nflex {
+            let Ok(p_adr) = usize::try_from(model.flex_plasticadr[f]) else {
+                continue;
+            };
+            if sleep_filter && sleep_state_or_awake(model, data, ObjType::Flex, f) != SleepState::Awake
+            {
+                continue;
+            }
+
+            let yld = mju_max(0.0, model.flex_yield[2 * f]);
+            let yld_bend = mju_max(0.0, model.flex_yield[2 * f + 1]);
+            let mode = model.flex_plasticmode[f];
+
+            // Volumetric interpolated flex: cell-center corotational strain return mapping.
+            if model.flex_interp[f] > 0 {
+                if model.flex_edgeequality[f] == 3 || !flex_has_stiffness(model, f) {
+                    continue;
+                }
+                let order = model.flex_interp[f];
+                let order_u = idx(order);
+                let cx = idx(model.flex_cellnum[3 * f]);
+                let cy = idx(model.flex_cellnum[3 * f + 1]);
+                let cz = idx(model.flex_cellnum[3 * f + 2]);
+                let npe = (order_u + 1) * (order_u + 1) * (order_u + 1);
+                let nelem_fe = cx * cy * cz;
+                let nodenum = idx(model.flex_nodenum[f]);
+                let nstart = idx(model.flex_nodeadr[f]);
+                let bodyid = &model.flex_nodebodyid[nstart..nstart + nodenum];
+                let xpos0 = &model.flex_node0[3 * nstart..3 * (nstart + nodenum)];
+                let k_adr = idx(model.flex_stiffnessadr[f]);
+                let k_all = &model.flex_stiffness[k_adr..];
+
+                let mut xpos_g = vec![0.0 as Real; 3 * nodenum];
+                let mut xpos_e = vec![0.0 as Real; 3 * npe];
+                let mut xpos0_e = vec![0.0 as Real; 3 * npe];
+                let mut displ_e = vec![0.0 as Real; 3 * npe];
+                let mut gindices = vec![0_usize; npe];
+
+                for i in 0..nodenum {
+                    let bid_raw = bodyid[i];
+                    if bid_raw < 0 {
+                        continue;
+                    }
+                    let bid = idx(bid_raw);
+                    let fnode = slice3(&model.flex_node, 3 * (i + nstart));
+                    let mut pnode = if model.flex_centered[f]
+                        || (fnode[0] == 0.0 && fnode[1] == 0.0 && fnode[2] == 0.0)
+                    {
+                        slice3(&data.xpos, 3 * bid)
+                    } else {
+                        let mut p = mul_mat_vec3(&slice9(&data.xmat, 9 * bid), &fnode);
+                        add_to3(&mut p, &slice3(&data.xpos, 3 * bid));
+                        p
+                    };
+
+                    let body = idx(model.body_weldid[bid]);
+                    let dofnum = idx(model.body_dofnum[body]);
+                    if dofnum > 0 {
+                        let da = idx(model.body_dofadr[body]);
+                        let mut vnode = [0.0 as Real; 3];
+                        if model.body_simple[body] == 2 {
+                            for j in 0..dofnum {
+                                add_to_scl3(
+                                    &mut vnode,
+                                    &slice3(&data.cdof, 6 * (da + j) + 3),
+                                    qvel[da + j],
+                                );
+                            }
+                        } else {
+                            let root = idx(model.body_rootid[body]);
+                            let offset = sub3(&pnode, &slice3(&data.subtree_com, 3 * root));
+                            let mut j_i32 = to_i32(da + dofnum - 1);
+                            while j_i32 >= 0 {
+                                let j = idx(j_i32);
+                                let mut column = cross(&slice3(&data.cdof, 6 * j), &offset);
+                                add_to3(&mut column, &slice3(&data.cdof, 6 * j + 3));
+                                add_to_scl3(&mut vnode, &column, qvel[j]);
+                                j_i32 = model.dof_parentid[j];
+                            }
+                        }
+                        add_to_scl3(&mut pnode, &vnode, model.opt.timestep);
+                    }
+                    xpos_g[3 * i..3 * i + 3].copy_from_slice(&pnode);
+                }
+
+                let elem_stride = 9 * npe * npe;
+                let clamp_norm_sq = f64_to_real(0.1225);
+                let clamp_max = f64_to_real(0.35);
+                for fe in 0..nelem_fe {
+                    let k_elem = &k_all[fe * elem_stride..(fe + 1) * elem_stride];
+                    if k_elem[0] == 0.0 {
+                        continue;
+                    }
+                    let ci = fe / (cy * cz);
+                    let cj = (fe / cz) % cy;
+                    let ck = fe % cz;
+                    let quat = flex_gather_cell_state(
+                        order,
+                        cy,
+                        cz,
+                        ci,
+                        cj,
+                        ck,
+                        &xpos_g,
+                        None,
+                        xpos0,
+                        &mut xpos_e,
+                        None,
+                        &mut xpos0_e,
+                        &mut gindices,
+                    );
+
+                    for n in 0..npe {
+                        let rotated = rot_vec_quat(&slice3(&xpos_e, 3 * n), &quat);
+                        xpos_e[3 * n..3 * n + 3].copy_from_slice(&rotated);
+                        let disp = sub3(&rotated, &slice3(&xpos0_e, 3 * n));
+                        displ_e[3 * n..3 * n + 3].copy_from_slice(&disp);
+                    }
+
+                    let dx = xpos0_e[3 * (npe - 1)] - xpos0_e[0];
+                    let dy = xpos0_e[3 * (npe - 1) + 1] - xpos0_e[1];
+                    let dz = xpos0_e[3 * (npe - 1) + 2] - xpos0_e[2];
+                    if dx <= MJ_MINVAL || dy <= MJ_MINVAL || dz <= MJ_MINVAL {
+                        continue;
+                    }
+                    let p_center = [0.5, 0.5, 0.5];
+                    let mut grad_d = [0.0 as Real; 9];
+                    def_gradient(&mut grad_d, &p_center, &displ_e, order);
+
+                    let sp = &mut data.plastic[p_adr + 6 * fe..p_adr + 6 * (fe + 1)];
+                    let e_el = [
+                        grad_d[0] / dx - sp[0],
+                        grad_d[4] / dy - sp[1],
+                        grad_d[8] / dz - sp[2],
+                        (grad_d[1] / dy + grad_d[3] / dx) - sp[3],
+                        (grad_d[2] / dz + grad_d[6] / dx) - sp[4],
+                        (grad_d[5] / dz + grad_d[7] / dy) - sp[5],
+                    ];
+                    let mean = (e_el[0] + e_el[1] + e_el[2]) / 3.0;
+                    let dev = [
+                        e_el[0] - mean,
+                        e_el[1] - mean,
+                        e_el[2] - mean,
+                        e_el[3],
+                        e_el[4],
+                        e_el[5],
+                    ];
+                    let dev_norm_sq = dev[0] * dev[0]
+                        + dev[1] * dev[1]
+                        + dev[2] * dev[2]
+                        + (dev[3] * dev[3] + dev[4] * dev[4] + dev[5] * dev[5]) / 2.0;
+                    let eps_eq = ((2.0 * dev_norm_sq) / 3.0).sqrt();
+                    if eps_eq > yld {
+                        let scale = 1.0 - yld / eps_eq;
+                        for c in 0..6 {
+                            sp[c] += scale * dev[c];
+                        }
+                        let fnorm_sq = sp[0] * sp[0]
+                            + sp[1] * sp[1]
+                            + sp[2] * sp[2]
+                            + (sp[3] * sp[3] + sp[4] * sp[4] + sp[5] * sp[5]) / 2.0;
+                        if fnorm_sq > clamp_norm_sq {
+                            let clamp_scale = clamp_max / fnorm_sq.sqrt();
+                            for slot in sp.iter_mut() {
+                                *slot *= clamp_scale;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let is_cage = model.flex_interp[f] < 0;
+            if !is_cage && model.flex_dim[f] == 1 {
+                if (mode & 1) != 0 {
+                    rod_plastic_return(model, data, f, qvel);
+                }
+                continue;
+            }
+
+            if !is_cage && model.flex_dim[f] < 2 {
+                continue;
+            }
+
+            let dim = if is_cage { 2 } else { idx(model.flex_dim[f]) };
+            let nedge = if dim == 2 { 3_usize } else { 6_usize };
+            let vertnum = if is_cage {
+                idx(model.flex_nodenum[f])
+            } else {
+                idx(model.flex_vertnum[f])
+            };
+            let edgenum = if is_cage {
+                flex_cage_edge_num(model, f)
+            } else {
+                idx(model.flex_edgenum[f])
+            };
+            let elemnum = if is_cage {
+                flex_cage_elem_num(model, f)
+            } else {
+                idx(model.flex_elemnum[f])
+            };
+
+            let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
+            let mut cage_rest = Vec::new();
+            if let Some(ref topo) = cage_topo {
+                cage_rest.resize(edgenum, 0.0);
+                flex_cage_edge_len0(model, f, &topo.edge, edgenum, &mut cage_rest);
+            }
+
+            let mut xpos = vec![0.0 as Real; 3 * vertnum];
+            if is_cage {
+                let mut npos0 = vec![0.0 as Real; 3 * vertnum];
+                flex_gather_state(model, data, f, &mut npos0, None);
+                let mut nvel = vec![0.0 as Real; 3 * vertnum];
+                flex_node_gather(model, data, f, &mut nvel, qvel);
+                add_scl(&mut xpos, &npos0, &nvel, model.opt.timestep);
+            } else {
+                let mut vvel = vec![0.0 as Real; 3 * vertnum];
+                flex_gather(model, data, f, &mut vvel, qvel);
+                let vadr = idx(model.flex_vertadr[f]);
+                add_scl(
+                    &mut xpos,
+                    &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)],
+                    &vvel,
+                    model.opt.timestep,
+                );
+            }
+
+            // Element stretch return mapping (von Mises / J2 deviatoric strain).
+            let stiffnessadr = model.flex_stiffnessadr[f];
+            let stretch_pnum = if (mode & 2) != 0 { nedge * elemnum } else { 0 };
+            if stretch_pnum > 0 && stiffnessadr >= 0 {
+                let k_all = &model.flex_stiffness[idx(stiffnessadr)..];
+                let (eelem, edges, rest): (&[i32], &[i32], &[Real]) =
+                    if let Some(ref topo) = cage_topo {
+                        (&topo.elemedge, &topo.edge, &cage_rest)
+                    } else {
+                        let eeadr = idx(model.flex_elemedgeadr[f]);
+                        let eadr = idx(model.flex_edgeadr[f]);
+                        (
+                            &model.flex_elemedge[eeadr..],
+                            &model.flex_edge[2 * eadr..],
+                            &model.flexedge_length0[eadr..],
+                        )
+                    };
+                let stride = if dim == 2 { 21_usize } else { 24_usize };
+
+                let mut deformed_sq = vec![0.0 as Real; edgenum];
+                let mut rest_sq = vec![0.0 as Real; edgenum];
+                for e in 0..edgenum {
+                    let v0 = idx(edges[2 * e]);
+                    let v1 = idx(edges[2 * e + 1]);
+                    let diff = sub3(&slice3(&xpos, 3 * v1), &slice3(&xpos, 3 * v0));
+                    deformed_sq[e] = dot3(&diff, &diff);
+                    rest_sq[e] = rest[e] * rest[e];
+                }
+
+                let min_ratio = f64_to_real(0.99);
+                let one_third = f64_to_real(1.0 / 3.0);
+                for t in 0..elemnum {
+                    let packed = &k_all[stride * t..stride * (t + 1)];
+                    let te = &eelem[nedge * t..nedge * (t + 1)];
+                    let splastic =
+                        &mut data.plastic[p_adr + nedge * t..p_adr + nedge * (t + 1)];
+
+                    let mut g = [0.0 as Real; 6];
+                    let mut s_el = [0.0 as Real; 6];
+                    let mut f_vec = [0.0 as Real; 6];
+                    let mut h_vec = [0.0 as Real; 6];
+                    let tr_pk: Real;
+
+                    if dim == 3 {
+                        for e in 0..6 {
+                            let ei = idx(te[e]);
+                            g[e] = rest_sq[ei];
+                            s_el[e] = deformed_sq[ei] - g[e] - splastic[e];
+                        }
+                        f_vec = stretch_tension6(packed, &s_el);
+                        h_vec = stretch_tension6(packed, &g);
+
+                        let d01 = g[0] + g[1] - g[2];
+                        let d02 = g[0] + g[2] - g[1];
+                        let d12 = g[1] + g[2] - g[0];
+                        let d04 = g[0] + g[4] - g[5];
+                        let d05 = g[0] + g[5] - g[4];
+                        let d45 = g[4] + g[5] - g[0];
+                        let d13 = g[1] + g[3] - g[5];
+                        let d15 = g[1] + g[5] - g[3];
+                        let d35 = g[3] + g[5] - g[1];
+                        let d23 = g[2] + g[3] - g[4];
+                        let d24 = g[2] + g[4] - g[3];
+                        let d34 = g[3] + g[4] - g[2];
+                        let s0 = g[0] + g[3];
+                        let s1 = g[1] + g[4];
+                        let s2 = g[2] + g[5];
+                        let d03 = s1 - s2;
+                        let d14 = s2 - s0;
+                        let d25 = s0 - s1;
+                        tr_pk = g[0] * g[0] * packed[0]
+                            + g[1] * g[1] * packed[6]
+                            + g[2] * g[2] * packed[11]
+                            + g[3] * g[3] * packed[15]
+                            + g[4] * g[4] * packed[18]
+                            + g[5] * g[5] * packed[20]
+                            + 0.5
+                                * (d01 * d01 * packed[1]
+                                    + d02 * d02 * packed[2]
+                                    + d12 * d12 * packed[7]
+                                    + d04 * d04 * packed[4]
+                                    + d05 * d05 * packed[5]
+                                    + d45 * d45 * packed[19]
+                                    + d13 * d13 * packed[8]
+                                    + d15 * d15 * packed[10]
+                                    + d35 * d35 * packed[17]
+                                    + d23 * d23 * packed[12]
+                                    + d24 * d24 * packed[13]
+                                    + d34 * d34 * packed[16]
+                                    + d03 * d03 * packed[3]
+                                    + d14 * d14 * packed[9]
+                                    + d25 * d25 * packed[14]);
+                    } else {
+                        let mut g3 = [0.0 as Real; 3];
+                        let mut s3 = [0.0 as Real; 3];
+                        for e in 0..3 {
+                            let ei = idx(te[e]);
+                            g3[e] = rest_sq[ei];
+                            s3[e] = deformed_sq[ei] - g3[e] - splastic[e];
+                            g[e] = g3[e];
+                            s_el[e] = s3[e];
+                        }
+                        let f3 = stretch_tension3(packed, &s3);
+                        let h3 = stretch_tension3(packed, &g3);
+                        f_vec[..3].copy_from_slice(&f3);
+                        h_vec[..3].copy_from_slice(&h3);
+
+                        let d01 = g[0] + g[1] - g[2];
+                        let d02 = g[0] + g[2] - g[1];
+                        let d12 = g[1] + g[2] - g[0];
+                        tr_pk = g[0] * g[0] * packed[0]
+                            + g[1] * g[1] * packed[3]
+                            + g[2] * g[2] * packed[5]
+                            + 0.5 * (d01 * d01 * packed[1] + d02 * d02 * packed[2] + d12 * d12 * packed[4]);
+                    }
+
+                    let g_h = dot(&g[..nedge], &h_vec[..nedge]);
+                    if g_h.abs() <= MJ_MINVAL {
+                        continue;
+                    }
+                    let alpha = dot(&g[..nedge], &f_vec[..nedge]) / g_h;
+
+                    let mut s_dev = [0.0 as Real; 6];
+                    let mut f_dev = [0.0 as Real; 6];
+                    for e in 0..nedge {
+                        s_dev[e] = s_el[e] - alpha * g[e];
+                        f_dev[e] = f_vec[e] - alpha * h_vec[e];
+                    }
+
+                    let dim_real = i32_to_real(to_i32(dim));
+                    let nedge_m1 = i32_to_real(to_i32(nedge - 1));
+                    let mu_t = (tr_pk - g_h / dim_real) / nedge_m1;
+                    if mu_t <= MJ_MINVAL {
+                        continue;
+                    }
+
+                    let dev_norm_sq =
+                        mju_max(0.0, dot(&s_dev[..nedge], &f_dev[..nedge]) / (4.0 * mu_t));
+                    let alpha_pos = if dim == 2 { mju_max(0.0, alpha) } else { 0.0 };
+                    let eps_eq = ((2.0 * dev_norm_sq) / 3.0 + alpha_pos * alpha_pos).sqrt();
+                    if eps_eq > yld {
+                        let scale = 1.0 - yld / eps_eq;
+                        if dim == 2 {
+                            for e in 0..3 {
+                                splastic[e] += scale * (s_dev[e] + alpha_pos * g[e]);
+                                splastic[e] = mju_max(splastic[e], -min_ratio * g[e]);
+                            }
+                        } else {
+                            let mut sp_dev = [0.0 as Real; 6];
+                            for e in 0..6 {
+                                sp_dev[e] = splastic[e] + scale * s_dev[e];
+                            }
+                            let beta = dot(&h_vec, &sp_dev) / g_h;
+                            for e in 0..6 {
+                                sp_dev[e] -= beta * g[e];
+                            }
+
+                            let mut g_max: Real = 0.0;
+                            for &ge in &g {
+                                g_max = mju_max(g_max, ge);
+                            }
+                            let mut u: Real = 1.0;
+                            if g_max > MJ_MINVAL {
+                                let inv_g = 1.0 / g_max;
+                                let mut g_hat = [0.0 as Real; 6];
+                                let mut sp_hat = [0.0 as Real; 6];
+                                for e in 0..6 {
+                                    g_hat[e] = g[e] * inv_g;
+                                    sp_hat[e] = sp_dev[e] * inv_g;
+                                }
+                                let mut grad = [0.0 as Real; 6];
+                                let c3 = gram_det_3d(None, &g_hat);
+                                let c0 = gram_det_3d(Some(&mut grad), &sp_hat);
+                                let c1 = dot(&grad, &g_hat);
+                                if c3 > MJ_MINVAL {
+                                    let m2 = mju_max(0.0, -c1 / (3.0 * c3));
+                                    let q = (c3 - c0) / (2.0 * c3);
+                                    let m2_cubed = m2 * m2 * m2;
+                                    let q2 = q * q;
+                                    if q >= 0.0 && q2 >= m2_cubed {
+                                        let w =
+                                            (q + mju_max(0.0, q2 - m2_cubed).sqrt()).powf(one_third);
+                                        u = if w > MJ_MINVAL { w + m2 / w } else { 0.0 };
+                                    } else if m2 > MJ_MINVAL {
+                                        let m_val = m2.sqrt();
+                                        let r_val = q / (m_val * m2);
+                                        u = 2.0
+                                            * m_val
+                                            * (mju_max(-1.0, mju_min(1.0, r_val)).acos() / 3.0)
+                                                .cos();
+                                    }
+                                }
+                            }
+                            for e in 0..6 {
+                                splastic[e] =
+                                    mju_max(sp_dev[e] + (u - 1.0) * g[e], -min_ratio * g[e]);
+                            }
+                        }
+                        data.flex_hessian_valid[f] = 0;
+                    }
+                }
+            }
+
+            // 2D shell bending return mapping in dihedral angle space.
+            let bendingadr = model.flex_bendingadr[f];
+            if (mode & 1) != 0 && (is_cage || dim == 2) && bendingadr >= 0 && stiffnessadr >= 0 {
+                let thickness = model.flex_stiffness[idx(stiffnessadr) + 6];
+                if thickness > MJ_MINVAL {
+                    let bend_base = p_adr + stretch_pnum;
+                    let b_all = &model.flex_bending[idx(bendingadr)..];
+                    let (bedgebase, bflapbase, rest): (&[i32], &[i32], &[Real]) =
+                        if let Some(ref topo) = cage_topo {
+                            (&topo.edge, &topo.edgeflap, &cage_rest)
+                        } else {
+                            let eadr = idx(model.flex_edgeadr[f]);
+                            (
+                                &model.flex_edge[2 * eadr..],
+                                &model.flex_edgeflap[2 * eadr..],
+                                &model.flexedge_length0[eadr..],
+                            )
+                        };
+                    let kappa_yield = 2.0 * yld_bend / thickness;
+                    let mut dummy_grad = [[0.0 as Real; 3]; 4];
+
+                    for e in 0..edgenum {
+                        let v3_raw = bflapbase[2 * e + 1];
+                        if v3_raw == -1 {
+                            continue;
+                        }
+                        let v0 = idx(bedgebase[2 * e]);
+                        let v1 = idx(bedgebase[2 * e + 1]);
+                        let v2 = idx(bflapbase[2 * e]);
+                        let v3 = idx(v3_raw);
+
+                        let x0 = slice3(&xpos, 3 * v0);
+                        let x1 = slice3(&xpos, 3 * v1);
+                        let x2 = slice3(&xpos, 3 * v2);
+                        let x3 = slice3(&xpos, 3 * v3);
+                        let Some(theta) =
+                            dihedral_angle_grad(&x0, &x1, &x2, &x3, &mut dummy_grad)
+                        else {
+                            continue;
+                        };
+
+                        let ed0 = sub3(&x1, &x0);
+                        let ed1 = sub3(&x2, &x0);
+                        let ed2 = sub3(&x3, &x0);
+                        let n1 = cross(&ed0, &ed1);
+                        let n2 = cross(&ed2, &ed0);
+                        let l0 = rest[e];
+                        if l0 <= MJ_MINVAL {
+                            continue;
+                        }
+
+                        let theta_yield = (norm3(&n1) + norm3(&n2)) / (2.0 * l0) * kappa_yield;
+                        let bp = data.plastic[bend_base + e];
+                        let theta_el = wrap_angle(theta - (b_all[e] + bp));
+                        if theta_el > theta_yield {
+                            data.plastic[bend_base + e] = wrap_angle(bp + theta_el - theta_yield);
+                        } else if theta_el < -theta_yield {
+                            data.plastic[bend_base + e] = wrap_angle(bp + theta_el + theta_yield);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn advance_with_delay(
+    model: &MjModel,
+    data: &mut MjData,
+    act_dot: &[Real],
+    qacc: &[Real],
+    qvel: Option<&[Real]>,
+    sensordata_delay: Option<&[Real]>,
+    from_rk4: bool,
+) {
+    let nv = mjsize_usize(model.nv);
+    advance_start(model, data, act_dot, sensordata_delay, from_rk4);
+
+    let sleep_filter =
+        model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
+    if sleep_filter {
+        let nv_awake = idx(data.nv_awake);
+        add_to_scl_ind(
+            &mut data.qvel,
+            qacc,
+            &data.dof_awake_ind[..nv_awake],
+            model.opt.timestep,
+        );
+    } else {
+        add_to_scl(&mut data.qvel[..nv], &qacc[..nv], model.opt.timestep);
+    }
+
+    let nbody = if sleep_filter {
+        idx(data.nbody_awake)
+    } else {
+        mjsize_usize(model.nbody)
+    };
+    if let Some(v) = qvel {
+        let body_ind = sleep_filter.then_some(&data.body_awake_ind[..nbody]);
+        integrate_pos_ind(model, &mut data.qpos, v, model.opt.timestep, body_ind, nbody);
+        advance_finish(model, data, v);
+    } else {
+        let mut qpos = core::mem::take(&mut data.qpos);
+        let body_ind = sleep_filter.then_some(&data.body_awake_ind[..nbody]);
+        integrate_pos_ind(
+            model,
+            &mut qpos,
+            &data.qvel[..nv],
+            model.opt.timestep,
+            body_ind,
+            nbody,
+        );
+        data.qpos = qpos;
+        let v_snapshot = data.qvel[..nv].to_vec();
+        advance_finish(model, data, &v_snapshot);
+    }
+
+    copy(&mut data.qacc_warmstart[..nv], &data.qacc[..nv]);
+}
+
+/// Advance history buffers, activations, sleep state, velocities, positions, `time`, and plastic
+/// spring references by one timestep (`mj_advance`).
+pub fn advance(
+    model: &MjModel,
+    data: &mut MjData,
+    act_dot: &[Real],
+    qacc: &[Real],
+    qvel: Option<&[Real]>,
+) {
+    advance_with_delay(model, data, act_dot, qacc, qvel, None, false);
+}
+
+/// Commit a position-level verified endpoint (`qpos`, `qvel`, effective `qacc`) after updating
+/// pre-step history/activations/sleep and post-step time/plasticity (`mj_commit`).
+pub fn commit(
+    model: &MjModel,
+    data: &mut MjData,
+    act_dot: &[Real],
+    qpos: &[Real],
+    qvel: &[Real],
+    qacc: &[Real],
+) {
+    let nq = mjsize_usize(model.nq);
+    let nv = mjsize_usize(model.nv);
+    copy(&mut data.qacc[..nv], &qacc[..nv]);
+    advance_start(model, data, act_dot, None, false);
+    copy(&mut data.qpos[..nq], &qpos[..nq]);
+    copy(&mut data.qvel[..nv], &qvel[..nv]);
+    advance_finish(model, data, &qvel[..nv]);
+}
+
+// ------------------------------ Integrators ------------------------------
+
+/// Return `true` if `Euler` implicit diagonal damping is enabled and applies to any indexed (or
+/// all) `DoF`s (`mj_hasEulerDamping`).
+#[must_use]
+pub fn has_euler_damping(model: &MjModel, index: Option<&[i32]>, nv: usize) -> bool {
+    if model_disabled(model, DisableFlags::EULERDAMP) || model_disabled(model, DisableFlags::DAMPER)
+    {
+        return false;
+    }
+    for v in 0..nv {
+        let i = index.map_or(v, |ind| idx(ind[v]));
+        if model.dof_damping[i] > 0.0
+            || !is_zero(&model.dof_dampingpoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)])
+            || model.jnt_actuatorid[idx(model.dof_jntid[i])] != -1
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Velocity derivative of joint and actuator damping force for a single `DoF`
+/// (`mj_dofDampingDeriv`).
+#[must_use]
+pub fn dof_damping_deriv(model: &MjModel, data: &MjData, dof: usize) -> Real {
+    let mut poly = [0.0 as Real; MJ_NPOLY];
+    poly.copy_from_slice(&model.dof_dampingpoly[MJ_NPOLY * dof..MJ_NPOLY * (dof + 1)]);
+    let damping = model.dof_damping[dof]
+        + actuator_damping(model, ObjType::Joint, idx(model.dof_jntid[dof]), &mut poly);
+    x_poly_force(damping, &poly, data.qvel[dof], true)
+}
+
+/// Semi-implicit `Euler` integrator, optionally reusing the previous `M + h*diag(B)` factorization
+/// (`mj_EulerSkip`).
+pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
+    let full_nv = mjsize_usize(model.nv);
+    let mut qfrc = vec![0.0 as Real; full_nv];
+    let mut qacc = vec![0.0 as Real; full_nv];
+
+    let sleep_filter =
+        model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
+    let nv = if sleep_filter {
+        idx(data.nv_awake)
+    } else {
+        full_nv
+    };
+
+    let dof_damping = if sleep_filter {
+        has_euler_damping(model, Some(&data.dof_awake_ind[..nv]), nv)
+    } else {
+        has_euler_damping(model, None, nv)
+    };
+
+    if !dof_damping {
         if sleep_filter {
-            let nv_awake = idx(data.nv_awake);
-            let awake = &data.dof_awake_ind[..nv_awake];
+            copy_ind(&mut qacc, &data.qacc, &data.dof_awake_ind[..nv]);
+        } else {
+            copy(&mut qacc[..nv], &data.qacc[..nv]);
+        }
+    } else {
+        if !skipfactor {
+            if sleep_filter {
+                copy_sparse(
+                    &mut data.qH,
+                    &data.M,
+                    &model.M_rownnz,
+                    &model.M_rowadr,
+                    &data.dof_awake_ind[..nv],
+                );
+            } else {
+                let nc = mjsize_usize(model.nC);
+                copy(&mut data.qH[..nc], &data.M[..nc]);
+            }
+
+            for v in 0..nv {
+                let i = if sleep_filter {
+                    idx(data.dof_awake_ind[v])
+                } else {
+                    v
+                };
+                let diag_idx = idx(model.M_rowadr[i] + model.M_rownnz[i] - 1);
+                data.qH[diag_idx] += model.opt.timestep * dof_damping_deriv(model, data, i);
+            }
+
+            let clamped = if sleep_filter {
+                let mut qh = core::mem::take(&mut data.qH);
+                let mut qh_diag_inv = core::mem::take(&mut data.qHDiagInv);
+                let res = factor_i(
+                    &mut qh,
+                    Some(&mut qh_diag_inv),
+                    nv,
+                    &model.M_rownnz,
+                    &model.M_rowadr,
+                    &model.M_colind,
+                    Some(&data.dof_awake_ind[..nv]),
+                );
+                data.qH = qh;
+                data.qHDiagInv = qh_diag_inv;
+                res
+            } else {
+                let mut qh = core::mem::take(&mut data.qH);
+                let mut qh_diag_inv = core::mem::take(&mut data.qHDiagInv);
+                let res = factor_i(
+                    &mut qh,
+                    Some(&mut qh_diag_inv),
+                    nv,
+                    &model.M_rownnz,
+                    &model.M_rowadr,
+                    &model.M_colind,
+                    None,
+                );
+                data.qH = qh;
+                data.qHDiagInv = qh_diag_inv;
+                res
+            };
+            if let Some(clamped_row) = clamped {
+                warning(data, WarningType::Inertia, to_i32(clamped_row));
+            }
+        }
+
+        if sleep_filter {
+            let awake = &data.dof_awake_ind[..nv];
             add_ind(
-                &mut data.qacc,
+                &mut qfrc,
                 &data.qfrc_smooth,
                 &data.qfrc_constraint,
                 awake,
             );
+            copy_ind(&mut qacc, &qfrc, awake);
             solve_ld(
-                &mut data.qacc[..full_nv],
-                &data.qLD,
-                &data.qLDiagInv,
-                nv_awake,
+                &mut qacc,
+                &data.qH,
+                &data.qHDiagInv,
+                nv,
                 1,
                 &model.M_rownnz,
                 &model.M_rowadr,
@@ -1341,15 +2925,16 @@ fn forward_core(model: &MjModel, data: &mut MjData) {
             );
         } else {
             add(
-                &mut data.qacc[..full_nv],
-                &data.qfrc_smooth[..full_nv],
-                &data.qfrc_constraint[..full_nv],
+                &mut qfrc[..nv],
+                &data.qfrc_smooth[..nv],
+                &data.qfrc_constraint[..nv],
             );
+            copy(&mut qacc[..nv], &qfrc[..nv]);
             solve_ld(
-                &mut data.qacc[..full_nv],
-                &data.qLD,
-                &data.qLDiagInv,
-                full_nv,
+                &mut qacc,
+                &data.qH,
+                &data.qHDiagInv,
+                nv,
                 1,
                 &model.M_rownnz,
                 &model.M_rowadr,
@@ -1359,15 +2944,560 @@ fn forward_core(model: &MjModel, data: &mut MjData) {
         }
     }
 
-    data.flg_rnepost = false;
+    let act_dot = data.act_dot.clone();
+    advance(model, data, &act_dot, &qacc, None);
+
+    let tm_adv = &mut data.timer[TimerType::Advance as usize];
+    tm_adv.number = tm_adv.number.saturating_add(1);
 }
 
-/// Execute the full forward dynamics pipeline (`mj_checkPos`, `mj_checkVel`, `mj_forward`,
-/// `mj_checkAcc`), invoking `model.callbacks.control` when registered and actuation is enabled,
-/// and evaluating `data.energy` when [`EnableFlags::ENERGY`] is active.
+/// Semi-implicit `Euler` integrator (`mj_Euler`).
+pub fn euler(model: &MjModel, data: &mut MjData) {
+    euler_skip(model, data, false);
+}
+
+/// 4.1 effective-metric `Discrete` integrator (`mj_discrete`).
+pub fn discrete(model: &MjModel, data: &mut MjData) {
+    let act_dot = data.act_dot.clone();
+    let qacc = data.qacc[..mjsize_usize(model.nv)].to_vec();
+    advance(model, data, &act_dot, &qacc, None);
+    let tm_adv = &mut data.timer[TimerType::Advance as usize];
+    tm_adv.number = tm_adv.number.saturating_add(1);
+}
+
+const RK4_A: [f64; 9] = [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0];
+const RK4_B: [f64; 4] = [1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0];
+
+fn rk_correct_vel(model: &MjModel, vel: &mut [Real], dqvel: &[Real], h: Real) {
+    let njnt = mjsize_usize(model.njnt);
+    for j in 0..njnt {
+        let mut vadr = idx(model.jnt_dofadr[j]);
+        match JointType::try_from(model.jnt_type[j]) {
+            Ok(JointType::Free) => vadr += 3,
+            Ok(JointType::Ball) => {}
+            Ok(JointType::Slide | JointType::Hinge) | Err(_) => continue,
+        }
+        let rot = [h * dqvel[vadr], h * dqvel[vadr + 1], h * dqvel[vadr + 2]];
+        let mapped = deriv_expmap(&rot, &slice3(vel, vadr));
+        vel[vadr..vadr + 3].copy_from_slice(&mapped);
+    }
+}
+
+/// Explicit order-`n` Runge-Kutta-Munthe-Kaas (`RKMK`) integrator (`mj_RungeKutta`; `n = 4`).
+///
+/// # Panics
+/// Panics if `n != 4`.
+#[allow(clippy::too_many_lines)]
+pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
+    assert_eq!(n, 4, "supported RK orders: N=4");
+
+    let nv = mjsize_usize(model.nv);
+    let nq = mjsize_usize(model.nq);
+    let na = mjsize_usize(model.na);
+    let h = model.opt.timestep;
+    let time0 = data.time;
+
+    let a_tab = RK4_A.map(f64_to_real);
+    let b_tab = RK4_B.map(f64_to_real);
+
+    let mut dx = vec![0.0 as Real; 2 * nv + na];
+    let mut x_stages = vec![vec![0.0 as Real; nq + nv + na]; n];
+    let mut f_stages = vec![vec![0.0 as Real; nv + na]; n];
+
+    let mut c_nodes = [0.0 as Real; 3];
+    let mut t_nodes = [0.0 as Real; 3];
+    for i in 1..n {
+        let mut sum: Real = 0.0;
+        for j in 0..i {
+            sum += a_tab[(i - 1) * (n - 1) + j];
+        }
+        c_nodes[i - 1] = sum;
+        t_nodes[i - 1] = data.time + sum * h;
+    }
+
+    copy(&mut x_stages[0][..nq], &data.qpos[..nq]);
+    copy(&mut x_stages[0][nq..nq + nv], &data.qvel[..nv]);
+    copy(&mut f_stages[0][..nv], &data.qacc[..nv]);
+    if na > 0 {
+        copy(&mut x_stages[0][nq + nv..nq + nv + na], &data.act[..na]);
+        copy(&mut f_stages[0][nv..nv + na], &data.act_dot[..na]);
+    }
+
+    // Save stage-0 derived fields read by `advance_start` / `advance_finish`.
+    let nout = mjsize_usize(model.nout);
+    let mut actuator_length0: Option<Vec<Real>> = None;
+    let mut actuator_velocity0: Option<Vec<Real>> = None;
+    if na > 0 && nout > 0 && !model_disabled(model, DisableFlags::ACTUATION) {
+        let mut save_len = false;
+        let mut save_vel = false;
+        let nactuator = mjsize_usize(model.nactuator);
+        for i in 0..nactuator {
+            let dyntype = model.actuator_dyntype[i];
+            if (dyntype == (DynType::Integrator as i32)
+                || dyntype == (DynType::Filter as i32)
+                || dyntype == (DynType::FilterExact as i32))
+                && wrap_period(model, i) > 0.0
+            {
+                save_len = true;
+            } else if dyntype == (DynType::DcMotor as i32) {
+                save_vel = true;
+            }
+        }
+        if save_len {
+            actuator_length0 = Some(data.actuator_length[..nout].to_vec());
+        }
+        if save_vel {
+            actuator_velocity0 = Some(data.actuator_velocity[..nout].to_vec());
+        }
+    }
+
+    let ntendon = mjsize_usize(model.ntendon);
+    let njten = mjsize_usize(model.nJten);
+    let ten_length0 = (model.nplastic > 0 && ntendon > 0)
+        .then(|| data.ten_length[..ntendon].to_vec());
+    let ten_j0 = (model.nplastic > 0 && ntendon > 0 && njten > 0)
+        .then(|| data.ten_J[..njten].to_vec());
+
+    let nflexvert = mjsize_usize(model.nflexvert);
+    let nbody = mjsize_usize(model.nbody);
+    let save_flex_plastic = model.nplastic > 0 && nflexvert > 0;
+    let flexvert_xpos0 = save_flex_plastic.then(|| data.flexvert_xpos[..3 * nflexvert].to_vec());
+    let cdof0 = (save_flex_plastic && nv > 0).then(|| data.cdof[..6 * nv].to_vec());
+    let subtree_com0 =
+        (save_flex_plastic && nbody > 0).then(|| data.subtree_com[..3 * nbody].to_vec());
+    let xpos0 = (save_flex_plastic && nbody > 0).then(|| data.xpos[..3 * nbody].to_vec());
+    let xquat0 = (save_flex_plastic && nbody > 0).then(|| data.xquat[..4 * nbody].to_vec());
+    let xmat0 = (save_flex_plastic && nbody > 0).then(|| data.xmat[..9 * nbody].to_vec());
+
+    // Pre-evaluate due delayed sensors at stage 0 before stages 1..n-1 overwrite `data`.
+    let mut sensordata_delay0: Option<Vec<Real>> = None;
+    if model.nhistory > 0 {
+        let nsensor = mjsize_usize(model.nsensor);
+        let mut ndelaydata = 0_usize;
+        for i in 0..nsensor {
+            if is_delayed_sensor_due(model, data, i) {
+                ndelaydata += idx(model.sensor_dim[i]);
+            }
+        }
+        if ndelaydata > 0 {
+            let mut buf = vec![0.0 as Real; ndelaydata];
+            let mut offset = 0_usize;
+            for i in 0..nsensor {
+                if is_delayed_sensor_due(model, data, i) {
+                    let dim = idx(model.sensor_dim[i]);
+                    compute_sensor(model, data, i, &mut buf[offset..offset + dim]);
+                    offset += dim;
+                }
+            }
+            sensordata_delay0 = Some(buf);
+        }
+    }
+
+    for i in 1..n {
+        zero(&mut dx);
+        for j in 0..i {
+            let w = a_tab[(i - 1) * (n - 1) + j];
+            add_to_scl(&mut dx[..nv], &x_stages[j][nq..nq + nv], w);
+            add_to_scl(&mut dx[nv..2 * nv + na], &f_stages[j][..nv + na], w);
+        }
+
+        let x0_copy = x_stages[0].clone();
+        x_stages[i].copy_from_slice(&x0_copy);
+        integrate_pos(model, &mut x_stages[i][..nq], &dx[..nv], h);
+        add_to_scl(&mut x_stages[i][nq..nq + nv + na], &dx[nv..2 * nv + na], h);
+
+        copy(&mut data.qpos[..nq], &x_stages[i][..nq]);
+        copy(&mut data.qvel[..nv], &x_stages[i][nq..nq + nv]);
+        if na > 0 {
+            copy(&mut data.act[..na], &x_stages[i][nq + nv..nq + nv + na]);
+        }
+        data.time = t_nodes[i - 1];
+
+        rk_correct_vel(model, &mut x_stages[i][nq..nq + nv], &dx[..nv], h);
+
+        forward_skip(model, data, Stage::None, true);
+        copy(&mut f_stages[i][..nv], &data.qacc[..nv]);
+        if na > 0 {
+            copy(&mut f_stages[i][nv..nv + na], &data.act_dot[..na]);
+        }
+    }
+
+    zero(&mut dx);
+    for j in 0..n {
+        let w = b_tab[j];
+        add_to_scl(&mut dx[..nv], &x_stages[j][nq..nq + nv], w);
+        add_to_scl(&mut dx[nv..2 * nv + na], &f_stages[j][..nv + na], w);
+    }
+
+    data.time = time0;
+    copy(&mut data.qpos[..nq], &x_stages[0][..nq]);
+    copy(&mut data.qvel[..nv], &x_stages[0][nq..nq + nv]);
+    if na > 0 {
+        copy(&mut data.act[..na], &x_stages[0][nq + nv..nq + nv + na]);
+    }
+    if let Some(ref len0) = actuator_length0 {
+        copy(&mut data.actuator_length[..nout], len0);
+    }
+    if let Some(ref vel0) = actuator_velocity0 {
+        copy(&mut data.actuator_velocity[..nout], vel0);
+    }
+    if let Some(ref tl0) = ten_length0 {
+        copy(&mut data.ten_length[..ntendon], tl0);
+        if let Some(ref tj0) = ten_j0 {
+            copy(&mut data.ten_J[..njten], tj0);
+        }
+    }
+    if let Some(ref fv0) = flexvert_xpos0 {
+        copy(&mut data.flexvert_xpos[..3 * nflexvert], fv0);
+        if let Some(ref c0) = cdof0 {
+            copy(&mut data.cdof[..6 * nv], c0);
+        }
+        if let (Some(sc0), Some(xp0), Some(xq0), Some(xm0)) =
+            (subtree_com0, xpos0, xquat0, xmat0)
+        {
+            copy(&mut data.subtree_com[..3 * nbody], &sc0);
+            copy(&mut data.xpos[..3 * nbody], &xp0);
+            copy(&mut data.xquat[..4 * nbody], &xq0);
+            copy(&mut data.xmat[..9 * nbody], &xm0);
+        }
+    }
+
+    advance_with_delay(
+        model,
+        data,
+        &dx[2 * nv..2 * nv + na],
+        &dx[nv..2 * nv],
+        Some(&dx[..nv]),
+        sensordata_delay0.as_deref(),
+        true,
+    );
+
+    copy(&mut data.qacc[..nv], &dx[nv..2 * nv]);
+    copy(&mut data.qacc_warmstart[..nv], &f_stages[n - 1][..nv]);
+}
+
+/// Assemble `M - dt * qDeriv` into `mat` (`flg_full = true`: full asymmetric `nD` sparsity
+/// including `RNE` velocity derivatives; `flg_full = false`: symmetric lower-triangular `nC`
+/// sparsity omitting `RNE` derivatives) (`mj_implicitMatrix`).
+pub fn implicit_matrix(model: &MjModel, data: &mut MjData, mat: &mut [Real], flg_full: bool) {
+    smooth_vel(model, data, flg_full);
+
+    if flg_full {
+        let nd = mjsize_usize(model.nD);
+        gather_masked(&mut mat[..nd], &data.M, &model.mapM2D, nd);
+        add_to_scl(&mut mat[..nd], &data.qDeriv[..nd], -model.opt.timestep);
+    } else {
+        let nc = mjsize_usize(model.nC);
+        let mut lower_deriv = vec![0.0 as Real; nc];
+        gather(&mut lower_deriv, &data.qDeriv, &model.mapD2M, nc);
+        add_scl(
+            &mut mat[..nc],
+            &data.M[..nc],
+            &lower_deriv,
+            -model.opt.timestep,
+        );
+    }
+}
+
+/// Velocity-implicit integrator (`Implicit` or `ImplicitFast`), optionally reusing the previous
+/// `M - dt * qDeriv` factorization (`mj_implicitSkip`).
+///
+/// # Panics
+/// Panics if `model.opt.integrator` is neither [`Integrator::Implicit`] nor
+/// [`Integrator::ImplicitFast`].
+#[allow(clippy::too_many_lines)]
+pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
+    let full_nv = mjsize_usize(model.nv);
+    let njnt = mjsize_usize(model.njnt);
+    let mut qfrc = vec![0.0 as Real; full_nv];
+    let mut qacc = vec![0.0 as Real; full_nv];
+
+    let sleep_filter =
+        model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
+    let nv = if sleep_filter {
+        idx(data.nv_awake)
+    } else {
+        full_nv
+    };
+
+    if sleep_filter {
+        add_ind(
+            &mut qfrc,
+            &data.qfrc_smooth,
+            &data.qfrc_constraint,
+            &data.dof_awake_ind[..nv],
+        );
+    } else {
+        add(
+            &mut qfrc[..nv],
+            &data.qfrc_smooth[..nv],
+            &data.qfrc_constraint[..nv],
+        );
+    }
+
+    let is_implicit = match Integrator::try_from(model.opt.integrator) {
+        Ok(Integrator::Implicit) => true,
+        Ok(Integrator::ImplicitFast) => false,
+        _ => panic!("integrator must be implicit or implicitfast"),
+    };
+
+    if !skipfactor {
+        if is_implicit {
+            let mut qlu = core::mem::take(&mut data.qLU);
+            implicit_matrix(model, data, &mut qlu, true);
+            data.qLU = qlu;
+        } else {
+            let mut qh = core::mem::take(&mut data.qH);
+            implicit_matrix(model, data, &mut qh, false);
+            for j in 0..njnt {
+                if model.jnt_type[j] != (JointType::Free as i32)
+                    || !is_free_body(model, idx(model.jnt_bodyid[j]))
+                {
+                    continue;
+                }
+                let adr = idx(model.jnt_dofadr[j]);
+                for r in 0..6 {
+                    let rowadr = idx(model.M_rowadr[adr + r]);
+                    let rownnz = idx(model.M_rownnz[adr + r]);
+                    qh[rowadr..rowadr + rownnz]
+                        .copy_from_slice(&data.M[rowadr..rowadr + rownnz]);
+                }
+            }
+            data.qH = qh;
+        }
+
+        let clamped = if is_implicit {
+            let mut scratch = vec![0_i32; nv];
+            let mut qlu = core::mem::take(&mut data.qLU);
+            let res = if sleep_filter {
+                factor_lu_sparse(
+                    &mut qlu,
+                    nv,
+                    &mut scratch,
+                    &model.D_rownnz,
+                    &model.D_rowadr,
+                    &model.D_colind,
+                    Some(&data.dof_awake_ind[..nv]),
+                )
+            } else {
+                factor_lu_sparse(
+                    &mut qlu,
+                    nv,
+                    &mut scratch,
+                    &model.D_rownnz,
+                    &model.D_rowadr,
+                    &model.D_colind,
+                    None,
+                )
+            };
+            data.qLU = qlu;
+            res.unwrap_or(None)
+        } else {
+            let mut qh = core::mem::take(&mut data.qH);
+            let mut qh_diag_inv = core::mem::take(&mut data.qHDiagInv);
+            let res = if sleep_filter {
+                factor_i(
+                    &mut qh,
+                    Some(&mut qh_diag_inv),
+                    nv,
+                    &model.M_rownnz,
+                    &model.M_rowadr,
+                    &model.M_colind,
+                    Some(&data.dof_awake_ind[..nv]),
+                )
+            } else {
+                factor_i(
+                    &mut qh,
+                    Some(&mut qh_diag_inv),
+                    nv,
+                    &model.M_rownnz,
+                    &model.M_rowadr,
+                    &model.M_colind,
+                    None,
+                )
+            };
+            data.qH = qh;
+            data.qHDiagInv = qh_diag_inv;
+            res
+        };
+
+        if let Some(clamped_row) = clamped {
+            warning(data, WarningType::Inertia, to_i32(clamped_row));
+        }
+    }
+
+    if is_implicit {
+        let awake = sleep_filter.then_some(&data.dof_awake_ind[..nv]);
+        solve_lu_sparse(
+            &mut qacc,
+            &data.qLU,
+            &qfrc,
+            nv,
+            &model.D_rownnz,
+            &model.D_rowadr,
+            &model.D_diag,
+            &model.D_colind,
+            awake,
+        );
+    } else if sleep_filter {
+        let awake = &data.dof_awake_ind[..nv];
+        copy_ind(&mut qacc, &qfrc, awake);
+        solve_ld(
+            &mut qacc,
+            &data.qH,
+            &data.qHDiagInv,
+            nv,
+            1,
+            &model.M_rownnz,
+            &model.M_rowadr,
+            &model.M_colind,
+            Some(awake),
+        );
+    } else {
+        copy(&mut qacc[..nv], &qfrc[..nv]);
+        solve_ld(
+            &mut qacc,
+            &data.qH,
+            &data.qHDiagInv,
+            nv,
+            1,
+            &model.M_rownnz,
+            &model.M_rowadr,
+            &model.M_colind,
+            None,
+        );
+    }
+
+    // `ImplicitFast`: local unsymmetric 6x6 solve for standalone free bodies.
+    if !is_implicit {
+        for j in 0..njnt {
+            let mut a_mat = [0.0 as Real; 36];
+            if !free_mhat(model, data, j, model.opt.timestep, &mut a_mat, false) {
+                continue;
+            }
+            let adr = idx(model.jnt_dofadr[j]);
+            let mut pivot = [0_usize; 6];
+            if factor_lu6(&mut a_mat, &mut pivot) {
+                let mut b_rhs = [0.0 as Real; 6];
+                b_rhs.copy_from_slice(&qfrc[adr..adr + 6]);
+                let x = solve_lu6(&a_mat, &b_rhs, &pivot);
+                qacc[adr..adr + 6].copy_from_slice(&x);
+            }
+        }
+    }
+
+    let act_dot = data.act_dot.clone();
+    advance(model, data, &act_dot, &qacc, None);
+
+    let tm_adv = &mut data.timer[TimerType::Advance as usize];
+    tm_adv.number = tm_adv.number.saturating_add(1);
+}
+
+/// Velocity-implicit integrator (`Implicit` or `ImplicitFast`) (`mj_implicit`).
+pub fn implicit(model: &MjModel, data: &mut MjData) {
+    implicit_skip(model, data, false);
+}
+
+// ------------------------------ Top-level forward API ------------------------------
+
+fn ipc_skip_constraint(model: &MjModel) -> bool {
+    if !model_enabled(model, EnableFlags::IPC) {
+        return false;
+    }
+    let nflex = mjsize_usize(model.nflex);
+    (0..nflex).any(|i| ipc_owns_flex_flex(model, i, i))
+}
+
+/// Execute the constraint stage unless `IPC` owns deformable constraints on this model
+/// (`mj_fwdConstraintStage`).
+pub fn fwd_constraint_stage(model: &MjModel, data: &mut MjData, skip_smooth: i32) {
+    if ipc_skip_constraint(model) {
+        let nv = mjsize_usize(model.nv);
+        copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
+        data.solver_niter[..MJ_NISLAND].fill(0);
+        let tm_con = &mut data.timer[TimerType::Constraint as usize];
+        tm_con.number = tm_con.number.saturating_add(1);
+    } else {
+        fwd_constraint_checked(model, data, skip_smooth);
+    }
+}
+
+/// Refresh actuation-dependent effective-metric terms, finalize discrete constraint regularization
+/// and references, and solve smooth acceleration (`mj_fwdMetricAcc`), returning `skip_smooth`
+/// (`0`, `1`, or `2`).
+pub fn fwd_metric_acc(model: &MjModel, data: &mut MjData, flg_diag: bool) -> i32 {
+    eff_actuation(model, data, true);
+    if is_metric(model) {
+        regularize_constraint(model, data, true, flg_diag);
+        reference_constraint(model, data);
+    }
+    let skip_smooth = eff_skip_qacc_smooth(model, data);
+    fwd_acceleration_impl(model, data, skip_smooth);
+    skip_smooth
+}
+
+/// Execute forward dynamics starting after `skipstage` and optionally skipping sensor evaluation
+/// (`mj_forwardSkip`).
+///
+/// # Panics
+/// Panics if discrete-integrator option combinations are invalid (`mj_checkDiscrete`).
+pub fn forward_skip(model: &MjModel, data: &mut MjData, skipstage: Stage, skipsensor: bool) {
+    if let Err(err) = check_discrete(model) {
+        panic!("{err}");
+    }
+
+    let skip_i32 = skipstage as i32;
+
+    if skip_i32 < (Stage::Pos as i32) {
+        fwd_position(model, data);
+
+        if !skipsensor {
+            sensor_pos(model, data);
+        }
+
+        if !data.flg_energypos {
+            if model_enabled(model, EnableFlags::ENERGY) {
+                energy_pos(model, data);
+            } else {
+                data.energy = [0.0, 0.0];
+            }
+        }
+    }
+
+    if skip_i32 < (Stage::Vel as i32) {
+        fwd_velocity(model, data);
+
+        if !skipsensor {
+            sensor_vel(model, data);
+        }
+
+        if model_enabled(model, EnableFlags::ENERGY) && !data.flg_energyvel {
+            energy_vel(model, data);
+        }
+    }
+
+    if !model_disabled(model, DisableFlags::ACTUATION)
+        && let Some(ref cb) = model.callbacks.control
+    {
+        cb(data.time, &data.qpos, &data.qvel, &mut data.ctrl);
+    }
+
+    fwd_actuation(model, data);
+    let skip_smooth = fwd_metric_acc(model, data, skip_i32 >= (Stage::Pos as i32));
+    fwd_constraint_stage(model, data, skip_smooth);
+
+    if !skipsensor {
+        data.flg_rnepost = false;
+        sensor_acc(model, data);
+    }
+
+    let tm_fwd = &mut data.timer[TimerType::Forward as usize];
+    tm_fwd.number = tm_fwd.number.saturating_add(1);
+}
+
+/// Execute the full forward dynamics pipeline (`mj_forward`), invoking `model.callbacks.control`
+/// when registered and actuation is enabled, evaluating `data.sensordata`, and updating
+/// `data.energy` when [`EnableFlags::ENERGY`] is active.
 pub fn forward(model: &MjModel, data: &mut MjData) {
-    let _ = check_pos(model, data);
-    let _ = check_vel(model, data);
-    forward_core(model, data);
-    let _ = check_acc(model, data);
+    forward_skip(model, data, Stage::None, false);
 }

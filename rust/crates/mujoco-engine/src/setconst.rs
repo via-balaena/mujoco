@@ -1914,10 +1914,7 @@ pub fn set_const_groups(model: &mut MjModel, data: &mut MjData, groups: u32) {
     }
 
     if (groups & SCGROUP_SPRING) != 0 {
-        let ncap = mjsize_usize(model.nefmCvert);
-        if ncap > 0 && model.efmC_perm[..ncap].iter().all(|&p| p == 0) {
-            model.efmC_perm[..ncap].fill(-1);
-        }
+        crate::metric::eff_chol_set_const(model, data);
     }
 
     model.opt.enableflags = enableflags;

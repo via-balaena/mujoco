@@ -102,7 +102,7 @@ fn add_to_ind(res: &mut [Real], vec: &[Real], ind: &[i32]) {
 
 // ------------------------------ Flex interpolation cell helpers ------------------------------
 
-fn def_gradient(res: &mut [Real; 9], p: &[Real; 3], dof: &[Real], order: i32) {
+pub(crate) fn def_gradient(res: &mut [Real; 9], p: &[Real; 3], dof: &[Real], order: i32) {
     *res = [0.0; 9];
     if order == 1 {
         const DP: [Real; 2] = [-1.0, 1.0];
@@ -189,7 +189,7 @@ fn flex_interp_rotation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flex_gather_cell_state(
+pub(crate) fn flex_gather_cell_state(
     order: i32,
     cy: usize,
     cz: usize,
@@ -1984,12 +1984,15 @@ fn contact_jacobian_normal(
     nv_sum
 }
 
-fn contact_passive(model: &MjModel, data: &MjData) -> bool {
-    !model_disabled(model, DisableFlags::CONTACT)
-        && data.ncon > 0
-        && model.nv > 0
-        && data.efm_active != 0
-        && data.nefmcon > 0
+fn contact_passive(model: &MjModel, data: &mut MjData) -> bool {
+    if model_disabled(model, DisableFlags::CONTACT) || data.ncon == 0 || model.nv == 0 {
+        return false;
+    }
+    if data.efm_active == 0 || data.nefmcon == 0 {
+        return false;
+    }
+    crate::metric::eff_contact_passive(model, data);
+    true
 }
 
 fn adhesion(model: &MjModel, data: &mut MjData) -> bool {

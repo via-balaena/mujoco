@@ -115,6 +115,50 @@ impl Default for CContact {
     }
 }
 
+/// C-ABI `mjLROpt` options struct (`f64` precision) for `mj_setLengthRange`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct CLROpt {
+    pub mode: i32,
+    pub useexisting: i32,
+    pub uselimit: i32,
+    pub accel: f64,
+    pub maxforce: f64,
+    pub timeconst: f64,
+    pub timestep: f64,
+    pub inttotal: f64,
+    pub interval: f64,
+    pub tolrange: f64,
+}
+
+impl Default for CLROpt {
+    fn default() -> Self {
+        Self {
+            mode: 1,
+            useexisting: 1,
+            uselimit: 0,
+            accel: 20.0,
+            maxforce: 0.0,
+            timeconst: 1.0,
+            timestep: 0.01,
+            inttotal: 10.0,
+            interval: 2.0,
+            tolrange: 0.05,
+        }
+    }
+}
+
+/// C-ABI `mjcFlexPair` record (`24` bytes) for `mj_ipcCountDistinct`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct CFlexPair {
+    pub pair_type: i32,
+    pub idx: [i32; 4],
+    pub g: i32,
+}
+
 #[cfg(has_c_oracle)]
 pub(crate) mod ffi {
     use std::ffi::{c_char, c_int, c_void};
@@ -1076,6 +1120,122 @@ pub(crate) mod ffi {
             vertid: *mut c_int,
         ) -> f64;
 
+        // Phase 4 constraints, islands, integrators, inverse, lengthrange, metric, derivs & sensors
+        pub fn mj_stepSkip(
+            m: *const mjModel,
+            d: *mut mjData,
+            skipstage: c_int,
+            skipsensor: c_int,
+        );
+        pub fn mj_Euler(m: *const mjModel, d: *mut mjData);
+        pub fn mj_RungeKutta(m: *const mjModel, d: *mut mjData, n: c_int);
+        pub fn mj_implicit(m: *const mjModel, d: *mut mjData);
+        pub fn mj_fwdConstraint(m: *const mjModel, d: *mut mjData);
+
+        pub fn mj_makeConstraint(m: *const mjModel, d: *mut mjData);
+        pub fn mj_projectConstraint(m: *const mjModel, d: *mut mjData);
+        pub fn mj_referenceConstraint(m: *const mjModel, d: *mut mjData);
+        pub fn mj_constraintUpdate(
+            m: *const mjModel,
+            d: *mut mjData,
+            jar: *const f64,
+            cost: *mut f64,
+        );
+        pub fn mj_Jdotv(m: *const mjModel, d: *mut mjData, result: *mut f64);
+        pub fn mj_contactJacobian(
+            m: *const mjModel,
+            d: *mut mjData,
+            con: *const mjContact,
+            dim: c_int,
+            jacdifp: *mut f64,
+            jacdifr: *mut f64,
+            jac1p: *mut f64,
+            jac2p: *mut f64,
+            jac1r: *mut f64,
+            jac2r: *mut f64,
+            chain: *mut c_int,
+        ) -> c_int;
+
+        pub fn mj_island(m: *const mjModel, d: *mut mjData);
+        pub fn mj_dsuMerge(parent: *mut c_int, tree1: c_int, tree2: c_int);
+        pub fn mj_dsuRoot(parent: *mut c_int, tree: c_int) -> c_int;
+        pub fn mj_dsuAssign(
+            island: *mut c_int,
+            parent: *mut c_int,
+            tree_dofnum: *const c_int,
+            ntree: c_int,
+            nidof: *mut c_int,
+        ) -> c_int;
+        pub fn mj_floodFill(
+            island: *mut c_int,
+            nr: c_int,
+            rownnz: *const c_int,
+            rowadr: *const c_int,
+            colind: *const c_int,
+            stack: *mut c_int,
+        ) -> c_int;
+
+        pub fn mj_inverseSkip(
+            m: *const mjModel,
+            d: *mut mjData,
+            skipstage: c_int,
+            skipsensor: c_int,
+        );
+        pub fn mj_invPosition(m: *const mjModel, d: *mut mjData);
+        pub fn mj_invVelocity(m: *const mjModel, d: *mut mjData);
+        pub fn mj_invConstraint(m: *const mjModel, d: *mut mjData);
+        pub fn mj_compareFwdInv(m: *const mjModel, d: *mut mjData);
+
+        pub fn mj_setLengthRange(
+            m: *mut mjModel,
+            d: *mut mjData,
+            index: c_int,
+            opt: *const super::CLROpt,
+            error: *mut c_char,
+            error_sz: c_int,
+        ) -> c_int;
+
+        pub fn mj_sensorPos(m: *const mjModel, d: *mut mjData);
+        pub fn mj_sensorVel(m: *const mjModel, d: *mut mjData);
+        pub fn mj_sensorAcc(m: *const mjModel, d: *mut mjData);
+
+        pub fn mj_ipcCountDistinct(
+            d: *mut mjData,
+            cand: *const super::CFlexPair,
+            ncand: c_int,
+            old: *const super::CFlexPair,
+            nold: c_int,
+        ) -> c_int;
+
+        pub fn mjd_subQuat(
+            qa: *const f64,
+            qb: *const f64,
+            da: *mut f64,
+            db: *mut f64,
+        );
+        pub fn mjd_quatIntegrate(
+            vel: *const f64,
+            scale: f64,
+            dquat: *mut f64,
+            dvel: *mut f64,
+            dscale: *mut f64,
+        );
+        pub fn mjd_smooth_vel(m: *const mjModel, d: *mut mjData, flg_bias: c_int);
+        pub fn mjd_actuator_vel(m: *const mjModel, d: *mut mjData);
+        pub fn mjd_passive_vel(m: *const mjModel, d: *mut mjData);
+        pub fn mjd_rne_vel_dense(m: *const mjModel, d: *mut mjData);
+
+        pub fn mj_effShift(m: *const mjModel, d: *mut mjData);
+        pub fn mj_effMulAdd(
+            m: *const mjModel,
+            d: *mut mjData,
+            res: *mut f64,
+            vec: *const f64,
+            flg_contact: c_int,
+        );
+        pub fn mj_effSolve(m: *const mjModel, d: *mut mjData, x: *mut f64, b: *const f64);
+        pub fn mj_effPrec(m: *const mjModel, d: *mut mjData, x: *mut f64, b: *const f64);
+
         pub fn mj_stateSize(m: *const mjModel, sig: c_int) -> c_int;
         pub fn mj_getState(m: *const mjModel, d: *const mjData, state: *mut f64, sig: c_int);
         pub fn mj_setState(m: *const mjModel, d: *mut mjData, state: *const f64, sig: c_int);
@@ -1753,6 +1913,42 @@ impl OracleModel {
     pub(crate) fn c_sizes(&self) -> ffi::CModelSizes {
         // SAFETY: `self.ptr` begins with `MJMODEL_SIZES` (`CModelSizes`, 100 `i64`s).
         unsafe { *self.ptr.cast::<ffi::CModelSizes>() }
+    }
+
+    /// Estimate actuator length range via C `mj_setLengthRange`.
+    ///
+    /// # Errors
+    /// Returns an error message string if `mj_setLengthRange` fails or the library is unavailable.
+    pub fn set_length_range(&mut self, index: i32, opt: &CLROpt) -> Result<(), String> {
+        #[cfg(has_c_oracle)]
+        {
+            let mut err_buf = [0_u8; 1024];
+            // SAFETY: `self.ptr` is uniquely borrowed; temporary `mjData` is freed before returning.
+            unsafe {
+                let d = ffi::mj_makeData(self.ptr);
+                if d.is_null() {
+                    return Err("mj_makeData returned null".to_owned());
+                }
+                let ok = ffi::mj_setLengthRange(
+                    self.ptr,
+                    d,
+                    index,
+                    core::ptr::from_ref(opt),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    1024,
+                );
+                ffi::mj_deleteData(d);
+                if ok == 0 {
+                    return Err(read_c_err_buf(&err_buf));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (index, opt);
+            Err("C oracle not built".to_owned())
+        }
     }
 
     /// Recompute `qpos0` / `qpos_spring` derived model constants via C `mj_setConst`.
@@ -4943,6 +5139,641 @@ impl OracleData<'_> {
             -1.0
         }
     }
+
+    // ------------------------------ Phase 4 execution & accessors ------------------------------
+
+    pub fn step_skip(&mut self, skipstage: i32, skipsensor: bool) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_stepSkip(self.model.ptr, self.ptr, skipstage, c_int::from(skipsensor));
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (skipstage, skipsensor);
+    }
+
+    pub fn euler(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_Euler(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn runge_kutta(&mut self, n: i32) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_RungeKutta(self.model.ptr, self.ptr, n);
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = n;
+    }
+
+    pub fn implicit(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_implicit(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn fwd_constraint(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_fwdConstraint(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn make_constraint(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_makeConstraint(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn project_constraint(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_projectConstraint(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn reference_constraint(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_referenceConstraint(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn constraint_update(&mut self, jar: &[f64], cost: Option<&mut f64>) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_constraintUpdate(
+                self.model.ptr,
+                self.ptr,
+                jar.as_ptr(),
+                cost.map_or(core::ptr::null_mut(), core::ptr::from_mut),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (jar, cost);
+    }
+
+    pub fn jdotv(&mut self, result: &mut [f64]) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_Jdotv(self.model.ptr, self.ptr, result.as_mut_ptr());
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = result;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn contact_jacobian(
+        &mut self,
+        con: &CContact,
+        dim: i32,
+        jacdifp: &mut [f64],
+        jacdifr: Option<&mut [f64]>,
+        jac1p: Option<&mut [f64]>,
+        jac2p: Option<&mut [f64]>,
+        jac1r: Option<&mut [f64]>,
+        jac2r: Option<&mut [f64]>,
+        chain: Option<&mut [i32]>,
+    ) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let nv = unsafe {
+                ffi::mj_contactJacobian(
+                    self.model.ptr,
+                    self.ptr,
+                    core::ptr::from_ref(con),
+                    dim,
+                    jacdifp.as_mut_ptr(),
+                    jacdifr.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                    jac1p.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                    jac2p.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                    jac1r.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                    jac2r.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                    chain.map_or(core::ptr::null_mut(), <[i32]>::as_mut_ptr),
+                )
+            };
+            usize::try_from(nv).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (con, dim, jacdifp, jacdifr, jac1p, jac2p, jac1r, jac2r, chain);
+            0
+        }
+    }
+
+    pub fn island(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_island(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn inverse_skip(&mut self, skipstage: i32, skipsensor: bool) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_inverseSkip(self.model.ptr, self.ptr, skipstage, c_int::from(skipsensor));
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (skipstage, skipsensor);
+    }
+
+    pub fn inv_position(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_invPosition(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn inv_velocity(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_invVelocity(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn inv_constraint(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_invConstraint(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn compare_fwd_inv(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_compareFwdInv(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn sensor_pos(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_sensorPos(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn sensor_vel(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_sensorVel(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn sensor_acc(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_sensorAcc(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn smooth_vel(&mut self, flg_bias: bool) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_smooth_vel(self.model.ptr, self.ptr, c_int::from(flg_bias));
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = flg_bias;
+    }
+
+    pub fn actuator_vel(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_actuator_vel(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn passive_vel(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_passive_vel(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn rne_vel_dense(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_rne_vel_dense(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn eff_shift(&mut self) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_effShift(self.model.ptr, self.ptr);
+        }
+    }
+
+    pub fn eff_mul_add(&mut self, res: &mut [f64], vec: &[f64], flg_contact: bool) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_effMulAdd(
+                self.model.ptr,
+                self.ptr,
+                res.as_mut_ptr(),
+                vec.as_ptr(),
+                c_int::from(flg_contact),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (res, vec, flg_contact);
+    }
+
+    pub fn eff_solve(&mut self, x: &mut [f64], b: &[f64]) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_effSolve(self.model.ptr, self.ptr, x.as_mut_ptr(), b.as_ptr());
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (x, b);
+    }
+
+    pub fn eff_prec(&mut self, x: &mut [f64], b: &[f64]) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_effPrec(self.model.ptr, self.ptr, x.as_mut_ptr(), b.as_ptr());
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (x, b);
+    }
+
+    #[allow(clippy::missing_panics_doc)]
+    pub fn ipc_count_distinct(&mut self, cand: &[CFlexPair], old: Option<&[CFlexPair]>) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let (old_ptr, nold) = old.map_or((core::ptr::null(), 0), |s| {
+                (s.as_ptr(), c_int::try_from(s.len()).expect("nold"))
+            });
+            let n = unsafe {
+                ffi::mj_ipcCountDistinct(
+                    self.ptr,
+                    cand.as_ptr(),
+                    c_int::try_from(cand.len()).expect("ncand"),
+                    old_ptr,
+                    nold,
+                )
+            };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (cand, old);
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn constraint_counts(&self) -> (i32, i32, i32, i32, i32, i32, i32) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            let d = &*self.ptr;
+            (d.ne, d.nf, d.nl, d.nefc, d.nJ, d.nY, d.nA)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            (0, 0, 0, 0, 0, 0, 0)
+        }
+    }
+
+    #[must_use]
+    pub fn nefc(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).nefc
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn nisland(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).nisland
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn nidof(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).nidof
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn efm_counts(&self) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            let d = &*self.ptr;
+            (
+                d.efm_active,
+                d.nefmK,
+                d.nefmcon,
+                d.nefmconK,
+                d.nefmT,
+                d.nefmA,
+                d.nefmdof,
+                d.nefmL,
+            )
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            (0, 0, 0, 0, 0, 0, 0, 0)
+        }
+    }
+
+    #[must_use]
+    pub fn maxuse_efc(&self) -> i32 {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).maxuse_efc
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn solver_niter(&self) -> [i32; 20] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).solver_niter
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            [0; 20]
+        }
+    }
+
+    #[must_use]
+    pub fn solver_nnz(&self) -> [i32; 20] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).solver_nnz
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            [0; 20]
+        }
+    }
+
+    #[must_use]
+    pub fn solver_fwdinv(&self) -> [f64; 2] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            (*self.ptr).solver_fwdinv
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            [0.0; 2]
+        }
+    }
+
+    #[must_use]
+    pub fn qacc_warmstart(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).qacc_warmstart, self.model.c_sizes().nv)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn qfrc_constraint(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).qfrc_constraint, self.model.c_sizes().nv)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn qfrc_inverse(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).qfrc_inverse, self.model.c_sizes().nv)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn q_deriv(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).qDeriv, self.model.c_sizes().nD)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn sensordata(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).sensordata, self.model.c_sizes().nsensordata)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_type(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_type, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_id(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_id, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_pos(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_pos, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_margin(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_margin, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_diag_a(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_diagA, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_d(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_D, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_r(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_R, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_vel(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_vel, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_aref(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_aref, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_force(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_force, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn efc_state(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).efc_state, i64::from((*self.ptr).nefc))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn iefc_state(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            if (*self.ptr).nisland <= 0 {
+                &[]
+            } else {
+                ptr_slice((*self.ptr).iefc_state, i64::from((*self.ptr).nefc))
+            }
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn island_nefc(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).island_nefc, i64::from((*self.ptr).nisland))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn island_nv(&self) -> &[i32] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice((*self.ptr).island_nv, i64::from((*self.ptr).nisland))
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
 }
 
 impl Drop for OracleData<'_> {
@@ -5880,6 +6711,91 @@ pub mod c_ops {
                 vec.as_ptr(),
                 vertid.map_or(core::ptr::null_mut(), core::ptr::from_mut),
             )
+        }
+    }
+
+    pub fn dsu_merge(parent: &mut [i32], tree1: i32, tree2: i32) {
+        unsafe { ffi::mj_dsuMerge(parent.as_mut_ptr(), tree1, tree2) };
+    }
+
+    pub fn dsu_root(parent: &mut [i32], tree: usize) -> usize {
+        let r = unsafe { ffi::mj_dsuRoot(parent.as_mut_ptr(), ci(tree)) };
+        usize::try_from(r).unwrap_or(0)
+    }
+
+    pub fn dsu_assign(
+        island: &mut [i32],
+        parent: &mut [i32],
+        tree_dofnum: &[i32],
+        ntree: usize,
+        nidof: &mut usize,
+    ) -> usize {
+        let mut c_nidof = 0_i32;
+        let n = unsafe {
+            ffi::mj_dsuAssign(
+                island.as_mut_ptr(),
+                parent.as_mut_ptr(),
+                tree_dofnum.as_ptr(),
+                ci(ntree),
+                core::ptr::from_mut(&mut c_nidof),
+            )
+        };
+        *nidof = usize::try_from(c_nidof).unwrap_or(0);
+        usize::try_from(n).unwrap_or(0)
+    }
+
+    pub fn flood_fill(
+        island: &mut [i32],
+        nr: usize,
+        rownnz: &[i32],
+        rowadr: &[i32],
+        colind: &[i32],
+        stack: &mut [i32],
+    ) -> usize {
+        let n = unsafe {
+            ffi::mj_floodFill(
+                island.as_mut_ptr(),
+                ci(nr),
+                rownnz.as_ptr(),
+                rowadr.as_ptr(),
+                colind.as_ptr(),
+                stack.as_mut_ptr(),
+            )
+        };
+        usize::try_from(n).unwrap_or(0)
+    }
+
+    pub fn sub_quat_deriv(
+        qa: &[f64; 4],
+        qb: &[f64; 4],
+        da: Option<&mut [f64; 9]>,
+        db: Option<&mut [f64; 9]>,
+    ) {
+        unsafe {
+            ffi::mjd_subQuat(
+                qa.as_ptr(),
+                qb.as_ptr(),
+                da.map_or(core::ptr::null_mut(), |a| a.as_mut_ptr()),
+                db.map_or(core::ptr::null_mut(), |b| b.as_mut_ptr()),
+            );
+        }
+    }
+
+    pub fn quat_integrate_deriv(
+        vel: &[f64; 3],
+        scale: f64,
+        dquat: &mut [f64; 9],
+        dvel: &mut [f64; 9],
+        dscale: &mut [f64; 3],
+    ) {
+        unsafe {
+            ffi::mjd_quatIntegrate(
+                vel.as_ptr(),
+                scale,
+                dquat.as_mut_ptr(),
+                dvel.as_mut_ptr(),
+                dscale.as_mut_ptr(),
+            );
         }
     }
 }

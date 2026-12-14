@@ -34,7 +34,7 @@ pub use options::{
 };
 pub use plugin::{
     Aabb, ActuatorPlugin, ActuatorView, ContactFilterCallback, ContactPairCandidate,
-    ControlCallback, ModelCallbacks, PassiveCallback, SdfPlugin,
+    ControlCallback, ModelCallbacks, PassiveCallback, SdfPlugin, SensorCallback,
 };
 pub use scalar::*;
 pub use xmacro::{MJDATA_NARENA_PTR, MJDATA_NPTR, MJMODEL_NPTR, MJMODEL_NSIZE};

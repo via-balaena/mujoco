@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::enums::{ConeType, CtrlChart, GainType, JacobianType, ObjType, SolverType, ctrl_input};
 use crate::flags::EnableFlags;
 use crate::options::{MjOption, MjStatistic, MjVisual};
-use crate::plugin::{ModelCallbacks, SdfPlugin};
+use crate::plugin::{ActuatorPlugin, ModelCallbacks, SdfPlugin};
 use crate::scalar::{MjSize, Real};
 
 /// Internal open-addressing hash map load-factor multiplier (`mjLOAD_MULTIPLE = 2`, load factor 0.5).
@@ -374,6 +374,9 @@ macro_rules! define_mjmodel_struct {
 
             /// Registered pure-Rust [`SdfPlugin`] instances indexed by plugin instance id (`0..nplugin`).
             pub sdf_plugins: Vec<Option<Arc<dyn SdfPlugin>>>,
+
+            /// Registered pure-Rust [`ActuatorPlugin`] instances indexed by plugin instance id (`0..nplugin`).
+            pub actuator_plugins: Vec<Option<Arc<dyn ActuatorPlugin>>>,
         }
 
         impl MjModel {
@@ -419,6 +422,7 @@ macro_rules! define_mjmodel_struct {
                     signature: 0,
                     callbacks: ModelCallbacks::default(),
                     sdf_plugins: vec![None; usize::try_from(eff.nplugin.max(0)).unwrap_or(0)],
+                    actuator_plugins: vec![None; usize::try_from(eff.nplugin.max(0)).unwrap_or(0)],
                 })
             }
 
@@ -539,6 +543,30 @@ impl MjModel {
         let inst = *self.geom_plugin.get(geom_id)?;
         let idx = usize::try_from(inst).ok()?;
         self.sdf_plugin(idx)
+    }
+
+    /// Register a custom [`ActuatorPlugin`] on plugin `instance` (auto-growing `actuator_plugins` if needed).
+    pub fn set_actuator_plugin(&mut self, instance: usize, plugin: Arc<dyn ActuatorPlugin>) {
+        if self.actuator_plugins.len() <= instance {
+            self.actuator_plugins.resize(instance + 1, None);
+        }
+        self.actuator_plugins[instance] = Some(plugin);
+    }
+
+    /// Look up the [`ActuatorPlugin`] registered for plugin `instance`.
+    #[inline]
+    #[must_use]
+    pub fn actuator_plugin(&self, instance: usize) -> Option<&Arc<dyn ActuatorPlugin>> {
+        self.actuator_plugins.get(instance).and_then(Option::as_ref)
+    }
+
+    /// Look up the [`ActuatorPlugin`] attached to `actuator_id` via `actuator_plugin[actuator_id]`, if any.
+    #[inline]
+    #[must_use]
+    pub fn actuator_plugin_for(&self, actuator_id: usize) -> Option<&Arc<dyn ActuatorPlugin>> {
+        let inst = *self.actuator_plugin.get(actuator_id)?;
+        let idx = usize::try_from(inst).ok()?;
+        self.actuator_plugin(idx)
     }
 
     /// Local body position `[x, y, z]` relative to parent (`body_pos`).
