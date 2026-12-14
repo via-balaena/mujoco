@@ -1214,6 +1214,69 @@ pub(crate) mod ffi {
         pub fn mjd_actuator_vel(m: *const mjModel, d: *mut mjData);
         pub fn mjd_passive_vel(m: *const mjModel, d: *mut mjData);
         pub fn mjd_rne_vel_dense(m: *const mjModel, d: *mut mjData);
+        pub fn mjd_freeBias_vel(m: *const mjModel, d: *const mjData, jnt: c_int, b: *mut f64);
+        pub fn mjd_freeMhat(
+            m: *const mjModel,
+            d: *const mjData,
+            jnt: c_int,
+            h: f64,
+            a: *mut f64,
+            flg_discrete: c_int,
+        ) -> c_int;
+        pub fn mjd_freeGyroJoints(m: *const mjModel, d: *mut mjData, jnts: *mut c_int) -> c_int;
+        pub fn mjd_flexInterp_cacheKrot(m: *const mjModel, d: *mut mjData, k_rot_out: *mut f64);
+        pub fn mjd_flexInterp_mul(
+            m: *const mjModel,
+            d: *mut mjData,
+            res: *mut f64,
+            vec: *const f64,
+            s1: f64,
+            s2: f64,
+            k_rot_cache: *const f64,
+        );
+        pub fn mjd_flexBend_mul(
+            m: *const mjModel,
+            d: *mut mjData,
+            res: *mut f64,
+            vec: *const f64,
+            s1: f64,
+            s2: f64,
+        );
+        pub fn mjd_flexStretch_mul(
+            m: *const mjModel,
+            d: *mut mjData,
+            res: *mut f64,
+            vec: *const f64,
+            s1: f64,
+            s2: f64,
+        );
+
+        // Phase 5 finite-difference derivatives
+        pub fn mjd_passive_velFD(m: *const mjModel, d: *mut mjData, eps: f64);
+        pub fn mjd_smooth_velFD(m: *const mjModel, d: *mut mjData, eps: f64);
+        pub fn mjd_transitionFD(
+            m: *const mjModel,
+            d: *mut mjData,
+            eps: f64,
+            flg_centered: u8,
+            a: *mut f64,
+            b: *mut f64,
+            c: *mut f64,
+            d_mat: *mut f64,
+        );
+        pub fn mjd_inverseFD(
+            m: *const mjModel,
+            d: *mut mjData,
+            eps: f64,
+            flg_actuation: u8,
+            df_dq: *mut f64,
+            df_dv: *mut f64,
+            df_da: *mut f64,
+            ds_dq: *mut f64,
+            ds_dv: *mut f64,
+            ds_da: *mut f64,
+            dm_dq: *mut f64,
+        );
 
         pub fn mj_effShift(m: *const mjModel, d: *mut mjData);
         pub fn mj_effMulAdd(
@@ -1225,6 +1288,28 @@ pub(crate) mod ffi {
         );
         pub fn mj_effSolve(m: *const mjModel, d: *mut mjData, x: *mut f64, b: *const f64);
         pub fn mj_effPrec(m: *const mjModel, d: *mut mjData, x: *mut f64, b: *const f64);
+        pub fn mj_effLowerCap(
+            m: *const mjModel,
+            d: *mut mjData,
+            island: c_int,
+            flg_add_m: c_int,
+            nr1_out: *mut c_int,
+            n_r_out: *mut c_int,
+            flg_con_k_out: *mut c_int,
+        ) -> c_int;
+        pub fn mj_effLower(
+            m: *const mjModel,
+            d: *mut mjData,
+            island: c_int,
+            flg_add_m: c_int,
+            nr1: c_int,
+            n_r: c_int,
+            flg_con_k: c_int,
+            s_rownnz: *mut c_int,
+            s_rowadr: *mut c_int,
+            s_colind: *mut c_int,
+            s_val: *mut f64,
+        ) -> c_int;
 
         pub fn mj_stateSize(m: *const mjModel, sig: c_int) -> c_int;
         pub fn mj_getState(m: *const mjModel, d: *const mjData, state: *mut f64, sig: c_int);
@@ -5351,6 +5436,207 @@ impl OracleData<'_> {
         }
     }
 
+    #[allow(clippy::missing_panics_doc)]
+    pub fn free_bias_vel(&self, jnt: usize, b_out: &mut [f64; 36]) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_freeBias_vel(
+                self.model.ptr,
+                self.ptr,
+                c_int::try_from(jnt).expect("jnt"),
+                b_out.as_mut_ptr(),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (jnt, b_out);
+    }
+
+    #[allow(clippy::missing_panics_doc)]
+    pub fn free_mhat(&self, jnt: usize, h: f64, a_out: &mut [f64; 36], flg_discrete: bool) -> bool {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_freeMhat(
+                self.model.ptr,
+                self.ptr,
+                c_int::try_from(jnt).expect("jnt"),
+                h,
+                a_out.as_mut_ptr(),
+                c_int::from(flg_discrete),
+            ) != 0
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (jnt, h, a_out, flg_discrete);
+            false
+        }
+    }
+
+    pub fn free_gyro_joints(&mut self, jnts: &mut [i32]) -> usize {
+        #[cfg(has_c_oracle)]
+        {
+            let n = unsafe { ffi::mjd_freeGyroJoints(self.model.ptr, self.ptr, jnts.as_mut_ptr()) };
+            usize::try_from(n).unwrap_or(0)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = jnts;
+            0
+        }
+    }
+
+    pub fn flex_interp_cache_krot(&mut self, k_rot_out: &mut [f64]) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_flexInterp_cacheKrot(self.model.ptr, self.ptr, k_rot_out.as_mut_ptr());
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = k_rot_out;
+    }
+
+    pub fn flex_interp_mul(
+        &mut self,
+        res: &mut [f64],
+        vec: &[f64],
+        s1: f64,
+        s2: f64,
+        k_rot_cache: Option<&[f64]>,
+    ) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_flexInterp_mul(
+                self.model.ptr,
+                self.ptr,
+                res.as_mut_ptr(),
+                vec.as_ptr(),
+                s1,
+                s2,
+                k_rot_cache.map_or(core::ptr::null(), <[f64]>::as_ptr),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (res, vec, s1, s2, k_rot_cache);
+    }
+
+    pub fn flex_bend_mul(&mut self, res: &mut [f64], vec: &[f64], s1: f64, s2: f64) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_flexBend_mul(
+                self.model.ptr,
+                self.ptr,
+                res.as_mut_ptr(),
+                vec.as_ptr(),
+                s1,
+                s2,
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (res, vec, s1, s2);
+    }
+
+    pub fn flex_stretch_mul(&mut self, res: &mut [f64], vec: &[f64], s1: f64, s2: f64) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_flexStretch_mul(
+                self.model.ptr,
+                self.ptr,
+                res.as_mut_ptr(),
+                vec.as_ptr(),
+                s1,
+                s2,
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (res, vec, s1, s2);
+    }
+
+    pub fn passive_vel_fd(&mut self, eps: f64) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_passive_velFD(self.model.ptr, self.ptr, eps);
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = eps;
+    }
+
+    pub fn smooth_vel_fd(&mut self, eps: f64) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_smooth_velFD(self.model.ptr, self.ptr, eps);
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = eps;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_fd(
+        &mut self,
+        eps: f64,
+        flg_centered: bool,
+        a: Option<&mut [f64]>,
+        b: Option<&mut [f64]>,
+        c: Option<&mut [f64]>,
+        d: Option<&mut [f64]>,
+    ) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_transitionFD(
+                self.model.ptr,
+                self.ptr,
+                eps,
+                u8::from(flg_centered),
+                a.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                b.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                c.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                d.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (eps, flg_centered, a, b, c, d);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inverse_fd(
+        &mut self,
+        eps: f64,
+        flg_actuation: bool,
+        df_dq: Option<&mut [f64]>,
+        df_dv: Option<&mut [f64]>,
+        df_da: Option<&mut [f64]>,
+        ds_dq: Option<&mut [f64]>,
+        ds_dv: Option<&mut [f64]>,
+        ds_da: Option<&mut [f64]>,
+        dm_dq: Option<&mut [f64]>,
+    ) {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mjd_inverseFD(
+                self.model.ptr,
+                self.ptr,
+                eps,
+                u8::from(flg_actuation),
+                df_dq.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                df_dv.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                df_da.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                ds_dq.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                ds_dv.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                ds_da.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+                dm_dq.map_or(core::ptr::null_mut(), <[f64]>::as_mut_ptr),
+            );
+        }
+        #[cfg(not(has_c_oracle))]
+        let _ = (
+            eps,
+            flg_actuation,
+            df_dq,
+            df_dv,
+            df_da,
+            ds_dq,
+            ds_dv,
+            ds_da,
+            dm_dq,
+        );
+    }
+
     pub fn eff_shift(&mut self) {
         #[cfg(has_c_oracle)]
         unsafe {
@@ -5389,6 +5675,70 @@ impl OracleData<'_> {
         }
         #[cfg(not(has_c_oracle))]
         let _ = (x, b);
+    }
+
+    pub fn eff_lower_cap(&mut self, island: i32, flg_add_m: bool) -> (i32, i32, i32, i32) {
+        #[cfg(has_c_oracle)]
+        {
+            let mut nr1 = 0_i32;
+            let mut n_r = 0_i32;
+            let mut flg_con_k = 0_i32;
+            let cap = unsafe {
+                ffi::mj_effLowerCap(
+                    self.model.ptr,
+                    self.ptr,
+                    island,
+                    c_int::from(flg_add_m),
+                    &raw mut nr1,
+                    &raw mut n_r,
+                    &raw mut flg_con_k,
+                )
+            };
+            (cap, nr1, n_r, flg_con_k)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (island, flg_add_m);
+            (0, 0, 0, 0)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eff_lower(
+        &mut self,
+        island: i32,
+        flg_add_m: bool,
+        nr1: i32,
+        n_r: i32,
+        flg_con_k: i32,
+        s_rownnz: &mut [i32],
+        s_rowadr: &mut [i32],
+        s_colind: &mut [i32],
+        s_val: &mut [f64],
+    ) -> i32 {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ffi::mj_effLower(
+                self.model.ptr,
+                self.ptr,
+                island,
+                c_int::from(flg_add_m),
+                nr1,
+                n_r,
+                flg_con_k,
+                s_rownnz.as_mut_ptr(),
+                s_rowadr.as_mut_ptr(),
+                s_colind.as_mut_ptr(),
+                s_val.as_mut_ptr(),
+            )
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            let _ = (
+                island, flg_add_m, nr1, n_r, flg_con_k, s_rownnz, s_rowadr, s_colind, s_val,
+            );
+            0
+        }
     }
 
     #[allow(clippy::missing_panics_doc)]
@@ -5589,6 +5939,34 @@ impl OracleData<'_> {
         #[cfg(has_c_oracle)]
         unsafe {
             ptr_slice((*self.ptr).qDeriv, self.model.c_sizes().nD)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn q_deriv_mut(&mut self) -> &mut [f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            ptr_slice_mut((*self.ptr).qDeriv, self.model.c_sizes().nD)
+        }
+        #[cfg(not(has_c_oracle))]
+        {
+            &mut []
+        }
+    }
+
+    #[must_use]
+    pub fn efm_c(&self) -> &[f64] {
+        #[cfg(has_c_oracle)]
+        unsafe {
+            if (*self.ptr).efm_active == 0 {
+                &[]
+            } else {
+                ptr_slice((*self.ptr).efm_c, self.model.c_sizes().nv)
+            }
         }
         #[cfg(not(has_c_oracle))]
         {

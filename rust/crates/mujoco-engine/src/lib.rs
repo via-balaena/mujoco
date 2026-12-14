@@ -5,6 +5,7 @@ pub mod constraint;
 pub mod contact_param;
 pub mod core_util;
 pub mod derivative;
+pub mod derivative_fd;
 pub mod flex_util;
 pub mod forward;
 pub mod inverse;

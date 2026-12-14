@@ -5,6 +5,13 @@
 pub use mujoco_batch as batch;
 pub use mujoco_compile as compile;
 pub use mujoco_engine as engine;
+pub use mujoco_engine::derivative::{
+    actuator_vel, passive_vel, quat_integrate_deriv, rne_vel_dense, smooth_vel, sub_quat_deriv,
+};
+pub use mujoco_engine::derivative_fd::{
+    DerivativeFdError, InverseFdOut, StepFdOut, inverse_fd, passive_vel_fd, smooth_vel_fd, step_fd,
+    transition_fd,
+};
 pub use mujoco_engine::forward::{
     advance, check_acc, check_pos, check_vel, commit, discrete, euler, euler_skip, forward,
     forward_skip, fwd_acceleration, fwd_actuation, fwd_constraint, fwd_constraint_stage,
@@ -31,7 +38,7 @@ pub use mujoco_engine::support::{
     try_make_data,
 };
 pub use mujoco_engine::{
-    collision, constraint, contact_param, core_util, derivative, flex_util,
+    collision, constraint, contact_param, core_util, derivative, derivative_fd, flex_util,
     forward as forward_pipeline, inverse as inverse_pipeline, ipc, island, lengthrange, math,
     metric, passive as passive_forces, ray, sensor, setconst, sleep, smooth, solve, solver, sort,
     sparse, spatial, step as step_pipeline, support, wrap,
