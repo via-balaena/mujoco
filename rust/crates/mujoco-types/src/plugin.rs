@@ -116,6 +116,17 @@ pub struct ModelCallbacks {
     pub sensor: Option<SensorCallback>,
 }
 
+impl ModelCallbacks {
+    /// Return `true` if no callbacks are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.passive.is_none()
+            && self.control.is_none()
+            && self.contact_filter.is_none()
+            && self.sensor.is_none()
+    }
+}
+
 impl fmt::Debug for ModelCallbacks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelCallbacks")

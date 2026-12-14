@@ -1,6 +1,9 @@
 //! Safe RAII test-only wrapper around the in-tree C MuJoCo 4.1+ oracle (`build/lib/libmujoco`).
 #![allow(clippy::similar_names)]
 
+mod batch;
+pub use batch::OracleBatch;
+
 use core::fmt;
 #[cfg(has_c_oracle)]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -1678,7 +1681,7 @@ pub fn oracle_version_string() -> Result<String, OracleError> {
 /// RAII wrapper around a compiled C `mjModel*`.
 pub struct OracleModel {
     #[cfg(has_c_oracle)]
-    ptr: *mut ffi::mjModel,
+    pub(crate) ptr: *mut ffi::mjModel,
     #[cfg(not(has_c_oracle))]
     _unbuilt: (),
 }

@@ -52,7 +52,7 @@ pub enum MeshInertia {
 /// `mjMINVAL` threshold in `f64` for mesh geometry compilation.
 const MJ_MINVAL_F64: f64 = 1e-15;
 /// `mjEPS` threshold used for Newell normal check.
-const MJ_EPS_F64: f64 = 1e-6;
+const MJ_EPS_F64: f64 = 1e-14;
 
 /// Errors returned during mesh decoding, builtin generation, or compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]

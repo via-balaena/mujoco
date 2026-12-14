@@ -837,40 +837,63 @@ impl MjData {
     /// Returns [`StateError::InvalidSignature`] if `spec` contains unknown state bits.
     pub fn get_state(&self, model: &MjModel, spec: StateSpec) -> Result<Vec<Real>, StateError> {
         let total = state_size(model, spec)?;
-        let mut out = Vec::with_capacity(total);
+        let mut out = vec![0.0 as Real; total];
+        self.get_state_into(model, &mut out, spec)?;
+        Ok(out)
+    }
 
+    /// Gather the state components selected by `spec` directly into `dst` without allocating
+    /// (`mj_getState`).
+    ///
+    /// # Errors
+    /// Returns [`StateError`] if `spec` is invalid or `dst.len()` differs from [`state_size`].
+    pub fn get_state_into(
+        &self,
+        model: &MjModel,
+        dst: &mut [Real],
+        spec: StateSpec,
+    ) -> Result<(), StateError> {
+        let total = state_size(model, spec)?;
+        if dst.len() != total {
+            return Err(StateError::LengthMismatch {
+                expected: total,
+                actual: dst.len(),
+            });
+        }
+        let mut adr = 0;
         for bit_idx in 0..StateSpec::COUNT {
             let elem = StateSpec::from_bits_retain(1_u32 << bit_idx);
             if !spec.contains(elem) {
                 continue;
             }
+            let len = state_elem_size(model, elem);
+            let out = &mut dst[adr..adr + len];
+            adr += len;
             match elem {
-                StateSpec::TIME => out.push(self.time),
-                StateSpec::QPOS => out.extend_from_slice(&self.qpos),
-                StateSpec::QVEL => out.extend_from_slice(&self.qvel),
-                StateSpec::ACT => out.extend_from_slice(&self.act),
-                StateSpec::HISTORY => out.extend_from_slice(&self.history),
-                StateSpec::WARMSTART => out.extend_from_slice(&self.qacc_warmstart),
-                StateSpec::CTRL => out.extend_from_slice(&self.ctrl),
-                StateSpec::QFRC_APPLIED => out.extend_from_slice(&self.qfrc_applied),
-                StateSpec::XFRC_APPLIED => out.extend_from_slice(&self.xfrc_applied),
+                StateSpec::TIME => out[0] = self.time,
+                StateSpec::QPOS => out.copy_from_slice(&self.qpos),
+                StateSpec::QVEL => out.copy_from_slice(&self.qvel),
+                StateSpec::ACT => out.copy_from_slice(&self.act),
+                StateSpec::HISTORY => out.copy_from_slice(&self.history),
+                StateSpec::WARMSTART => out.copy_from_slice(&self.qacc_warmstart),
+                StateSpec::CTRL => out.copy_from_slice(&self.ctrl),
+                StateSpec::QFRC_APPLIED => out.copy_from_slice(&self.qfrc_applied),
+                StateSpec::XFRC_APPLIED => out.copy_from_slice(&self.xfrc_applied),
                 StateSpec::EQ_ACTIVE => {
-                    out.extend(
-                        self.eq_active
-                            .iter()
-                            .map(|&active| if active { 1.0 } else { 0.0 }),
-                    );
+                    for (slot, &active) in out.iter_mut().zip(self.eq_active.iter()) {
+                        *slot = if active { 1.0 } else { 0.0 };
+                    }
                 }
-                StateSpec::MOCAP_POS => out.extend_from_slice(&self.mocap_pos),
-                StateSpec::MOCAP_QUAT => out.extend_from_slice(&self.mocap_quat),
-                StateSpec::USERDATA => out.extend_from_slice(&self.userdata),
-                StateSpec::PLUGIN => out.extend_from_slice(&self.plugin_state),
-                StateSpec::PLASTIC => out.extend_from_slice(&self.plastic),
+                StateSpec::MOCAP_POS => out.copy_from_slice(&self.mocap_pos),
+                StateSpec::MOCAP_QUAT => out.copy_from_slice(&self.mocap_quat),
+                StateSpec::USERDATA => out.copy_from_slice(&self.userdata),
+                StateSpec::PLUGIN => out.copy_from_slice(&self.plugin_state),
+                StateSpec::PLASTIC => out.copy_from_slice(&self.plastic),
                 _ => unreachable!("single state bit in 0..COUNT"),
             }
         }
-        debug_assert_eq!(out.len(), total);
-        Ok(out)
+        debug_assert_eq!(adr, total);
+        Ok(())
     }
 
     /// Scatter a flat `Real` state slice into `self` according to `spec` (`mj_setState`).

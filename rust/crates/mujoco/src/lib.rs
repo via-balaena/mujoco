@@ -3,6 +3,7 @@
 //! Not affiliated with or endorsed by Google DeepMind.
 
 pub use mujoco_batch as batch;
+pub use mujoco_batch::{BatchConfig, BatchError, BatchRecord, FieldData, FieldKind, MjBatch};
 pub use mujoco_compile as compile;
 pub use mujoco_compile::{
     CompileOutput, DefaultClass, DefaultTree, FlexcompDof, FlexcompSpec, FlexcompType, MjSpec,

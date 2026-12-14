@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use mujoco_types::{Real, f64_to_real, real_to_f64};
 
 /// Floating-point inflation / median tolerance matching `mjEPS` in `user_objects.cc`.
-const MJ_EPS: f64 = 1e-6;
+const MJ_EPS: f64 = 1e-14;
 /// Octree vertex quantization / coincidence epsilon matching `Point::kEpsilon`.
 const OCT_EPS: f64 = 1e-9;
 

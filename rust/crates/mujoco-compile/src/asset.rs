@@ -53,7 +53,7 @@ pub enum MarkType {
 /// `mjMINVAL` threshold (`1e-15`).
 const MJ_MINVAL: f64 = 1e-15;
 /// `mjEPS` threshold (`1e-6`).
-const MJ_EPS: f32 = 1e-6;
+const MJ_EPS: f64 = 1e-14;
 
 /// Errors returned while decoding or compiling texture, heightfield, or skin assets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,7 +300,7 @@ pub fn compile_hfield(input: &HFieldCompileInput) -> Result<CompiledHField, Asse
     let span = emax - emin;
     for v in &mut data {
         *v -= emin;
-        if span > MJ_EPS {
+        if f64::from(span) > MJ_EPS {
             *v /= span;
         }
     }
