@@ -502,7 +502,10 @@ impl MeshPolygon {
             if path.is_empty() {
                 continue;
             }
-            let mut next = *path.last().unwrap();
+            let Some(&mut_start) = path.last() else {
+                continue;
+            };
+            let mut next = mut_start;
             for _ in 0..self.edges.len() {
                 let mut finished = false;
                 for k in 0..self.edges.len() {

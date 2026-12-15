@@ -15,6 +15,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -233,12 +234,17 @@ impl MjBatch {
         let nstate = state_size(&model_copy, StateSpec::INTEGRATION)
             .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
 
-        let raw_threads = if config.nthread <= 0 {
-            std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
-        } else {
-            config.nthread as usize
+        #[cfg(target_arch = "wasm32")]
+        let nthread = 1_usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let nthread = {
+            let raw_threads = if config.nthread <= 0 {
+                std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+            } else {
+                config.nthread as usize
+            };
+            raw_threads.max(1).min(nsim)
         };
-        let nthread = raw_threads.max(1).min(nsim);
 
         let data_fields = build_data_field_table(&model_copy);
         let model_fields = build_model_field_table(&model_copy);
@@ -1099,7 +1105,7 @@ impl MjBatch {
             }
         };
 
-        if p == 1 {
+        if cfg!(target_arch = "wasm32") || p == 1 {
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
@@ -1114,34 +1120,40 @@ impl MjBatch {
                 &mut per_chunk_records.remove(0),
             );
         } else {
-            let items: Vec<_> = sim_ranges
-                .into_iter()
-                .zip(pos_ranges)
-                .zip(model_chunks)
-                .zip(data_chunks)
-                .zip(state_chunks)
-                .zip(warning_chunks)
-                .zip(status_chunks)
-                .zip(error_chunks)
-                .zip(current_chunks)
-                .zip(output_chunks)
-                .zip(per_chunk_records)
-                .collect();
-            std::thread::scope(|scope| {
-                let mut iter = items.into_iter();
-                let first = iter.next().expect("p >= 2");
-                let mut handles = Vec::with_capacity(p - 1);
-                for ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) in iter {
-                    handles.push(scope.spawn(move || {
-                        run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
-                    }));
-                }
-                let ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) = first;
-                run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
-                for h in handles {
-                    h.join().expect("batch worker thread");
-                }
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let items: Vec<_> = sim_ranges
+                    .into_iter()
+                    .zip(pos_ranges)
+                    .zip(model_chunks)
+                    .zip(data_chunks)
+                    .zip(state_chunks)
+                    .zip(warning_chunks)
+                    .zip(status_chunks)
+                    .zip(error_chunks)
+                    .zip(current_chunks)
+                    .zip(output_chunks)
+                    .zip(per_chunk_records)
+                    .collect();
+                std::thread::scope(|scope| {
+                    let mut iter = items.into_iter();
+                    let first = iter.next().expect("p >= 2");
+                    let mut handles = Vec::with_capacity(p - 1);
+                    for ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) in
+                        iter
+                    {
+                        handles.push(scope.spawn(move || {
+                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
+                        }));
+                    }
+                    let ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) =
+                        first;
+                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
+                    for h in handles {
+                        h.join().expect("batch worker thread");
+                    }
+                });
+            }
         }
 
         Ok(self.count_failures(ids))
@@ -1292,7 +1304,7 @@ impl MjBatch {
             }
         };
 
-        if p == 1 {
+        if cfg!(target_arch = "wasm32") || p == 1 {
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
@@ -1305,32 +1317,35 @@ impl MjBatch {
                 current_chunks.into_iter().next().expect("chunk 0"),
             );
         } else {
-            let items: Vec<_> = sim_ranges
-                .into_iter()
-                .zip(pos_ranges)
-                .zip(model_chunks)
-                .zip(data_chunks)
-                .zip(state_chunks)
-                .zip(warning_chunks)
-                .zip(status_chunks)
-                .zip(error_chunks)
-                .zip(current_chunks)
-                .collect();
-            std::thread::scope(|scope| {
-                let mut iter = items.into_iter();
-                let first = iter.next().expect("p >= 2");
-                let mut handles = Vec::with_capacity(p - 1);
-                for ((((((((sr, pr), om), ds), ss), ws), st), es), cs) in iter {
-                    handles.push(scope.spawn(move || {
-                        run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
-                    }));
-                }
-                let ((((((((sr, pr), om), ds), ss), ws), st), es), cs) = first;
-                run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
-                for h in handles {
-                    h.join().expect("batch worker thread");
-                }
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let items: Vec<_> = sim_ranges
+                    .into_iter()
+                    .zip(pos_ranges)
+                    .zip(model_chunks)
+                    .zip(data_chunks)
+                    .zip(state_chunks)
+                    .zip(warning_chunks)
+                    .zip(status_chunks)
+                    .zip(error_chunks)
+                    .zip(current_chunks)
+                    .collect();
+                std::thread::scope(|scope| {
+                    let mut iter = items.into_iter();
+                    let first = iter.next().expect("p >= 2");
+                    let mut handles = Vec::with_capacity(p - 1);
+                    for ((((((((sr, pr), om), ds), ss), ws), st), es), cs) in iter {
+                        handles.push(scope.spawn(move || {
+                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
+                        }));
+                    }
+                    let ((((((((sr, pr), om), ds), ss), ws), st), es), cs) = first;
+                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
+                    for h in handles {
+                        h.join().expect("batch worker thread");
+                    }
+                });
+            }
         }
 
         Ok(self.count_failures(ids))
@@ -1725,7 +1740,7 @@ impl MjBatch {
                 }
             };
 
-        if p == 1 {
+        if cfg!(target_arch = "wasm32") || p == 1 {
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
@@ -1741,38 +1756,45 @@ impl MjBatch {
                 &mut applied_chunks.remove(0),
             );
         } else {
-            let items: Vec<_> = sim_ranges
-                .into_iter()
-                .zip(pos_ranges)
-                .zip(model_chunks)
-                .zip(data_chunks)
-                .zip(state_chunks)
-                .zip(warning_chunks)
-                .zip(status_chunks)
-                .zip(error_chunks)
-                .zip(current_chunks)
-                .zip(loaded_chunks)
-                .zip(output_chunks)
-                .zip(applied_chunks)
-                .collect();
-            std::thread::scope(|scope| {
-                let mut iter = items.into_iter();
-                let first = iter.next().expect("p >= 2");
-                let mut handles = Vec::with_capacity(p - 1);
-                for (((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os), mut aps) in
-                    iter
-                {
-                    handles.push(scope.spawn(move || {
-                        run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
-                    }));
-                }
-                let (((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os), mut aps) =
-                    first;
-                run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
-                for h in handles {
-                    h.join().expect("batch worker thread");
-                }
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let items: Vec<_> = sim_ranges
+                    .into_iter()
+                    .zip(pos_ranges)
+                    .zip(model_chunks)
+                    .zip(data_chunks)
+                    .zip(state_chunks)
+                    .zip(warning_chunks)
+                    .zip(status_chunks)
+                    .zip(error_chunks)
+                    .zip(current_chunks)
+                    .zip(loaded_chunks)
+                    .zip(output_chunks)
+                    .zip(applied_chunks)
+                    .collect();
+                std::thread::scope(|scope| {
+                    let mut iter = items.into_iter();
+                    let first = iter.next().expect("p >= 2");
+                    let mut handles = Vec::with_capacity(p - 1);
+                    for (
+                        ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os),
+                        mut aps,
+                    ) in iter
+                    {
+                        handles.push(scope.spawn(move || {
+                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
+                        }));
+                    }
+                    let (
+                        ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os),
+                        mut aps,
+                    ) = first;
+                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
+                    for h in handles {
+                        h.join().expect("batch worker thread");
+                    }
+                });
+            }
         }
 
         expanded_matches_applied.clear();
@@ -1877,7 +1899,10 @@ impl MjBatch {
                             && !expanded_set.contains(&meta.id)
                             && model_field_differs(own, template, meta)
                         {
-                            changed.lock().expect("changed lock").insert(meta.id);
+                            changed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(meta.id);
                         }
                     }
 
@@ -1902,7 +1927,7 @@ impl MjBatch {
             }
         };
 
-        if p == 1 {
+        if cfg!(target_arch = "wasm32") || p == 1 {
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
@@ -1915,35 +1940,40 @@ impl MjBatch {
                 current_chunks.into_iter().next().expect("chunk 0"),
             );
         } else {
-            let items: Vec<_> = sim_ranges
-                .into_iter()
-                .zip(pos_ranges)
-                .zip(model_chunks)
-                .zip(data_chunks)
-                .zip(expanded_chunks)
-                .zip(scalar_chunks)
-                .zip(status_chunks)
-                .zip(error_chunks)
-                .zip(current_chunks)
-                .collect();
-            std::thread::scope(|scope| {
-                let mut iter = items.into_iter();
-                let first = iter.next().expect("p >= 2");
-                let mut handles = Vec::with_capacity(p - 1);
-                for ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) in iter {
-                    handles.push(scope.spawn(move || {
-                        run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
-                    }));
-                }
-                let ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) = first;
-                run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
-                for h in handles {
-                    h.join().expect("batch worker thread");
-                }
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let items: Vec<_> = sim_ranges
+                    .into_iter()
+                    .zip(pos_ranges)
+                    .zip(model_chunks)
+                    .zip(data_chunks)
+                    .zip(expanded_chunks)
+                    .zip(scalar_chunks)
+                    .zip(status_chunks)
+                    .zip(error_chunks)
+                    .zip(current_chunks)
+                    .collect();
+                std::thread::scope(|scope| {
+                    let mut iter = items.into_iter();
+                    let first = iter.next().expect("p >= 2");
+                    let mut handles = Vec::with_capacity(p - 1);
+                    for ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) in iter {
+                        handles.push(scope.spawn(move || {
+                            run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
+                        }));
+                    }
+                    let ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) = first;
+                    run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
+                    for h in handles {
+                        h.join().expect("batch worker thread");
+                    }
+                });
+            }
         }
 
-        let newly_changed = changed.into_inner().expect("changed lock");
+        let newly_changed = changed
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (self.count_failures(ids), newly_changed)
     }
 }
@@ -1952,7 +1982,11 @@ impl MjBatch {
 /// strictly disjoint contiguous ranges, taking advantage of `ids` being sorted & unique.
 fn partition_ids(ids: Option<&[usize]>, nsim: usize, nthread: usize) -> PartitionRanges {
     let n = ids.map_or(nsim, <[usize]>::len);
-    let p = n.min(nthread).max(1);
+    let p = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        n.min(nthread).max(1)
+    };
     let mut sim_ranges = Vec::with_capacity(p);
     let mut pos_ranges = Vec::with_capacity(p);
     for t in 0..p {

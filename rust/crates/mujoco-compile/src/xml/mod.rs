@@ -209,3 +209,81 @@ pub fn load_model_mjz(path: impl AsRef<Path>) -> Result<MjModel, SpecError> {
     let (spec, vfs) = parse_mjz_file(path)?;
     compile_spec(&spec, Some(&vfs))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::loaders::decode_mesh_bytes;
+    use crate::zlib_png::decode_png;
+
+    #[test]
+    fn malformed_inputs_return_typed_errors_without_panicking() {
+        // 1. Malformed MJCF / XML strings.
+        for bad_xml in [
+            "",
+            "   ",
+            "<",
+            "<mujoco><worldbody><body",
+            "<mujoco><worldbody><geom type='box' size='nan'/></worldbody></mujoco>",
+            "<mujoco><worldbody><geom type='mesh'/></worldbody></mujoco>",
+            "<mujoco><include file='nonexistent_vfs_target.xml'/></mujoco>",
+            "<mujoco><unknown_section/></mujoco>",
+        ] {
+            assert!(
+                load_model_xml_str(bad_xml, None).is_err(),
+                "expected Err for bad XML: {bad_xml:?}"
+            );
+        }
+
+        // 2. Malformed URDF strings.
+        for bad_urdf in [
+            "",
+            "<robot>",
+            "<robot name='r'><joint name='j' type='revolute'/></robot>",
+            "<robot name='r'><link name='a'><inertial><mass value='nan'/></inertial></link></robot>",
+        ] {
+            assert!(
+                load_model_urdf_str(bad_urdf, None).is_err(),
+                "expected Err for bad URDF: {bad_urdf:?}"
+            );
+        }
+
+        // 3. Malformed binary buffers (MJZ, MJB via VFS, STL, OBJ, MSH, PLY, PNG).
+        let garbage_cases: &[&[u8]] = &[
+            b"",
+            b"PK\x03\x04",
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR",
+            b"solid broken\nfacet normal 0 0 1\nouter loop\nvertex 0 0\nendloop",
+            b"v 0 0 0\nf 1 2 99999999\n",
+            b"ply\nformat binary_little_endian 1.0\nelement vertex 100\nproperty float x\nend_header\n",
+            &[0xff_u8; 96],
+        ];
+        for (i, buf) in garbage_cases.iter().enumerate() {
+            assert!(load_model_mjz_bytes(buf, Some("bad.mjz")).is_err());
+            assert!(decode_png(buf).is_err());
+            for ext in [".stl", ".obj", ".msh", ".ply"] {
+                if let Ok(raw) = decode_mesh_bytes(ext, buf) {
+                    assert!(
+                        raw.vert.is_empty(),
+                        "case {i} ext {ext} should fail or yield empty mesh"
+                    );
+                }
+            }
+            let mut vfs = MjVfs::new();
+            let name = format!("bad_{i}.mjb");
+            vfs.add_buffer(&name, (*buf).to_vec()).expect("add buffer");
+            assert!(load_model_xml(&name, Some(&vfs)).is_err());
+        }
+
+        // 4. VFS-only in-memory XML loading works without touching the OS filesystem.
+        let mut vfs = MjVfs::new();
+        vfs.add_buffer(
+            "mem/model.xml",
+            b"<mujoco><worldbody><body pos='0 0 1'><freejoint/><geom type='sphere' size='0.1' mass='1'/></body></worldbody></mujoco>".to_vec(),
+        )
+        .expect("add mem model");
+        let model = load_model_xml("mem/model.xml", Some(&vfs)).expect("compile from VFS");
+        assert_eq!(model.nbody, 2);
+    }
+}
