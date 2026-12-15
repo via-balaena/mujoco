@@ -1,8 +1,8 @@
-//! Isolated convex-hull and `mjCMesh::MakeGraph` graph-construction crate.
+//! Clean-room pure-Rust `Apache-2.0` 3D Quickhull and `mjCMesh::MakeGraph` convex-hull graph
+//! construction crate.
 //!
-//! Keeps Qhull's custom license (`COPYING.txt`) and BSD-3-Clause `qsort` isolated from the rest
-//! of the pure `Apache-2.0` workspace, while offering an optional `pure-apache-hull` feature
-//! path for consumers with strict `Apache-2.0`-only license policies.
+//! Contains zero C Qhull or BSD-3 `qsort` code; every crate in the `rust/` workspace is licensed
+//! exclusively under the Apache License, Version 2.0.
 
 mod quickhull;
 
@@ -11,19 +11,13 @@ pub use quickhull::{ConvexHullGraph, HullError};
 /// Active hull backend selected at compile time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HullBackend {
-    /// Qhull-compatible `Q9`/`TA` convex hull backend (`COPYING.txt`).
-    QhullParity,
-    /// Pure `Apache-2.0` Quickhull backend.
+    /// Clean-room pure `Apache-2.0` 3D Quickhull backend.
     PureApacheQuickhull,
 }
 
-/// Return the default hull backend configured by Cargo features.
+/// Return the active hull backend (unconditionally [`HullBackend::PureApacheQuickhull`]).
 pub const fn active_backend() -> HullBackend {
-    if cfg!(feature = "pure-apache-hull") && !cfg!(feature = "qhull-parity") {
-        HullBackend::PureApacheQuickhull
-    } else {
-        HullBackend::QhullParity
-    }
+    HullBackend::PureApacheQuickhull
 }
 
 /// Build a MuJoCo convex hull graph from flat `f64` vertex coordinates (`[x0, y0, z0, ...]`)
@@ -110,13 +104,8 @@ mod tests {
     }
 
     #[test]
-    fn default_backend_matches_feature_selection() {
-        let backend = active_backend();
-        if cfg!(feature = "pure-apache-hull") && !cfg!(feature = "qhull-parity") {
-            assert_eq!(backend, HullBackend::PureApacheQuickhull);
-        } else {
-            assert_eq!(backend, HullBackend::QhullParity);
-        }
+    fn default_backend_is_pure_apache_quickhull() {
+        assert_eq!(active_backend(), HullBackend::PureApacheQuickhull);
     }
 
     #[test]

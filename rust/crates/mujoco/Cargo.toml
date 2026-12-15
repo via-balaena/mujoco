@@ -14,8 +14,8 @@ mujoco-compile = { workspace = true }
 mujoco-batch = { workspace = true }
 
 [features]
-default = ["qhull"]
-qhull = ["mujoco-compile/qhull"]
+default = []
+# Backwards-compatible no-op alias (convex hulls are unconditionally pure Apache-2.0).
 pure-apache-hull = ["mujoco-compile/pure-apache-hull"]
 single-precision = [
   "mujoco-types/single-precision",

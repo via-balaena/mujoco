@@ -854,19 +854,10 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
     // 3. Convex hull graph (`MakeGraph` + `D-MESH-HULL-WARNING`).
     let need_hull = input.needhull || face.is_empty() || inertia == MeshInertia::Convex;
     let mut graph: Vec<i32> = if need_hull {
-        #[cfg(any(feature = "qhull", feature = "pure-apache-hull"))]
-        {
-            match mujoco_qhull::build_convex_hull_graph(&dvert, input.maxhullvert) {
-                Ok(Some(hull)) => hull.graph,
-                Ok(None) => Vec::new(),
-                Err(err) => return Err(MeshError::HullError(err.to_string())),
-            }
-        }
-        #[cfg(not(any(feature = "qhull", feature = "pure-apache-hull")))]
-        {
-            return Err(MeshError::HullError(
-                "convex hull requested without qhull or pure-apache-hull feature".to_owned(),
-            ));
+        match mujoco_qhull::build_convex_hull_graph(&dvert, input.maxhullvert) {
+            Ok(Some(hull)) => hull.graph,
+            Ok(None) => Vec::new(),
+            Err(err) => return Err(MeshError::HullError(err.to_string())),
         }
     } else {
         Vec::new()

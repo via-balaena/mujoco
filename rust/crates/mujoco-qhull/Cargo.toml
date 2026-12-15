@@ -1,15 +1,15 @@
 [package]
 name = "mujoco-qhull"
-description = "Isolated convex-hull graph construction crate for pure-Rust MuJoCo 4.1+ (Qhull parity + optional pure-Apache fallback)."
+description = "Clean-room pure-Rust Apache-2.0 3D Quickhull and MuJoCo convex-hull graph construction crate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "Qhull AND Apache-2.0 AND BSD-3-Clause"
+license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["qhull-parity"]
-qhull-parity = []
+default = []
+# Backwards-compatible no-op alias (this crate is unconditionally pure Apache-2.0).
 pure-apache-hull = []
 
 [lints]

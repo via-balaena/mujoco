@@ -1,5 +1,6 @@
 //! Workspace `xtask` CLI for upstream header/schema drift checks and sync diff reporting.
 
+mod license;
 mod sha256;
 mod upstream;
 
@@ -8,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use license::verify_workspace_licenses;
 use upstream::{parse_manifest, verify_upstream_tree};
 
 fn main() -> ExitCode {
@@ -22,16 +24,39 @@ fn main() -> ExitCode {
 
     match subcmd {
         "check-upstream" => run_check_upstream(&repo_root, &rust_dir),
+        "check-licenses" => run_check_licenses(&rust_dir),
         "upstream-diff" => run_upstream_diff(&repo_root, &rust_dir),
         "-h" | "--help" | "help" => {
-            println!("usage: cargo run -p xtask -- <check-upstream|upstream-diff>");
+            println!("usage: cargo run -p xtask -- <check-upstream|check-licenses|upstream-diff>");
             ExitCode::SUCCESS
         }
         other => {
             eprintln!(
-                "error: unknown xtask command `{other}` (expected `check-upstream` or `upstream-diff`)"
+                "error: unknown xtask command `{other}` (expected `check-upstream`, `check-licenses`, or `upstream-diff`)"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_check_licenses(rust_dir: &Path) -> ExitCode {
+    match verify_workspace_licenses(rust_dir) {
+        Ok(report) => {
+            println!(
+                "ok: pure Apache-2.0 workspace verified ({} crate manifests, {} Rust source files scanned)",
+                report.verified_manifests, report.scanned_rust_files
+            );
+            ExitCode::SUCCESS
+        }
+        Err(findings) => {
+            eprintln!(
+                "FAILED: {} license/provenance finding(s) detected:",
+                findings.len()
+            );
+            for finding in findings {
+                eprintln!("  - {finding}");
+            }
+            ExitCode::from(1)
         }
     }
 }

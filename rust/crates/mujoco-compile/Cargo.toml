@@ -10,12 +10,12 @@ repository.workspace = true
 [dependencies]
 mujoco-types = { workspace = true }
 mujoco-engine = { workspace = true }
-mujoco-qhull = { workspace = true, optional = true }
+mujoco-qhull = { workspace = true }
 
 [features]
-default = ["qhull"]
-qhull = ["dep:mujoco-qhull", "mujoco-qhull/qhull-parity"]
-pure-apache-hull = ["dep:mujoco-qhull", "mujoco-qhull/pure-apache-hull"]
+default = []
+# Backwards-compatible no-op alias (convex hulls are unconditionally pure Apache-2.0).
+pure-apache-hull = ["mujoco-qhull/pure-apache-hull"]
 single-precision = ["mujoco-types/single-precision", "mujoco-engine/single-precision"]
 extensions = ["mujoco-types/extensions", "mujoco-engine/extensions"]
 

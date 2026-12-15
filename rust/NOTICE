@@ -3,17 +3,17 @@ Copyright 2026 Via Balaena
 
 Not affiliated with or endorsed by Google DeepMind.
 
-All crates in this workspace — except `mujoco-qhull` — are licensed under the
-Apache License, Version 2.0 (see `../LICENSE`).
+All crates in this workspace (`mujoco-types`, `mujoco-qhull`, `mujoco-engine`,
+`mujoco-compile`, `mujoco-batch`, and `mujoco`) are licensed exclusively under
+the Apache License, Version 2.0 (see `../LICENSE`).
 
 -------------------------------------------------------------------------------
 MUJOCO (Apache License, Version 2.0)
 -------------------------------------------------------------------------------
 
 Portions of `mujoco-types`, `mujoco-engine`, `mujoco-compile`, `mujoco-batch`,
-`mujoco-qhull` (`mjCMesh::MakeGraph` graph construction), and `mujoco` are
-translated into Rust and adapted from MuJoCo (`../include/mujoco/` and
-`../src/`):
+`mujoco-qhull` (`mjCMesh::MakeGraph` graph layout), and `mujoco` are translated
+into Rust and adapted from MuJoCo (`../include/mujoco/` and `../src/`):
 
   Copyright 2021-2026 DeepMind Technologies Limited
 
@@ -27,28 +27,3 @@ these files except in compliance with the License. You may obtain a copy of the
 License in `../LICENSE` or at:
 
   https://www.apache.org/licenses/LICENSE-2.0
-
--------------------------------------------------------------------------------
-QHULL & APPLE LIBC / FREEBSD QSORT (`crates/mujoco-qhull` only)
--------------------------------------------------------------------------------
-
-The isolated `mujoco-qhull` crate (`license = "Qhull AND Apache-2.0 AND BSD-3-Clause"`)
-contains a Rust translation of Qhull (`http://www.qhull.org`) for exact
-convex-hull vertex and facet-merge parity with C MuJoCo, together with a Rust
-translation of BSD `qsort`:
-
-  Qhull, Copyright (c) 1993-2020 C.B. Barber (Arlington, MA) and
-  The National Science and Technology Research Center for Computation and
-  Visualization of Geometric Structures (The Geometry Center),
-  University of Minnesota.
-
-  Full terms of the Qhull license are distributed in
-  `crates/mujoco-qhull/COPYING.txt`.
-
-  qsort routine:
-  Copyright (c) 1991, 1993 The Regents of the University of California.
-  All rights reserved. (BSD-3-Clause)
-
-Consumers requiring a pure Apache-2.0 dependency tree may disable the default
-`qhull` feature and enable `pure-apache-hull` once convex-hull compilation is
-wired in.
