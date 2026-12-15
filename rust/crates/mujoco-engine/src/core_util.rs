@@ -14,10 +14,10 @@ use mujoco_types::{
 };
 
 use crate::math::{
-    add_to, add_to_scl, add_to_scl3, add_to3, dist3, dot3, mju_clip, mju_max, mju_min, mul_mat_mat,
-    mul_mat_mat_t3, mul_mat_mat3, mul_mat_t_vec, mul_mat_vec, mul_mat_vec3, scl, scl_in_place, sub,
-    sub3,
+    add_to_scl3, add_to3, dist3, dot3, mju_clip, mju_max, mju_min, mul_mat_mat_t3, mul_mat_mat3,
+    mul_mat_t_vec, mul_mat_vec, mul_mat_vec3, scl_in_place, sub, sub3,
 };
+use crate::scratch::reuse_zero;
 use crate::sparse::{add_to_sparse_mat, mul_mat_t_vec_sparse, mul_mat_vec_sparse};
 use crate::spatial::{cross, cross_motion, mul_quat, quat_2_mat, transform_spatial};
 
@@ -575,18 +575,38 @@ pub fn jac_subtree_com(model: &MjModel, data: &MjData, jacp: &mut [Real], body: 
         return;
     }
 
-    let mut jacp_b = vec![0.0 as Real; 3 * nv];
     for b in body..nbody {
         if b > body && idx(model.body_parentid[b]) < body {
             break;
         }
+        let bw = idx(model.body_weldid[b]);
+        if model.body_dofnum[bw] == 0 {
+            continue;
+        }
+        let mass = model.body_mass[b];
         let pt = [
             data.xipos[3 * b],
             data.xipos[3 * b + 1],
             data.xipos[3 * b + 2],
         ];
-        jac(model, data, Some(&mut jacp_b), None, &pt, b);
-        add_to_scl(&mut jacp[..3 * nv], &jacp_b, model.body_mass[b]);
+        let root = idx(model.body_rootid[b]);
+        let com = [
+            data.subtree_com[3 * root],
+            data.subtree_com[3 * root + 1],
+            data.subtree_com[3 * root + 2],
+        ];
+        let offset = sub3(&pt, &com);
+        let mut da = model.body_dofadr[bw] + model.body_dofnum[bw] - 1;
+        while da >= 0 {
+            let dau = idx(da);
+            let cdof = &data.cdof[6 * dau..6 * dau + 6];
+            let ang = [cdof[0], cdof[1], cdof[2]];
+            let tmp = cross(&ang, &offset);
+            jacp[dau] += (cdof[3] + tmp[0]) * mass;
+            jacp[nv + dau] += (cdof[4] + tmp[1]) * mass;
+            jacp[2 * nv + dau] += (cdof[5] + tmp[2]) * mass;
+            da = model.dof_parentid[dau];
+        }
     }
     scl_in_place(&mut jacp[..3 * nv], 1.0 / model.body_subtreemass[body]);
 }
@@ -638,12 +658,14 @@ pub fn jac_point_axis(
 ) {
     let nv = mjsize_usize(model.nv);
     if let Some(ja) = jac_axis {
-        let mut jacr = vec![0.0 as Real; 3 * nv];
-        jac(model, data, jac_point, Some(&mut jacr), point, body);
+        jac(model, data, jac_point, Some(ja), point, body);
         for i in 0..nv {
-            ja[i] = jacr[nv + i] * axis[2] - jacr[2 * nv + i] * axis[1];
-            ja[nv + i] = jacr[2 * nv + i] * axis[0] - jacr[i] * axis[2];
-            ja[2 * nv + i] = jacr[i] * axis[1] - jacr[nv + i] * axis[0];
+            let r0 = ja[i];
+            let r1 = ja[nv + i];
+            let r2 = ja[2 * nv + i];
+            ja[i] = r1 * axis[2] - r2 * axis[1];
+            ja[nv + i] = r2 * axis[0] - r0 * axis[2];
+            ja[2 * nv + i] = r0 * axis[1] - r1 * axis[0];
         }
     } else {
         jac(model, data, jac_point, None, point, body);
@@ -1007,10 +1029,19 @@ fn jac_body_sparse_packed(
     }
 }
 
-/// Compute dense or sparse weighted sum of multiple body Jacobians evaluated at `point`, returning
-/// column count `NV` (`mj_jacSum`).
+/// Reusable scratch workspace for [`jac_sum_with_scratch`].
+#[derive(Default)]
+pub(crate) struct JacSumScratch {
+    jtmp: Vec<Real>,
+    jac_acc: Vec<Real>,
+    buf: Vec<Real>,
+    buf_ind: Vec<i32>,
+    bodychain: Vec<i32>,
+}
+
+/// Zero-allocation scratch variant of [`jac_sum`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn jac_sum(
+pub(crate) fn jac_sum_with_scratch(
     model: &MjModel,
     data: &MjData,
     chain: &mut [i32],
@@ -1020,6 +1051,7 @@ pub fn jac_sum(
     jacp: &mut [Real],
     mut jacr: Option<&mut [Real]>,
     flg_rot: bool,
+    sc: &mut JacSumScratch,
 ) -> usize {
     let n = body.len().min(weight.len());
     if n == 0 {
@@ -1087,23 +1119,14 @@ pub fn jac_sum(
             return 0;
         }
         let mut total_nv = 0_usize;
-        let mut any_nonsimple = false;
         for &bw_raw in &dyn_bw[..u] {
             let bw = idx(bw_raw);
             if model.body_simple[bw] != 0 {
                 total_nv += idx(model.body_dofnum[bw]);
             } else {
                 total_nv += body_chain(model, bw, chain);
-                any_nonsimple = true;
             }
         }
-
-        let nrow = if use_rot { 6 } else { 3 };
-        let mut jtmp = if any_nonsimple {
-            vec![0.0 as Real; nrow * nv]
-        } else {
-            Vec::new()
-        };
 
         let mut pos = 0_usize;
         for k in 0..u {
@@ -1162,36 +1185,57 @@ pub fn jac_sum(
                 pos += bnv;
             } else {
                 let bnv = body_chain(model, bw, &mut chain[pos..]);
-                let (jp_tmp, jr_tmp) = jtmp.split_at_mut(3 * bnv);
-                jac_sparse(
-                    model,
-                    data,
-                    Some(jp_tmp),
-                    if use_rot {
-                        Some(&mut jr_tmp[..3 * bnv])
-                    } else {
-                        None
-                    },
-                    point,
-                    bw,
-                    bnv,
-                    &chain[pos..pos + bnv],
-                    false,
-                );
                 for row in 0..3 {
-                    scl(
+                    jacp[row * total_nv + pos..row * total_nv + pos + bnv].fill(0.0);
+                }
+                if use_rot && let Some(ref mut jr) = jacr {
+                    for row in 0..3 {
+                        jr[row * total_nv + pos..row * total_nv + pos + bnv].fill(0.0);
+                    }
+                }
+                if model.body_dofnum[bw] != 0 && bnv != 0 {
+                    let root = idx(model.body_rootid[bw]);
+                    let com = [
+                        data.subtree_com[3 * root],
+                        data.subtree_com[3 * root + 1],
+                        data.subtree_com[3 * root + 2],
+                    ];
+                    let offset = sub3(point, &com);
+                    let sub_chain = &chain[pos..pos + bnv];
+                    let mut da = model.body_dofadr[bw] + model.body_dofnum[bw] - 1;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let mut ci = (bnv as isize) - 1;
+                    while da >= 0 {
+                        #[allow(clippy::cast_sign_loss)]
+                        while ci >= 0 && sub_chain[ci as usize] > da {
+                            ci -= 1;
+                        }
+                        let dau = idx(da);
+                        #[allow(clippy::cast_sign_loss)]
+                        if ci < 0 || sub_chain[ci as usize] != da {
+                            break;
+                        }
+                        #[allow(clippy::cast_sign_loss)]
+                        write_jac_col(
+                            Some(jacp),
+                            if use_rot { jacr.as_deref_mut() } else { None },
+                            &data.cdof[6 * dau..6 * dau + 6],
+                            &offset,
+                            pos + (ci as usize),
+                            total_nv,
+                        );
+                        da = model.dof_parentid[dau];
+                    }
+                }
+                for row in 0..3 {
+                    scl_in_place(
                         &mut jacp[row * total_nv + pos..row * total_nv + pos + bnv],
-                        &jp_tmp[row * bnv..(row + 1) * bnv],
                         w,
                     );
                 }
                 if use_rot && let Some(ref mut jr) = jacr {
                     for row in 0..3 {
-                        scl(
-                            &mut jr[row * total_nv + pos..row * total_nv + pos + bnv],
-                            &jr_tmp[row * bnv..(row + 1) * bnv],
-                            w,
-                        );
+                        scl_in_place(&mut jr[row * total_nv + pos..row * total_nv + pos + bnv], w);
                     }
                 }
                 pos += bnv;
@@ -1202,64 +1246,84 @@ pub fn jac_sum(
 
     // General sparse merge when multiple bodies share a kinematic tree.
     let nrow = if use_rot { 6 } else { 3 };
-    let mut jtmp = vec![0.0 as Real; nrow * nv];
-    let mut jac_acc = vec![0.0 as Real; nrow * nv];
-    let mut buf = vec![0.0 as Real; nrow * nv];
-    let mut buf_ind = vec![0_i32; nv];
-    let mut bodychain = vec![0_i32; nv];
+    reuse_zero(&mut sc.jtmp, nrow * nv);
+    reuse_zero(&mut sc.jac_acc, nrow * nv);
+    reuse_zero(&mut sc.buf, nrow * nv);
+    reuse_zero(&mut sc.buf_ind, nv);
+    reuse_zero(&mut sc.bodychain, nv);
 
     let mut total_nv = body_chain(model, idx(body[0]), chain);
     if total_nv > 0 {
         jac_body_sparse_packed(
             model,
             data,
-            &mut jac_acc,
+            &mut sc.jac_acc,
             use_rot,
             point,
             idx(body[0]),
             total_nv,
             &chain[..total_nv],
         );
-        scl_in_place(&mut jac_acc[..nrow * total_nv], weight[0]);
+        scl_in_place(&mut sc.jac_acc[..nrow * total_nv], weight[0]);
     }
 
     for i in 1..n {
-        let body_nv = body_chain(model, idx(body[i]), &mut bodychain);
+        let body_nv = body_chain(model, idx(body[i]), &mut sc.bodychain);
         if body_nv == 0 {
             continue;
         }
         jac_body_sparse_packed(
             model,
             data,
-            &mut jtmp,
+            &mut sc.jtmp,
             use_rot,
             point,
             idx(body[i]),
             body_nv,
-            &bodychain[..body_nv],
+            &sc.bodychain[..body_nv],
         );
         total_nv = add_to_sparse_mat(
-            &mut jac_acc,
-            &jtmp,
+            &mut sc.jac_acc,
+            &sc.jtmp,
             nv,
             nrow,
             weight[i],
             total_nv,
             body_nv,
             chain,
-            &bodychain[..body_nv],
-            &mut buf,
-            &mut buf_ind,
+            &sc.bodychain[..body_nv],
+            &mut sc.buf,
+            &mut sc.buf_ind,
         );
     }
 
     if total_nv > 0 {
-        jacp[..3 * total_nv].copy_from_slice(&jac_acc[..3 * total_nv]);
+        jacp[..3 * total_nv].copy_from_slice(&sc.jac_acc[..3 * total_nv]);
         if use_rot && let Some(jr) = jacr {
-            jr[..3 * total_nv].copy_from_slice(&jac_acc[3 * total_nv..6 * total_nv]);
+            jr[..3 * total_nv].copy_from_slice(&sc.jac_acc[3 * total_nv..6 * total_nv]);
         }
     }
     total_nv
+}
+
+/// Compute dense or sparse weighted sum of multiple body Jacobians evaluated at `point`, returning
+/// column count `NV` (`mj_jacSum`).
+#[allow(clippy::too_many_arguments)]
+pub fn jac_sum(
+    model: &MjModel,
+    data: &MjData,
+    chain: &mut [i32],
+    body: &[i32],
+    weight: &[Real],
+    point: &[Real; 3],
+    jacp: &mut [Real],
+    jacr: Option<&mut [Real]>,
+    flg_rot: bool,
+) -> usize {
+    let mut sc = JacSumScratch::default();
+    jac_sum_with_scratch(
+        model, data, chain, body, weight, point, jacp, jacr, flg_rot, &mut sc,
+    )
 }
 
 #[inline]
@@ -1426,11 +1490,6 @@ pub fn angmom_mat(model: &MjModel, data: &MjData, mat: &mut [Real], body: usize)
         return;
     }
 
-    let mut jacp = vec![0.0 as Real; 3 * nv];
-    let mut jacr = vec![0.0 as Real; 3 * nv];
-    let mut term1 = vec![0.0 as Real; 3 * nv];
-    let mut term2 = vec![0.0 as Real; 3 * nv];
-
     let subtree_com = [
         data.subtree_com[3 * body],
         data.subtree_com[3 * body + 1],
@@ -1441,7 +1500,10 @@ pub fn angmom_mat(model: &MjModel, data: &MjData, mat: &mut [Real], body: usize)
         if b > body && idx(model.body_parentid[b]) < body {
             break;
         }
-        jac_body_com(model, data, Some(&mut jacp), Some(&mut jacr), b);
+        let bw = idx(model.body_weldid[b]);
+        if model.body_dofnum[bw] == 0 {
+            continue;
+        }
         let ximat = slice9(&data.ximat, 9 * b);
         let inertia = [
             model.body_inertia[3 * b],
@@ -1456,7 +1518,6 @@ pub fn angmom_mat(model: &MjModel, data: &MjData, mat: &mut [Real], body: usize)
         ];
         let tmp1 = mul_mat_mat3(&ximat, &inertia);
         let tmp2 = mul_mat_mat_t3(&tmp1, &ximat);
-        mul_mat_mat(&mut term1, &tmp2, &jacr, 3, 3, nv);
 
         let xipos = [
             data.xipos[3 * b],
@@ -1467,11 +1528,42 @@ pub fn angmom_mat(model: &MjModel, data: &MjData, mat: &mut [Real], body: usize)
         let com_mat = [
             0.0, -com[2], com[1], com[2], 0.0, -com[0], -com[1], com[0], 0.0,
         ];
-        mul_mat_mat(&mut term2, &com_mat, &jacp, 3, 3, nv);
-        scl_in_place(&mut term2, model.body_mass[b]);
+        let root = idx(model.body_rootid[b]);
+        let root_com = [
+            data.subtree_com[3 * root],
+            data.subtree_com[3 * root + 1],
+            data.subtree_com[3 * root + 2],
+        ];
+        let offset = sub3(&xipos, &root_com);
+        let mass = model.body_mass[b];
 
-        add_to(&mut mat[..3 * nv], &term1);
-        add_to(&mut mat[..3 * nv], &term2);
+        let mut da = model.body_dofadr[bw] + model.body_dofnum[bw] - 1;
+        while da >= 0 {
+            let dau = idx(da);
+            let cdof = &data.cdof[6 * dau..6 * dau + 6];
+            let jr = [cdof[0], cdof[1], cdof[2]];
+            let cr = cross(&jr, &offset);
+            let jp = [cdof[3] + cr[0], cdof[4] + cr[1], cdof[5] + cr[2]];
+
+            for i in 0..3 {
+                let mut t1: Real = 0.0;
+                let mut t2: Real = 0.0;
+                for k in 0..3 {
+                    let a1 = tmp2[3 * i + k];
+                    if a1 != 0.0 {
+                        t1 += jr[k] * a1;
+                    }
+                    let a2 = com_mat[3 * i + k];
+                    if a2 != 0.0 {
+                        t2 += jp[k] * a2;
+                    }
+                }
+                t2 *= mass;
+                mat[i * nv + dau] += t1;
+                mat[i * nv + dau] += t2;
+            }
+            da = model.dof_parentid[dau];
+        }
     }
 }
 
@@ -3231,8 +3323,15 @@ pub fn flex_node_scatter(
     }
 }
 
-/// Gather world-frame `3 * flex_vertnum[f]` vertex velocities/vectors `J * vec` (`mj_flexGather`).
-pub fn flex_gather(model: &MjModel, data: &MjData, f: usize, res: &mut [Real], vec: &[Real]) {
+/// Zero-allocation scratch variant of [`flex_gather`].
+pub(crate) fn flex_gather_with_scratch(
+    model: &MjModel,
+    data: &MjData,
+    f: usize,
+    res: &mut [Real],
+    vec: &[Real],
+    node_buf: &mut Vec<Real>,
+) {
     if model.flex_interp[f] == 0 {
         let vadr = idx(model.flex_vertadr[f]);
         let vertnum = idx(model.flex_vertnum[f]);
@@ -3257,21 +3356,28 @@ pub fn flex_gather(model: &MjModel, data: &MjData, f: usize, res: &mut [Real], v
         }
     } else {
         let nodenum = idx(model.flex_nodenum[f]);
-        let mut node_vec = vec![0.0 as Real; 3 * nodenum];
-        flex_node_gather(model, data, f, &mut node_vec, vec);
-        flex_interp_nodes(model, f, &mut node_vec);
-        let _ = flex_interp_vert(model, f, &node_vec, res);
+        reuse_zero(node_buf, 3 * nodenum);
+        flex_node_gather(model, data, f, node_buf, vec);
+        flex_interp_nodes(model, f, node_buf);
+        let _ = flex_interp_vert(model, f, node_buf, res);
     }
 }
 
-/// Scatter `scale * J^T * vec` world-frame vertex forces into generalized forces `res` (`mj_flexScatter`).
-pub fn flex_scatter(
+/// Gather world-frame `3 * flex_vertnum[f]` vertex velocities/vectors `J * vec` (`mj_flexGather`).
+pub fn flex_gather(model: &MjModel, data: &MjData, f: usize, res: &mut [Real], vec: &[Real]) {
+    let mut node_buf = Vec::new();
+    flex_gather_with_scratch(model, data, f, res, vec, &mut node_buf);
+}
+
+/// Zero-allocation scratch variant of [`flex_scatter`].
+pub(crate) fn flex_scatter_with_scratch(
     model: &MjModel,
     data: &MjData,
     f: usize,
     res: &mut [Real],
     vec: &[Real],
     scale: Real,
+    node_buf: &mut Vec<Real>,
 ) {
     if model.flex_interp[f] == 0 {
         let vadr = idx(model.flex_vertadr[f]);
@@ -3296,10 +3402,23 @@ pub fn flex_scatter(
         }
     } else {
         let nodenum = idx(model.flex_nodenum[f]);
-        let mut node_vec = vec![0.0 as Real; 3 * nodenum];
-        let _ = flex_interp_vert_t(model, f, vec, &mut node_vec);
-        flex_node_scatter(model, data, f, res, &node_vec, scale);
+        reuse_zero(node_buf, 3 * nodenum);
+        let _ = flex_interp_vert_t(model, f, vec, node_buf);
+        flex_node_scatter(model, data, f, res, node_buf, scale);
     }
+}
+
+/// Scatter `scale * J^T * vec` world-frame vertex forces into generalized forces `res` (`mj_flexScatter`).
+pub fn flex_scatter(
+    model: &MjModel,
+    data: &MjData,
+    f: usize,
+    res: &mut [Real],
+    vec: &[Real],
+    scale: Real,
+) {
+    let mut node_buf = Vec::new();
+    flex_scatter_with_scratch(model, data, f, res, vec, scale, &mut node_buf);
 }
 
 /// Gather global node positions and optional velocities for interpolated flex `f` (`mju_flexGatherState`).

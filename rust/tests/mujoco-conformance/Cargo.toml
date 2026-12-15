@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "mujoco-bench"
+path = "src/bin/mujoco_bench.rs"
+
 [features]
 extensions = ["mujoco/extensions"]
 serde = ["mujoco/serde", "dep:serde_json"]

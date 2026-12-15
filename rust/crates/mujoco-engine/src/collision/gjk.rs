@@ -13,11 +13,14 @@
     clippy::trivially_copy_pass_by_ref
 )]
 
+use std::cell::RefCell;
+
 use mujoco_types::{
     GeomType, InvalidEnumDiscriminant, MJ_MAXCONPAIR, MJ_MINVAL, Real, i32_to_real,
 };
 
 use crate::math::{add_scl3, add3, dot3, mul_mat_vec3, norm3, normalize3, scl3, sub3};
+use crate::scratch::reuse_zero;
 use crate::spatial::cross;
 
 use super::convex::{CcdObj, SupportKind};
@@ -288,28 +291,44 @@ struct Polytope {
 }
 
 impl Polytope {
-    fn new(iterations: usize) -> Self {
+    const fn empty() -> Self {
+        Self {
+            verts: Vec::new(),
+            nverts: 0,
+            faces: Vec::new(),
+            nfaces: 0,
+            maxfaces: 0,
+            center: [0.0; 3],
+            map: Vec::new(),
+            nmap: 0,
+            horizon_indices: Vec::new(),
+            horizon_edges: Vec::new(),
+            horizon_nedges: 0,
+            horizon_maxedges: 0,
+            horizon_w: [0.0; 3],
+        }
+    }
+
+    fn reset(&mut self, iterations: usize) {
         let maxfaces = 6 * iterations;
         let maxedges = 24 + iterations.saturating_sub(35);
         // Reserve at least 12 faces and 6 vertices so initial polytope2/3/4 construction is safe
         // even when `iterations == 0`, while preserving exact `maxfaces` / `maxedges` thresholds.
         let vert_cap = (5 + iterations).max(6) + 1;
         let face_cap = maxfaces.max(12);
-        Self {
-            verts: vec![Vertex::default(); vert_cap],
-            nverts: 0,
-            faces: vec![Face::default(); face_cap],
-            nfaces: 0,
-            maxfaces,
-            center: [0.0; 3],
-            map: vec![0; face_cap],
-            nmap: 0,
-            horizon_indices: vec![0; maxedges],
-            horizon_edges: vec![0; maxedges],
-            horizon_nedges: 0,
-            horizon_maxedges: maxedges,
-            horizon_w: [0.0; 3],
-        }
+        reuse_zero(&mut self.verts, vert_cap);
+        self.nverts = 0;
+        reuse_zero(&mut self.faces, face_cap);
+        self.nfaces = 0;
+        self.maxfaces = maxfaces;
+        self.center = [0.0; 3];
+        reuse_zero(&mut self.map, face_cap);
+        self.nmap = 0;
+        reuse_zero(&mut self.horizon_indices, maxedges);
+        reuse_zero(&mut self.horizon_edges, maxedges);
+        self.horizon_nedges = 0;
+        self.horizon_maxedges = maxedges;
+        self.horizon_w = [0.0; 3];
     }
 
     #[inline]
@@ -334,6 +353,57 @@ impl Polytope {
         }
         n
     }
+}
+
+/// Reusable thread-local scratch buffers for EPA polytope expansion and `MultiCCD` polygon clipping.
+struct GjkScratch {
+    polytope: Polytope,
+    idx1: Vec<i32>,
+    idx2: Vec<i32>,
+    n1: Vec<[Real; 3]>,
+    n2: Vec<[Real; 3]>,
+    edge: Vec<[Real; 3]>,
+    endverts: Vec<[Real; 3]>,
+    face1: Vec<[Real; 3]>,
+    face2: Vec<[Real; 3]>,
+    polygon: Vec<[Real; 3]>,
+    clipped: Vec<[Real; 3]>,
+    pn: Vec<[Real; 3]>,
+}
+
+impl GjkScratch {
+    const fn empty() -> Self {
+        Self {
+            polytope: Polytope::empty(),
+            idx1: Vec::new(),
+            idx2: Vec::new(),
+            n1: Vec::new(),
+            n2: Vec::new(),
+            edge: Vec::new(),
+            endverts: Vec::new(),
+            face1: Vec::new(),
+            face2: Vec::new(),
+            polygon: Vec::new(),
+            clipped: Vec::new(),
+            pn: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static GJK_SCRATCH: RefCell<GjkScratch> = const { RefCell::new(GjkScratch::empty()) };
+}
+
+#[inline]
+fn with_gjk_scratch<R>(f: impl FnOnce(&mut GjkScratch) -> R) -> R {
+    GJK_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = GjkScratch::empty();
+            f(&mut fallback)
+        }
+    })
 }
 
 // ---------------------------------------------- GJK ----------------------------------------------
@@ -2080,14 +2150,17 @@ fn polygon_clip(
     dir: &[Real; 3],
     npolygonmax: usize,
     margin: Real,
+    polygon: &mut Vec<[Real; 3]>,
+    clipped: &mut Vec<[Real; 3]>,
+    pn: &mut Vec<[Real; 3]>,
 ) -> usize {
     if nface1 != 0 && nface1 < 3 {
         return 0;
     }
     let cap = 2 * npolygonmax.max(nface1).max(nface2).max(1);
-    let mut polygon: Vec<[Real; 3]> = vec![[0.0; 3]; cap];
-    let mut clipped: Vec<[Real; 3]> = vec![[0.0; 3]; cap];
-    let mut pn: Vec<[Real; 3]> = vec![[0.0; 3]; nface1];
+    reuse_zero(polygon, cap);
+    reuse_zero(clipped, cap);
+    reuse_zero(pn, nface1);
 
     if nface1 > 0 {
         for i in 0..(nface1 - 1) {
@@ -2152,7 +2225,7 @@ fn polygon_clip(
             }
         }
 
-        core::mem::swap(&mut polygon, &mut clipped);
+        core::mem::swap(polygon, clipped);
         npolygon = nclipped;
     }
 
@@ -2180,7 +2253,7 @@ fn polygon_clip(
 
     if nconmax < 5 && npolygon > 4 {
         let mut qidx = [0_usize; 4];
-        hull4(&mut qidx, &polygon, npolygon);
+        hull4(&mut qidx, polygon, npolygon);
         let out_n = 4.min(max_slots);
         for i in 0..out_n {
             let d = witness_on_face(
@@ -3068,6 +3141,7 @@ fn inflate(
 }
 
 fn multicontact_inner(
+    sc: &mut GjkScratch,
     obj1: &mut CcdObj<'_>,
     obj2: &mut CcdObj<'_>,
     x1: &mut [[Real; 3]],
@@ -3153,14 +3227,14 @@ fn multicontact_inner(
         nface2 = simplex_dim(&mut triface2i, &mut triface2);
     }
 
-    let mut idx1 = vec![0_i32; nmeshdegmax];
-    let mut idx2 = vec![0_i32; nmeshdegmax];
-    let mut n1: Vec<[Real; 3]> = vec![[0.0; 3]; nmeshdegmax];
-    let mut n2: Vec<[Real; 3]> = vec![[0.0; 3]; nmeshdegmax];
-    let mut edge: Vec<[Real; 3]> = vec![[0.0; 3]; nmeshdegmax];
-    let mut endverts: Vec<[Real; 3]> = vec![[0.0; 3]; nmeshdegmax];
-    let mut face1: Vec<[Real; 3]> = vec![[0.0; 3]; npolygonmax];
-    let mut face2: Vec<[Real; 3]> = vec![[0.0; 3]; npolygonmax];
+    reuse_zero(&mut sc.idx1, nmeshdegmax);
+    reuse_zero(&mut sc.idx2, nmeshdegmax);
+    reuse_zero(&mut sc.n1, nmeshdegmax);
+    reuse_zero(&mut sc.n2, nmeshdegmax);
+    reuse_zero(&mut sc.edge, nmeshdegmax);
+    reuse_zero(&mut sc.endverts, nmeshdegmax);
+    reuse_zero(&mut sc.face1, npolygonmax);
+    reuse_zero(&mut sc.face2, npolygonmax);
 
     let (dir, dir_neg) = if obj1.geom_type == plane_t {
         let dn = [obj1.mat[2], obj1.mat[5], obj1.mat[8]];
@@ -3176,29 +3250,29 @@ fn multicontact_inner(
     };
 
     let nnorms1 = if obj1.geom_type == box_t {
-        box_normals(&mut n1, &mut idx1, nface1, obj1, &triface1i, &dir_neg)
+        box_normals(&mut sc.n1, &mut sc.idx1, nface1, obj1, &triface1i, &dir_neg)
     } else if obj1.geom_type == mesh_t {
-        mesh_normals(&mut n1, &mut idx1, nface1, obj1, &triface1i)
+        mesh_normals(&mut sc.n1, &mut sc.idx1, nface1, obj1, &triface1i)
     } else if obj1.geom_type == hf_t {
-        hfield_normals(&mut n1, &mut idx1, nface1, obj1, &triface1i)
+        hfield_normals(&mut sc.n1, &mut sc.idx1, nface1, obj1, &triface1i)
     } else if obj1.geom_type == cyl_t {
-        cylinder_normals(&mut n1, &mut idx1, nface1, obj1, &triface1i)
+        cylinder_normals(&mut sc.n1, &mut sc.idx1, nface1, obj1, &triface1i)
     } else if obj1.geom_type == plane_t {
-        plane_normals(&mut n1, &mut idx1, obj1)
+        plane_normals(&mut sc.n1, &mut sc.idx1, obj1)
     } else {
         0
     };
 
     let nnorms2 = if obj2.geom_type == box_t {
-        box_normals(&mut n2, &mut idx2, nface2, obj2, &triface2i, &dir)
+        box_normals(&mut sc.n2, &mut sc.idx2, nface2, obj2, &triface2i, &dir)
     } else if obj2.geom_type == mesh_t {
-        mesh_normals(&mut n2, &mut idx2, nface2, obj2, &triface2i)
+        mesh_normals(&mut sc.n2, &mut sc.idx2, nface2, obj2, &triface2i)
     } else if obj2.geom_type == hf_t {
-        hfield_normals(&mut n2, &mut idx2, nface2, obj2, &triface2i)
+        hfield_normals(&mut sc.n2, &mut sc.idx2, nface2, obj2, &triface2i)
     } else if obj2.geom_type == cyl_t {
-        cylinder_normals(&mut n2, &mut idx2, nface2, obj2, &triface2i)
+        cylinder_normals(&mut sc.n2, &mut sc.idx2, nface2, obj2, &triface2i)
     } else if obj2.geom_type == plane_t {
-        plane_normals(&mut n2, &mut idx2, obj2)
+        plane_normals(&mut sc.n2, &mut sc.idx2, obj2)
     } else {
         0
     };
@@ -3211,7 +3285,7 @@ fn multicontact_inner(
     } else {
         MJ_FACE_TOL
     };
-    let af = aligned_faces(&mut res, &n1, nnorms1, &n2, nnorms2, &dir, face_tol);
+    let af = aligned_faces(&mut res, &sc.n1, nnorms1, &sc.n2, nnorms2, &dir, face_tol);
     if !af {
         let order = if (nface2 < nface1 || nnorms2 == 0) && nface2 < 3 && nnorms1 != 0 {
             [2, 1]
@@ -3221,29 +3295,29 @@ fn multicontact_inner(
         for step in order {
             if step == 1 && nface1 < 3 && nnorms2 != 0 {
                 let nedge = geom_edge_normals(
-                    &mut edge,
-                    &mut endverts,
+                    &mut sc.edge,
+                    &mut sc.endverts,
                     nface1,
                     obj1,
                     &mut triface1,
                     &triface1i,
                     &x1[0],
                 );
-                if aligned_face_edge(&mut res, &edge, nedge, &n2, nnorms2, &dir) {
+                if aligned_face_edge(&mut res, &sc.edge, nedge, &sc.n2, nnorms2, &dir) {
                     edgecon1 = true;
                     break;
                 }
             } else if step == 2 && nface2 < 3 && nnorms1 != 0 {
                 let nedge = geom_edge_normals(
-                    &mut edge,
-                    &mut endverts,
+                    &mut sc.edge,
+                    &mut sc.endverts,
                     nface2,
                     obj2,
                     &mut triface2,
                     &triface2i,
                     &x2[0],
                 );
-                if aligned_face_edge(&mut res, &edge, nedge, &n1, nnorms1, &dir_neg) {
+                if aligned_face_edge(&mut res, &sc.edge, nedge, &sc.n1, nnorms1, &dir_neg) {
                     edgecon2 = true;
                     break;
                 }
@@ -3257,51 +3331,51 @@ fn multicontact_inner(
 
     if edgecon1 {
         if obj1.geom_type == cyl_t {
-            nface1 = cylinder_edge(&mut face1, obj1, &n2[j]);
+            nface1 = cylinder_edge(&mut sc.face1, obj1, &sc.n2[j]);
             if nface1 == 0 {
                 return 1;
             }
         } else {
-            face1[0] = triface1[0];
-            face1[1] = endverts[i];
+            sc.face1[0] = triface1[0];
+            sc.face1[1] = sc.endverts[i];
             nface1 = 2;
         }
     } else {
-        let ind1 = if edgecon2 { idx1[j] } else { idx1[i] };
+        let ind1 = if edgecon2 { sc.idx1[j] } else { sc.idx1[i] };
         if obj1.geom_type == box_t {
-            nface1 = box_face(&mut face1, obj1, ind1);
+            nface1 = box_face(&mut sc.face1, obj1, ind1);
         } else if obj1.geom_type == mesh_t {
-            nface1 = mesh_face(&mut face1, obj1, ind1);
+            nface1 = mesh_face(&mut sc.face1, obj1, ind1);
         } else if obj1.geom_type == hf_t {
-            nface1 = hfield_face(&mut face1, obj1, ind1);
+            nface1 = hfield_face(&mut sc.face1, obj1, ind1);
         } else if obj1.geom_type == cyl_t {
-            nface1 = cylinder_face(&mut face1, obj1, ind1);
+            nface1 = cylinder_face(&mut sc.face1, obj1, ind1);
         } else if obj1.geom_type == plane_t {
-            nface1 = plane_face(&mut face1, obj1);
+            nface1 = plane_face(&mut sc.face1, obj1);
         }
     }
 
     if edgecon2 {
         if obj2.geom_type == cyl_t {
-            nface2 = cylinder_edge(&mut face2, obj2, &n1[j]);
+            nface2 = cylinder_edge(&mut sc.face2, obj2, &sc.n1[j]);
             if nface2 == 0 {
                 return 1;
             }
         } else {
-            face2[0] = triface2[0];
-            face2[1] = endverts[i];
+            sc.face2[0] = triface2[0];
+            sc.face2[1] = sc.endverts[i];
             nface2 = 2;
         }
     } else if obj2.geom_type == box_t {
-        nface2 = box_face(&mut face2, obj2, idx2[j]);
+        nface2 = box_face(&mut sc.face2, obj2, sc.idx2[j]);
     } else if obj2.geom_type == mesh_t {
-        nface2 = mesh_face(&mut face2, obj2, idx2[j]);
+        nface2 = mesh_face(&mut sc.face2, obj2, sc.idx2[j]);
     } else if obj2.geom_type == hf_t {
-        nface2 = hfield_face(&mut face2, obj2, idx2[j]);
+        nface2 = hfield_face(&mut sc.face2, obj2, sc.idx2[j]);
     } else if obj2.geom_type == cyl_t {
-        nface2 = cylinder_face(&mut face2, obj2, idx2[j]);
+        nface2 = cylinder_face(&mut sc.face2, obj2, sc.idx2[j]);
     } else if obj2.geom_type == plane_t {
-        nface2 = plane_face(&mut face2, obj2);
+        nface2 = plane_face(&mut sc.face2, obj2);
     }
 
     let margin1 = if has_shape_margin(obj1) && obj1.geom_type != cap_t {
@@ -3318,28 +3392,67 @@ fn multicontact_inner(
 
     let clip_cap = npolygonmax.max(nface1).max(nface2);
     let (nx, normal) = if edgecon1 || obj2.geom_type == plane_t {
-        let wit_dir = scl3(&n2[j], -1.0);
+        let wit_dir = scl3(&sc.n2[j], -1.0);
         let normal = wit_dir;
         let count = polygon_clip(
-            x2, x1, dist, nconmax, &face2, nface2, &face1, nface1, &n2[j], &wit_dir, clip_cap,
+            x2,
+            x1,
+            dist,
+            nconmax,
+            &sc.face2,
+            nface2,
+            &sc.face1,
+            nface1,
+            &sc.n2[j],
+            &wit_dir,
+            clip_cap,
             margin,
+            &mut sc.polygon,
+            &mut sc.clipped,
+            &mut sc.pn,
         );
         (count, normal)
     } else if edgecon2 || obj1.geom_type == plane_t {
         let ind = if edgecon2 { j } else { i };
-        let wit_dir = scl3(&n1[ind], -1.0);
-        let normal = n1[ind];
+        let wit_dir = scl3(&sc.n1[ind], -1.0);
+        let normal = sc.n1[ind];
         let count = polygon_clip(
-            x1, x2, dist, nconmax, &face1, nface1, &face2, nface2, &n1[ind], &wit_dir, clip_cap,
+            x1,
+            x2,
+            dist,
+            nconmax,
+            &sc.face1,
+            nface1,
+            &sc.face2,
+            nface2,
+            &sc.n1[ind],
+            &wit_dir,
+            clip_cap,
             margin,
+            &mut sc.polygon,
+            &mut sc.clipped,
+            &mut sc.pn,
         );
         (count, normal)
     } else {
-        let wit_dir = n2[j];
-        let normal = scl3(&n2[j], -1.0);
+        let wit_dir = sc.n2[j];
+        let normal = scl3(&sc.n2[j], -1.0);
         let count = polygon_clip(
-            x1, x2, dist, nconmax, &face1, nface1, &face2, nface2, &n1[i], &wit_dir, clip_cap,
+            x1,
+            x2,
+            dist,
+            nconmax,
+            &sc.face1,
+            nface1,
+            &sc.face2,
+            nface2,
+            &sc.n1[i],
+            &wit_dir,
+            clip_cap,
             margin,
+            &mut sc.polygon,
+            &mut sc.clipped,
+            &mut sc.pn,
         );
         (count, normal)
     };
@@ -3401,17 +3514,20 @@ pub fn multicontact(
     nmeshdegmax: usize,
     npolygonmax: usize,
 ) -> usize {
-    multicontact_inner(
-        obj1,
-        obj2,
-        x1,
-        x2,
-        dist,
-        None,
-        nconmax,
-        nmeshdegmax,
-        npolygonmax,
-    )
+    with_gjk_scratch(|sc| {
+        multicontact_inner(
+            sc,
+            obj1,
+            obj2,
+            x1,
+            x2,
+            dist,
+            None,
+            nconmax,
+            nmeshdegmax,
+            npolygonmax,
+        )
+    })
 }
 
 /// Run general convex collision detection (GJK + EPA + optional `MultiCCD`), returning positive
@@ -3500,17 +3616,20 @@ pub fn ccd(
             if status.dist[0] > status.dist_cutoff {
                 status.dist[0] = MJ_MAX_LIMIT;
             } else if config.max_contacts > 1 && status.dist[0] < 0.0 && obj1.nsupp > 0 {
-                status.nx = multicontact_inner(
-                    obj1,
-                    obj2,
-                    &mut status.x1,
-                    &mut status.x2,
-                    &mut status.dist,
-                    Some(&mut status.normal),
-                    status.max_contacts,
-                    config.nmeshdegmax,
-                    config.npolygonmax,
-                );
+                status.nx = with_gjk_scratch(|sc| {
+                    multicontact_inner(
+                        sc,
+                        obj1,
+                        obj2,
+                        &mut status.x1,
+                        &mut status.x2,
+                        &mut status.dist,
+                        Some(&mut status.normal),
+                        status.max_contacts,
+                        config.nmeshdegmax,
+                        config.npolygonmax,
+                    )
+                });
                 let mut min_dist = status.dist[0];
                 for &d in status.dist.iter().take(status.nx).skip(1) {
                     if d < min_dist {
@@ -3542,42 +3661,45 @@ pub fn ccd(
     if status.dist[0] <= config.tolerance && obj1.nsupp > 1 && !status.separated {
         let gjk_dist = status.dist[0];
         status.dist[0] = 0.0;
-        let mut pt = Polytope::new(config.max_iterations);
+        with_gjk_scratch(|sc| {
+            sc.polytope.reset(config.max_iterations);
 
-        let ret = if obj1.nsupp == 2 {
-            polytope2(&mut pt, status, obj1, obj2)
-        } else if obj1.nsupp == 3 {
-            polytope3(&mut pt, status, obj1, obj2, true)
-        } else {
-            polytope4(&mut pt, status, obj1, obj2)
-        };
-        status.epa_status = ret;
+            let ret = if obj1.nsupp == 2 {
+                polytope2(&mut sc.polytope, status, obj1, obj2)
+            } else if obj1.nsupp == 3 {
+                polytope3(&mut sc.polytope, status, obj1, obj2, true)
+            } else {
+                polytope4(&mut sc.polytope, status, obj1, obj2)
+            };
+            status.epa_status = ret;
 
-        if ret == EpaStatus::Success {
-            let face = epa(status, &mut pt, obj1, obj2);
+            if ret == EpaStatus::Success {
+                let face = epa(status, &mut sc.polytope, obj1, obj2);
 
-            if config.max_contacts > 1 && face.is_some() {
-                status.nx = multicontact_inner(
-                    obj1,
-                    obj2,
-                    &mut status.x1,
-                    &mut status.x2,
-                    &mut status.dist,
-                    Some(&mut status.normal),
-                    status.max_contacts,
-                    config.nmeshdegmax,
-                    config.npolygonmax,
-                );
+                if config.max_contacts > 1 && face.is_some() {
+                    status.nx = multicontact_inner(
+                        sc,
+                        obj1,
+                        obj2,
+                        &mut status.x1,
+                        &mut status.x2,
+                        &mut status.dist,
+                        Some(&mut status.normal),
+                        status.max_contacts,
+                        config.nmeshdegmax,
+                        config.npolygonmax,
+                    );
+                }
+
+                if face.is_none()
+                    && config.dist_cutoff > 0.0
+                    && status.epa_status == EpaStatus::NoContact
+                {
+                    status.nx = 1;
+                    status.dist[0] = gjk_dist;
+                }
             }
-
-            if face.is_none()
-                && config.dist_cutoff > 0.0
-                && status.epa_status == EpaStatus::NoContact
-            {
-                status.nx = 1;
-                status.dist[0] = gjk_dist;
-            }
-        }
+        });
     }
 
     let mut min_dist = status.dist[0];

@@ -15,6 +15,7 @@ use crate::math::{
     add_scl, add_to3, dot3, mju_clip, mju_max, mul_mat_t_vec3, mul_mat_vec3, norm, normalize,
     normalize3, scl, scl3, sub3,
 };
+use crate::scratch::{reuse_cap, reuse_fill, reuse_zero};
 use crate::spatial::cross;
 
 // ------------------------------ 2D single-obstacle helpers ------------------------------
@@ -445,15 +446,40 @@ pub fn wrap_single(
 
 // ------------------------------ Planar multi-circle & spool chain wrapping ------------------------------
 
+#[derive(Default)]
+struct WrapDpScratch {
+    nelem: Vec<usize>,
+    nori: Vec<i32>,
+    tan_ti: Vec<[Real; 2]>,
+    tan_tj: Vec<[Real; 2]>,
+    valid: Vec<bool>,
+    best: Vec<Real>,
+    arg: Vec<Option<usize>>,
+}
+
+/// Reusable scratch workspace for planar multi-circle tendon chain wrapping (`wrap_chain*`).
+#[derive(Default)]
+pub(crate) struct WrapChainScratch {
+    poly: Vec<[Real; 2]>,
+    pre: Vec<Real>,
+    keep: Vec<bool>,
+    orient: Vec<i32>,
+    path_elem: Vec<usize>,
+    path_ori: Vec<i32>,
+    funnel_left: Vec<usize>,
+    funnel_right: Vec<usize>,
+    dp: WrapDpScratch,
+}
+
 struct WrapChain<'a> {
     m: usize,
     end: &'a [Real; 4],
     center: &'a [Real],
     radius: &'a [Real],
-    poly: Vec<[Real; 2]>,
-    pre: Vec<Real>,
-    keep: Vec<bool>,
-    orient: Vec<i32>,
+    poly: &'a [[Real; 2]],
+    pre: &'a [Real],
+    keep: &'a [bool],
+    orient: &'a [i32],
     r0: Real,
     o0: i32,
 }
@@ -677,11 +703,16 @@ fn chain_lifted(c: &WrapChain<'_>, k: usize, i: usize, j: usize) -> bool {
 }
 
 /// Linear-time two-chain funnel over touchable circles using local orientations (`chain_funnel`).
-fn chain_funnel(c: &WrapChain<'_>) -> Vec<usize> {
+fn chain_funnel(
+    c: &WrapChain<'_>,
+    elem: &mut Vec<usize>,
+    left: &mut Vec<usize>,
+    right: &mut Vec<usize>,
+) {
     let cap = c.m + 2;
-    let mut elem = vec![0_usize; cap];
-    let mut left = vec![0_usize; cap];
-    let mut right = vec![0_usize; cap];
+    reuse_zero(elem, cap);
+    reuse_zero(left, cap);
+    reuse_zero(right, cap);
     let mut npath = 0_usize;
     let mut nleft = 0_usize;
     let mut nright = 0_usize;
@@ -744,91 +775,103 @@ fn chain_funnel(c: &WrapChain<'_>) -> Vec<usize> {
         npath += 1;
     }
     elem.truncate(npath);
-    elem
 }
 
 /// Shortest-path dynamic program over valid tangent pieces across both orientations per circle (`chain_dp`).
 #[allow(clippy::too_many_lines)]
-fn chain_dp(c: &WrapChain<'_>, all: bool) -> Option<(Vec<usize>, Vec<i32>)> {
+fn chain_dp(
+    c: &WrapChain<'_>,
+    all: bool,
+    dp: &mut WrapDpScratch,
+    out_elem: &mut Vec<usize>,
+    out_ori: &mut Vec<i32>,
+) -> bool {
     let m = c.m;
-    let mut nelem = Vec::with_capacity(2 * m + 2);
-    let mut nori = Vec::with_capacity(2 * m + 2);
-    nelem.push(0);
-    nori.push(c.o0);
+    reuse_cap(&mut dp.nelem, 2 * m + 2);
+    reuse_cap(&mut dp.nori, 2 * m + 2);
+    dp.nelem.push(0);
+    dp.nori.push(c.o0);
     for k in 1..=m {
         if c.keep[k - 1] {
-            nelem.push(k);
-            nori.push(1);
-            nelem.push(k);
-            nori.push(-1);
+            dp.nelem.push(k);
+            dp.nori.push(1);
+            dp.nelem.push(k);
+            dp.nori.push(-1);
         }
     }
-    nelem.push(m + 1);
-    nori.push(0);
-    let n = nelem.len();
+    dp.nelem.push(m + 1);
+    dp.nori.push(0);
+    let n = dp.nelem.len();
 
-    let mut tan_ti: Vec<[Real; 2]> = vec![[0.0; 2]; n * n];
-    let mut tan_tj: Vec<[Real; 2]> = vec![[0.0; 2]; n * n];
-    let mut valid = vec![false; n * n];
-    let mut best = vec![MJ_MAXVAL; n * n];
-    let mut arg: Vec<Option<usize>> = vec![None; n * n];
+    reuse_zero(&mut dp.tan_ti, n * n);
+    reuse_zero(&mut dp.tan_tj, n * n);
+    reuse_fill(&mut dp.valid, n * n, false);
+    reuse_fill(&mut dp.best, n * n, MJ_MAXVAL);
+    reuse_fill(&mut dp.arg, n * n, None);
 
     for a in 0..n {
         for b in 0..n {
             let ab = a * n + b;
-            if nelem[a] < nelem[b] {
+            if dp.nelem[a] < dp.nelem[b] {
                 let mut u: [Real; 2] = [0.0; 2];
                 chain_tangent(
-                    &mut tan_ti[ab],
-                    &mut tan_tj[ab],
+                    &mut dp.tan_ti[ab],
+                    &mut dp.tan_tj[ab],
                     &mut u,
                     c,
-                    nelem[a],
-                    nori[a],
-                    nelem[b],
-                    nori[b],
+                    dp.nelem[a],
+                    dp.nori[a],
+                    dp.nelem[b],
+                    dp.nori[b],
                 );
-                valid[ab] = chain_valid(c, nelem[a], &tan_ti[ab], nelem[b], &tan_tj[ab], all);
+                dp.valid[ab] = chain_valid(
+                    c,
+                    dp.nelem[a],
+                    &dp.tan_ti[ab],
+                    dp.nelem[b],
+                    &dp.tan_tj[ab],
+                    all,
+                );
             }
         }
     }
 
     for b in 1..n {
-        if valid[b] {
-            best[b] = dist2d(&tan_ti[b], &tan_tj[b]);
+        if dp.valid[b] {
+            dp.best[b] = dist2d(&dp.tan_ti[b], &dp.tan_tj[b]);
         }
     }
 
     for a in 1..(n - 1) {
-        let ra = c.radius_of(nelem[a]);
+        let ra = c.radius_of(dp.nelem[a]);
         for b in (a + 1)..n {
             let ab = a * n + b;
-            if !valid[ab] {
+            if !dp.valid[ab] {
                 continue;
             }
-            let len = dist2d(&tan_ti[ab], &tan_tj[ab]);
+            let len = dist2d(&dp.tan_ti[ab], &dp.tan_tj[ab]);
             for h in 0..a {
                 let ha = h * n + a;
-                if nelem[h] >= nelem[a] || best[ha] >= MJ_MAXVAL {
+                if dp.nelem[h] >= dp.nelem[a] || dp.best[ha] >= MJ_MAXVAL {
                     continue;
                 }
                 let alpha = chain_angle(
                     c,
-                    nelem[h],
-                    &tan_ti[ha],
-                    &tan_tj[ha],
-                    nelem[a],
-                    &tan_ti[ab],
-                    &tan_tj[ab],
-                    nelem[b],
+                    dp.nelem[h],
+                    &dp.tan_ti[ha],
+                    &dp.tan_tj[ha],
+                    dp.nelem[a],
+                    &dp.tan_ti[ab],
+                    &dp.tan_tj[ab],
+                    dp.nelem[b],
                 );
-                if i32_to_real(nori[a]) * alpha < -MJ_MINVAL {
+                if i32_to_real(dp.nori[a]) * alpha < -MJ_MINVAL {
                     continue;
                 }
-                let cand = best[ha] + ra * alpha.abs() + len;
-                if cand < best[ab] {
-                    best[ab] = cand;
-                    arg[ab] = Some(h);
+                let cand = dp.best[ha] + ra * alpha.abs() + len;
+                if cand < dp.best[ab] {
+                    dp.best[ab] = cand;
+                    dp.arg[ab] = Some(h);
                 }
             }
         }
@@ -837,30 +880,32 @@ fn chain_dp(c: &WrapChain<'_>, all: bool) -> Option<(Vec<usize>, Vec<i32>)> {
     let mut last: Option<usize> = None;
     let mut bestlen = MJ_MAXVAL;
     for a in 0..(n - 1) {
-        let cost = best[a * n + n - 1];
+        let cost = dp.best[a * n + n - 1];
         if cost < bestlen {
             bestlen = cost;
             last = Some(a);
         }
     }
-    let last_idx = last?;
+    let Some(last_idx) = last else {
+        return false;
+    };
 
-    let mut elem = Vec::with_capacity(m + 2);
-    let mut ori = Vec::with_capacity(m + 2);
-    elem.push(m + 1);
-    ori.push(0);
+    reuse_cap(out_elem, m + 2);
+    reuse_cap(out_ori, m + 2);
+    out_elem.push(m + 1);
+    out_ori.push(0);
     let mut cur_a = Some(last_idx);
     let mut cur_b = n - 1;
     while let Some(a) = cur_a {
-        elem.push(nelem[a]);
-        ori.push(nori[a]);
-        let h = arg[a * n + cur_b];
+        out_elem.push(dp.nelem[a]);
+        out_ori.push(dp.nori[a]);
+        let h = dp.arg[a * n + cur_b];
         cur_b = a;
         cur_a = h;
     }
-    elem.reverse();
-    ori.reverse();
-    Some((elem, ori))
+    out_elem.reverse();
+    out_ori.reverse();
+    true
 }
 
 /// Evaluate tangent points, arc angles, segment unit directions, consistency, and total planar
@@ -959,43 +1004,44 @@ fn wrap_chain_impl(
     o0: i32,
     mut start: Option<&mut [Real; 2]>,
     poly0: Option<&[Real; 2]>,
+    sc: &mut WrapChainScratch,
 ) -> Real {
     let end0 = [end[0], end[1]];
     let end1 = [end[2], end[3]];
-    let mut poly: Vec<[Real; 2]> = vec![[0.0; 2]; m + 2];
-    poly[0] = poly0.copied().unwrap_or(end0);
-    poly[m + 1] = end1;
+    reuse_zero(&mut sc.poly, m + 2);
+    sc.poly[0] = poly0.copied().unwrap_or(end0);
+    sc.poly[m + 1] = end1;
     for k in 0..m {
         let mut dif = [
             side[2 * k] - center[2 * k],
             side[2 * k + 1] - center[2 * k + 1],
         ];
         let _ = normalize(&mut dif);
-        poly[k + 1] = [
+        sc.poly[k + 1] = [
             center[2 * k] + radius[k] * dif[0],
             center[2 * k + 1] + radius[k] * dif[1],
         ];
     }
 
     let stride = m + 2;
-    let mut pre: Vec<Real> = vec![0.0; m * stride];
-    let mut orient = vec![0_i32; m];
+    reuse_zero(&mut sc.pre, m * stride);
+    reuse_zero(&mut sc.orient, m);
     for k in 0..m {
         let ck = [center[2 * k], center[2 * k + 1]];
-        let row = &mut pre[k * stride..(k + 1) * stride];
+        let row = &mut sc.pre[k * stride..(k + 1) * stride];
         row[0] = 0.0;
         for q in 0..=m {
             let delta = if q == 0 && o0 != 0 {
-                sweep_spool(&ck, &poly[0], &poly[1], o0)
+                sweep_spool(&ck, &sc.poly[0], &sc.poly[1], o0)
             } else {
-                sweep(&ck, &poly[q], &poly[q + 1])
+                sweep(&ck, &sc.poly[q], &sc.poly[q + 1])
             };
             row[q + 1] = row[q] + delta;
         }
-        orient[k] = if row[k + 2] - row[k] > 0.0 { 1 } else { -1 };
+        sc.orient[k] = if row[k + 2] - row[k] > 0.0 { 1 } else { -1 };
     }
 
-    let mut keep = vec![false; m];
+    reuse_fill(&mut sc.keep, m, false);
     for k in 0..m {
         let ck = [center[2 * k], center[2 * k + 1]];
         let rk = radius[k];
@@ -1011,7 +1057,7 @@ fn wrap_chain_impl(
                 }
             }
         }
-        keep[k] = touchable;
+        sc.keep[k] = touchable;
     }
 
     let chain = WrapChain {
@@ -1019,17 +1065,25 @@ fn wrap_chain_impl(
         end,
         center,
         radius,
-        poly,
-        pre,
-        keep,
-        orient,
+        poly: &sc.poly,
+        pre: &sc.pre,
+        keep: &sc.keep,
+        orient: &sc.orient,
         r0,
         o0: if r0 > 0.0 { o0 } else { 0 },
     };
 
     // Fast path: O(m) two-chain funnel with local orientations, verified for global consistency.
-    let funnel_elem = chain_funnel(&chain);
-    let funnel_ori: Vec<i32> = funnel_elem.iter().map(|&e| chain.orient_of(e)).collect();
+    chain_funnel(
+        &chain,
+        &mut sc.path_elem,
+        &mut sc.funnel_left,
+        &mut sc.funnel_right,
+    );
+    reuse_cap(&mut sc.path_ori, sc.path_elem.len());
+    for &e in &sc.path_elem {
+        sc.path_ori.push(chain.orient_of(e));
+    }
     let mut consistent = false;
     let len = chain_path(
         pnt,
@@ -1038,8 +1092,8 @@ fn wrap_chain_impl(
         dir,
         &mut consistent,
         &chain,
-        &funnel_elem,
-        &funnel_ori,
+        &sc.path_elem,
+        &sc.path_ori,
         start.as_deref_mut(),
     );
     if consistent {
@@ -1048,7 +1102,7 @@ fn wrap_chain_impl(
 
     // Fallback: shortest valid path through the tangent DAG (all circles first, then in-order subset).
     for all in [true, false] {
-        if let Some((dp_elem, dp_ori)) = chain_dp(&chain, all) {
+        if chain_dp(&chain, all, &mut sc.dp, &mut sc.path_elem, &mut sc.path_ori) {
             return chain_path(
                 pnt,
                 angle,
@@ -1056,23 +1110,26 @@ fn wrap_chain_impl(
                 dir,
                 &mut consistent,
                 &chain,
-                &dp_elem,
-                &dp_ori,
+                &sc.path_elem,
+                &sc.path_ori,
                 start.as_deref_mut(),
             );
         }
     }
 
     // Degenerate fallback (out-of-order geodesic or overlapping circles): visit all touchable circles.
-    let mut all_elem = Vec::with_capacity(m + 2);
-    all_elem.push(0);
+    reuse_cap(&mut sc.path_elem, m + 2);
+    sc.path_elem.push(0);
     for k in 1..=m {
         if chain.keep[k - 1] {
-            all_elem.push(k);
+            sc.path_elem.push(k);
         }
     }
-    all_elem.push(m + 1);
-    let all_ori: Vec<i32> = all_elem.iter().map(|&e| chain.orient_of(e)).collect();
+    sc.path_elem.push(m + 1);
+    reuse_cap(&mut sc.path_ori, sc.path_elem.len());
+    for &e in &sc.path_elem {
+        sc.path_ori.push(chain.orient_of(e));
+    }
     chain_path(
         pnt,
         angle,
@@ -1080,9 +1137,64 @@ fn wrap_chain_impl(
         dir,
         &mut consistent,
         &chain,
-        &all_elem,
-        &all_ori,
+        &sc.path_elem,
+        &sc.path_ori,
         start,
+    )
+}
+
+/// Zero-allocation scratch variant of [`wrap_chain`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wrap_chain_with_scratch(
+    pnt: &mut [Real],
+    angle: &mut [Real],
+    active: &mut [bool],
+    dir: &mut [Real],
+    end: &[Real; 4],
+    m: usize,
+    center: &[Real],
+    radius: &[Real],
+    side: &[Real],
+    sc: &mut WrapChainScratch,
+) -> Real {
+    wrap_chain_impl(
+        pnt, angle, active, dir, end, m, center, radius, side, 0.0, 0, None, None, sc,
+    )
+}
+
+/// Zero-allocation scratch variant of [`wrap_chain_circle`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wrap_chain_circle_with_scratch(
+    pnt: &mut [Real],
+    angle: &mut [Real],
+    active: &mut [bool],
+    dir: &mut [Real],
+    start: Option<&mut [Real; 2]>,
+    end: &[Real; 4],
+    center0: &[Real; 2],
+    r0: Real,
+    o0: i32,
+    m: usize,
+    center: &[Real],
+    radius: &[Real],
+    side: &[Real],
+    sc: &mut WrapChainScratch,
+) -> Real {
+    wrap_chain_impl(
+        pnt,
+        angle,
+        active,
+        dir,
+        end,
+        m,
+        center,
+        radius,
+        side,
+        r0,
+        o0,
+        start,
+        Some(center0),
+        sc,
     )
 }
 
@@ -1104,8 +1216,9 @@ pub fn wrap_chain(
     radius: &[Real],
     side: &[Real],
 ) -> Real {
+    let mut sc = WrapChainScratch::default();
     wrap_chain_impl(
-        pnt, angle, active, dir, end, m, center, radius, side, 0.0, 0, None, None,
+        pnt, angle, active, dir, end, m, center, radius, side, 0.0, 0, None, None, &mut sc,
     )
 }
 
@@ -1132,6 +1245,7 @@ pub fn wrap_chain_circle(
     radius: &[Real],
     side: &[Real],
 ) -> Real {
+    let mut sc = WrapChainScratch::default();
     wrap_chain_impl(
         pnt,
         angle,
@@ -1146,5 +1260,6 @@ pub fn wrap_chain_circle(
         o0,
         start,
         Some(center0),
+        &mut sc,
     )
 }

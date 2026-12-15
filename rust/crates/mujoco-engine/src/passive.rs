@@ -16,28 +16,73 @@ use mujoco_types::{
 };
 
 use crate::core_util::{
-    MJ_MAX_FLEX_INTERP_W, MJ_ROD_HINGE_SIZE, MJ_SHELL_BEND_SIZE, actuator_damping,
+    JacSumScratch, MJ_MAX_FLEX_INTERP_W, MJ_ROD_HINGE_SIZE, MJ_SHELL_BEND_SIZE, actuator_damping,
     contact_body_weight, flex_body_simple, flex_cage_edge_num, flex_cage_elem_num, flex_dphi,
-    flex_gather, flex_gather_state, flex_has_stiffness, flex_node_gather, flex_node_scatter,
-    flex_phi, flex_scatter, geom_semi_axes, is_sparse, is_zero, jac_dif_pair, jac_sum,
-    model_disabled, model_enabled, object_velocity, poly_force, poly_potential,
-    read_fluid_geom_interaction, rod_chain_twist_jnt, rod_clamped_ends, rod_has_twist,
-    tendon_spring_damper, wrap_angle,
+    flex_gather_state, flex_gather_with_scratch, flex_has_stiffness, flex_node_gather,
+    flex_node_scatter, flex_phi, flex_scatter_with_scratch, geom_semi_axes, is_sparse, is_zero,
+    jac_dif_pair, jac_sum_with_scratch, model_disabled, model_enabled, object_velocity, poly_force,
+    poly_potential, read_fluid_geom_interaction, rod_chain_twist_jnt, rod_clamped_ends,
+    rod_has_twist, tendon_spring_damper, wrap_angle,
 };
 use crate::flex_util::{
-    dihedral_angle_grad, flex_cage_edge_len0, flex_cage_topo_model, flex_hessian, flex_hessian_mul,
-    rod_chain_into_qfrc_spring, rod_contact_jac, rod_energy, rod_hinge, rod_hinge_vert,
-    rod_hinge_weights, rod_pair, rod_pair_prm, rod_pair_weights, rod_single_kb0, snh_cubic,
-    snh_volume, stretch_edge_vectors, stretch_force, stretch_tension3, stretch_tension6,
+    FlexCageTopoScratch, RodScratch, dihedral_angle_grad, flex_cage_edge_len0,
+    flex_cage_topo_model_into, flex_hessian, flex_hessian_mul,
+    rod_chain_into_qfrc_spring_with_scratch, rod_chain_with_scratch, rod_contact_jac,
+    rod_energy_with_scratch, rod_hinge, rod_hinge_vert, rod_hinge_weights, rod_pair, rod_pair_prm,
+    rod_pair_weights, rod_single_kb0, snh_cubic, snh_volume, stretch_edge_vectors, stretch_force,
+    stretch_tension3, stretch_tension6,
 };
 use crate::math::{
     add, add_scl3, add_to, add_to_scl, dot, dot3, mju_max, mju_min, mul_mat_mat, mul_mat_t_vec3,
     mul_mat_vec, mul_mat_vec3, norm3, normalize4, scl, scl_in_place, scl3, sub_from3, sub3, zero,
     zero_ind,
 };
+use crate::scratch::{SLOT_PASSIVE, reuse_fill, reuse_zero, with_slot};
 use crate::sleep::{sleep_state_or_awake, tendon_sleep_state};
 use crate::spatial::{cross, mat_2_rot, neg_quat, rot_vec_quat, sub_quat, transform_spatial};
 use crate::support::{apply_ft, mul_m};
+
+#[derive(Default)]
+struct PassiveScratch {
+    xpos_g: Vec<Real>,
+    vel_g: Vec<Real>,
+    frc_g: Vec<Real>,
+    dmp_g: Vec<Real>,
+    xpos_e: Vec<Real>,
+    vel_e: Vec<Real>,
+    xpos0_e: Vec<Real>,
+    displ_e: Vec<Real>,
+    frc_e: Vec<Real>,
+    dmp_e: Vec<Real>,
+    gindices: Vec<usize>,
+    cage_topo: FlexCageTopoScratch,
+    cage_xpos: Vec<Real>,
+    cage_deformed: Vec<Real>,
+    cage_vel: Vec<Real>,
+    cage_ref: Vec<Real>,
+    vvel: Vec<Real>,
+    frc: Vec<Real>,
+    dmp: Vec<Real>,
+    dtheta: Vec<Real>,
+    dtheta_dot: Vec<Real>,
+    tau_spring: Vec<Real>,
+    tau_damp: Vec<Real>,
+    grads: Vec<[[Real; 3]; 4]>,
+    valid: Vec<bool>,
+    wd_chain: Vec<Real>,
+    edge_dsq: Vec<Real>,
+    edge_damp: Vec<Real>,
+    node_buf: Vec<Real>,
+    rod: RodScratch,
+    adh_jac: Vec<Real>,
+    adh_jacdif: Vec<Real>,
+    adh_jac1p: Vec<Real>,
+    adh_jac2p: Vec<Real>,
+    adh_qfrc: Vec<Real>,
+    adh_chain: Vec<i32>,
+    jac_sum: JacSumScratch,
+    energy_vec: Vec<Real>,
+}
 
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -249,6 +294,7 @@ fn flex_passive_interp(
     f: usize,
     enbl_spring: bool,
     mut enbl_damper: bool,
+    sc: &mut PassiveScratch,
 ) {
     if model.flex_edgeequality[f] == 3 || !flex_has_stiffness(model, f) {
         return;
@@ -275,29 +321,33 @@ fn flex_passive_interp(
     let npe = (order_u + 1) * (order_u + 1) * (order_u + 1);
     let nelem_fe = cx * cy * cz;
 
-    let mut xpos_g = vec![0.0 as Real; 3 * nodenum];
-    let mut vel_g = vec![0.0 as Real; 3 * nodenum];
-    let mut frc_g = vec![0.0 as Real; 3 * nodenum];
-    let mut dmp_g = vec![0.0 as Real; 3 * nodenum];
+    reuse_zero(&mut sc.xpos_g, 3 * nodenum);
+    reuse_zero(&mut sc.vel_g, 3 * nodenum);
+    reuse_zero(&mut sc.frc_g, 3 * nodenum);
+    reuse_zero(&mut sc.dmp_g, 3 * nodenum);
 
     flex_gather_state(
         model,
         data,
         f,
-        &mut xpos_g,
-        if enbl_damper { Some(&mut vel_g) } else { None },
+        &mut sc.xpos_g,
+        if enbl_damper {
+            Some(&mut sc.vel_g)
+        } else {
+            None
+        },
     );
 
     let xpos0 = &model.flex_node0[3 * nadr..3 * (nadr + nodenum)];
     let bodyid = &model.flex_nodebodyid[nadr..nadr + nodenum];
 
-    let mut xpos_e = vec![0.0 as Real; 3 * npe];
-    let mut vel_e = vec![0.0 as Real; 3 * npe];
-    let mut xpos0_e = vec![0.0 as Real; 3 * npe];
-    let mut displ_e = vec![0.0 as Real; 3 * npe];
-    let mut frc_e = vec![0.0 as Real; 3 * npe];
-    let mut dmp_e = vec![0.0 as Real; 3 * npe];
-    let mut gindices = vec![0_usize; npe];
+    reuse_zero(&mut sc.xpos_e, 3 * npe);
+    reuse_zero(&mut sc.vel_e, 3 * npe);
+    reuse_zero(&mut sc.xpos0_e, 3 * npe);
+    reuse_zero(&mut sc.displ_e, 3 * npe);
+    reuse_zero(&mut sc.frc_e, 3 * npe);
+    reuse_zero(&mut sc.dmp_e, 3 * npe);
+    reuse_zero(&mut sc.gindices, npe);
 
     let elem_stride = 9 * npe * npe;
     for fe in 0..nelem_fe {
@@ -316,67 +366,77 @@ fn flex_passive_interp(
             ci,
             cj,
             ck,
-            &xpos_g,
-            if enbl_damper { Some(&vel_g) } else { None },
+            &sc.xpos_g,
+            if enbl_damper { Some(&sc.vel_g) } else { None },
             xpos0,
-            &mut xpos_e,
-            if enbl_damper { Some(&mut vel_e) } else { None },
-            &mut xpos0_e,
-            &mut gindices,
+            &mut sc.xpos_e,
+            if enbl_damper {
+                Some(&mut sc.vel_e)
+            } else {
+                None
+            },
+            &mut sc.xpos0_e,
+            &mut sc.gindices,
         );
 
         if enbl_spring {
             for n in 0..npe {
-                let v = slice3(&xpos_e, 3 * n);
+                let v = slice3(&sc.xpos_e, 3 * n);
                 let rot = rot_vec_quat(&v, &quat);
-                xpos_e[3 * n..3 * n + 3].copy_from_slice(&rot);
+                sc.xpos_e[3 * n..3 * n + 3].copy_from_slice(&rot);
             }
         }
         if enbl_damper {
             for n in 0..npe {
-                let v = slice3(&vel_e, 3 * n);
+                let v = slice3(&sc.vel_e, 3 * n);
                 let rot = rot_vec_quat(&v, &quat);
-                vel_e[3 * n..3 * n + 3].copy_from_slice(&rot);
+                sc.vel_e[3 * n..3 * n + 3].copy_from_slice(&rot);
             }
         }
 
         for n in 0..npe {
-            let disp = add_scl3(&slice3(&xpos_e, 3 * n), &slice3(&xpos0_e, 3 * n), -1.0);
-            displ_e[3 * n..3 * n + 3].copy_from_slice(&disp);
+            let disp = add_scl3(
+                &slice3(&sc.xpos_e, 3 * n),
+                &slice3(&sc.xpos0_e, 3 * n),
+                -1.0,
+            );
+            sc.displ_e[3 * n..3 * n + 3].copy_from_slice(&disp);
         }
 
         if let Ok(padr) = usize::try_from(model.flex_plasticadr[f]) {
             let sp = &data.plastic[padr + 6 * fe..padr + 6 * fe + 6];
-            let base0 = slice3(&xpos0_e, 0);
+            let base0 = slice3(&sc.xpos0_e, 0);
             for n in 0..npe {
-                let dx0 = sub3(&slice3(&xpos0_e, 3 * n), &base0);
-                displ_e[3 * n] -= sp[0] * dx0[0] + sp[3] * dx0[1] / 2.0 + sp[4] * dx0[2] / 2.0;
-                displ_e[3 * n + 1] -= sp[3] * dx0[0] / 2.0 + sp[1] * dx0[1] + sp[5] * dx0[2] / 2.0;
-                displ_e[3 * n + 2] -= sp[4] * dx0[0] / 2.0 + sp[5] * dx0[1] / 2.0 + sp[2] * dx0[2];
+                let dx0 = sub3(&slice3(&sc.xpos0_e, 3 * n), &base0);
+                sc.displ_e[3 * n] -= sp[0] * dx0[0] + sp[3] * dx0[1] / 2.0 + sp[4] * dx0[2] / 2.0;
+                sc.displ_e[3 * n + 1] -=
+                    sp[3] * dx0[0] / 2.0 + sp[1] * dx0[1] + sp[5] * dx0[2] / 2.0;
+                sc.displ_e[3 * n + 2] -=
+                    sp[4] * dx0[0] / 2.0 + sp[5] * dx0[1] / 2.0 + sp[2] * dx0[2];
             }
         }
 
         if enbl_spring {
-            mul_mat_vec(&mut frc_e, k_elem, &displ_e, 3 * npe, 3 * npe);
+            mul_mat_vec(&mut sc.frc_e, k_elem, &sc.displ_e, 3 * npe, 3 * npe);
         }
         if enbl_damper {
-            mul_mat_vec(&mut dmp_e, k_elem, &vel_e, 3 * npe, 3 * npe);
+            mul_mat_vec(&mut sc.dmp_e, k_elem, &sc.vel_e, 3 * npe, 3 * npe);
         }
 
         quat = neg_quat(&quat);
         for n in 0..npe {
-            let gidx = gindices[n];
+            let gidx = sc.gindices[n];
             if enbl_spring {
-                let qfrc = rot_vec_quat(&slice3(&frc_e, 3 * n), &quat);
-                frc_g[3 * gidx] += qfrc[0];
-                frc_g[3 * gidx + 1] += qfrc[1];
-                frc_g[3 * gidx + 2] += qfrc[2];
+                let qfrc = rot_vec_quat(&slice3(&sc.frc_e, 3 * n), &quat);
+                sc.frc_g[3 * gidx] += qfrc[0];
+                sc.frc_g[3 * gidx + 1] += qfrc[1];
+                sc.frc_g[3 * gidx + 2] += qfrc[2];
             }
             if enbl_damper {
-                let qdmp = rot_vec_quat(&slice3(&dmp_e, 3 * n), &quat);
-                dmp_g[3 * gidx] += qdmp[0];
-                dmp_g[3 * gidx + 1] += qdmp[1];
-                dmp_g[3 * gidx + 2] += qdmp[2];
+                let qdmp = rot_vec_quat(&slice3(&sc.dmp_e, 3 * n), &quat);
+                sc.dmp_g[3 * gidx] += qdmp[0];
+                sc.dmp_g[3 * gidx + 1] += qdmp[1];
+                sc.dmp_g[3 * gidx + 2] += qdmp[2];
             }
         }
     }
@@ -386,8 +446,8 @@ fn flex_passive_interp(
     let mut qfrc_damper = core::mem::take(&mut data.qfrc_damper);
 
     for i in 0..nodenum {
-        let d_scaled = scl3(&slice3(&dmp_g, 3 * i), damp_coef);
-        dmp_g[3 * i..3 * i + 3].copy_from_slice(&d_scaled);
+        let d_scaled = scl3(&slice3(&sc.dmp_g, 3 * i), damp_coef);
+        sc.dmp_g[3 * i..3 * i + 3].copy_from_slice(&d_scaled);
 
         let bid = idx(bodyid[i]);
         let nidx = i + nadr;
@@ -402,25 +462,25 @@ fn flex_passive_interp(
             let xmat = slice9(&data.xmat, 9 * bid);
             let dadr = idx(model.body_dofadr[bid]);
             if enbl_spring {
-                let qfrc_loc = mul_mat_t_vec3(&xmat, &slice3(&frc_g, 3 * i));
+                let qfrc_loc = mul_mat_t_vec3(&xmat, &slice3(&sc.frc_g, 3 * i));
                 qfrc_spring[dadr] += qfrc_loc[0];
                 qfrc_spring[dadr + 1] += qfrc_loc[1];
                 qfrc_spring[dadr + 2] += qfrc_loc[2];
             }
             if enbl_damper {
-                let qdmp_loc = mul_mat_t_vec3(&xmat, &slice3(&dmp_g, 3 * i));
+                let qdmp_loc = mul_mat_t_vec3(&xmat, &slice3(&sc.dmp_g, 3 * i));
                 qfrc_damper[dadr] += qdmp_loc[0];
                 qfrc_damper[dadr + 1] += qdmp_loc[1];
                 qfrc_damper[dadr + 2] += qdmp_loc[2];
             }
         } else {
-            let pt = slice3(&xpos_g, 3 * i);
+            let pt = slice3(&sc.xpos_g, 3 * i);
             if enbl_spring {
-                let f_vec = slice3(&frc_g, 3 * i);
+                let f_vec = slice3(&sc.frc_g, 3 * i);
                 let _ = apply_ft(model, data, Some(&f_vec), None, &pt, bid, &mut qfrc_spring);
             }
             if enbl_damper {
-                let d_vec = slice3(&dmp_g, 3 * i);
+                let d_vec = slice3(&sc.dmp_g, 3 * i);
                 let _ = apply_ft(model, data, Some(&d_vec), None, &pt, bid, &mut qfrc_damper);
             }
         }
@@ -437,6 +497,7 @@ fn flex_passive_bend(
     f: usize,
     enbl_spring: bool,
     mut enbl_damper: bool,
+    sc: &mut PassiveScratch,
 ) {
     let is_cage = model.flex_interp[f] < 0;
     if !is_cage && model.flex_dim[f] != 2 {
@@ -486,10 +547,13 @@ fn flex_passive_bend(
         None
     };
 
-    let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
-
-    let (fedge, fflap, eedges): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo {
-        (&topo.edge, &topo.edgeflap, &topo.elemedge)
+    let (fedge, fflap, eedges): (&[i32], &[i32], &[i32]) = if is_cage {
+        flex_cage_topo_model_into(model, f, true, &mut sc.cage_topo);
+        (
+            &sc.cage_topo.topo.edge,
+            &sc.cage_topo.topo.edgeflap,
+            &sc.cage_topo.topo.elemedge,
+        )
     } else {
         let edge_adr = idx(model.flex_edgeadr[f]);
         let elemedge_adr = idx(model.flex_elemedgeadr[f]);
@@ -500,60 +564,36 @@ fn flex_passive_bend(
         )
     };
 
-    let mut cage_xpos = Vec::new();
     let xpos: &[Real] = if is_cage {
-        cage_xpos.resize(3 * vertnum, 0.0);
-        flex_gather_state(model, data, f, &mut cage_xpos, None);
-        &cage_xpos
+        reuse_zero(&mut sc.cage_xpos, 3 * vertnum);
+        flex_gather_state(model, data, f, &mut sc.cage_xpos, None);
+        &sc.cage_xpos
     } else {
         let vadr = idx(model.flex_vertadr[f]);
         &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)]
     };
 
-    let mut vvel = if enbl_damper {
-        let mut buf = vec![0.0 as Real; 3 * vertnum];
+    if enbl_damper {
+        reuse_zero(&mut sc.vvel, 3 * vertnum);
         if is_cage {
-            flex_node_gather(model, data, f, &mut buf, &data.qvel);
+            flex_node_gather(model, data, f, &mut sc.vvel, &data.qvel);
         } else {
-            flex_gather(model, data, f, &mut buf, &data.qvel);
+            flex_gather_with_scratch(model, data, f, &mut sc.vvel, &data.qvel, &mut sc.node_buf);
         }
-        buf
-    } else {
-        Vec::new()
-    };
+    }
 
-    let mut spring = if enbl_spring {
-        vec![0.0 as Real; 3 * vertnum]
-    } else {
-        Vec::new()
-    };
-    let mut damper = if enbl_damper {
-        vec![0.0 as Real; 3 * vertnum]
-    } else {
-        Vec::new()
-    };
-    let mut dtheta = if enbl_spring {
-        vec![0.0 as Real; edgenum]
-    } else {
-        Vec::new()
-    };
-    let mut dtheta_dot = if enbl_damper {
-        vec![0.0 as Real; edgenum]
-    } else {
-        Vec::new()
-    };
-    let mut tau_spring = if enbl_spring {
-        vec![0.0 as Real; edgenum]
-    } else {
-        Vec::new()
-    };
-    let mut tau_damp = if enbl_damper {
-        vec![0.0 as Real; edgenum]
-    } else {
-        Vec::new()
-    };
-    let mut grads = vec![[[0.0 as Real; 3]; 4]; edgenum];
-    let mut valid = vec![false; edgenum];
+    if enbl_spring {
+        reuse_zero(&mut sc.frc, 3 * vertnum);
+        reuse_zero(&mut sc.dtheta, edgenum);
+        reuse_zero(&mut sc.tau_spring, edgenum);
+    }
+    if enbl_damper {
+        reuse_zero(&mut sc.dmp, 3 * vertnum);
+        reuse_zero(&mut sc.dtheta_dot, edgenum);
+        reuse_zero(&mut sc.tau_damp, edgenum);
+    }
+    reuse_fill(&mut sc.grads, edgenum, [[0.0 as Real; 3]; 4]);
+    reuse_fill(&mut sc.valid, edgenum, false);
 
     // Pass 1: dihedral angles, angle rates, and vertex gradients per interior edge.
     for e in 0..edgenum {
@@ -576,21 +616,20 @@ fn flex_passive_bend(
         ) else {
             continue;
         };
-        valid[e] = true;
-        grads[e] = grad;
+        sc.valid[e] = true;
+        sc.grads[e] = grad;
         if enbl_spring {
             let ref_angle = b[e] + bend_plastic_adr.map_or(0.0, |padr| data.plastic[padr + e]);
-            dtheta[e] = wrap_angle(theta - ref_angle);
+            sc.dtheta[e] = wrap_angle(theta - ref_angle);
         }
         if enbl_damper {
             let mut rate: Real = 0.0;
             for i in 0..4 {
-                rate += dot3(&grad[i], &slice3(&vvel, 3 * v[i]));
+                rate += dot3(&grad[i], &slice3(&sc.vvel, 3 * v[i]));
             }
-            dtheta_dot[e] = rate;
+            sc.dtheta_dot[e] = rate;
         }
     }
-    vvel.clear();
 
     // Pass 2: accumulate edge torques tau_e += (M_T * q_T)_k per triangle.
     for t in 0..elemnum {
@@ -599,22 +638,22 @@ fn flex_passive_bend(
         let e1 = idx(eedges[3 * t + 1]);
         let e2 = idx(eedges[3 * t + 2]);
         if enbl_spring {
-            let (q0, q1, q2) = (dtheta[e0], dtheta[e1], dtheta[e2]);
-            tau_spring[e0] += mt[0] * q0 + mt[1] * q1 + mt[2] * q2;
-            tau_spring[e1] += mt[1] * q0 + mt[3] * q1 + mt[4] * q2;
-            tau_spring[e2] += mt[2] * q0 + mt[4] * q1 + mt[5] * q2;
+            let (q0, q1, q2) = (sc.dtheta[e0], sc.dtheta[e1], sc.dtheta[e2]);
+            sc.tau_spring[e0] += mt[0] * q0 + mt[1] * q1 + mt[2] * q2;
+            sc.tau_spring[e1] += mt[1] * q0 + mt[3] * q1 + mt[4] * q2;
+            sc.tau_spring[e2] += mt[2] * q0 + mt[4] * q1 + mt[5] * q2;
         }
         if enbl_damper {
-            let (r0, r1, r2) = (dtheta_dot[e0], dtheta_dot[e1], dtheta_dot[e2]);
-            tau_damp[e0] += mt[0] * r0 + mt[1] * r1 + mt[2] * r2;
-            tau_damp[e1] += mt[1] * r0 + mt[3] * r1 + mt[4] * r2;
-            tau_damp[e2] += mt[2] * r0 + mt[4] * r1 + mt[5] * r2;
+            let (r0, r1, r2) = (sc.dtheta_dot[e0], sc.dtheta_dot[e1], sc.dtheta_dot[e2]);
+            sc.tau_damp[e0] += mt[0] * r0 + mt[1] * r1 + mt[2] * r2;
+            sc.tau_damp[e1] += mt[1] * r0 + mt[3] * r1 + mt[4] * r2;
+            sc.tau_damp[e2] += mt[2] * r0 + mt[4] * r1 + mt[5] * r2;
         }
     }
 
     // Pass 3: scatter edge torques to the 4 flap vertices.
     for e in 0..edgenum {
-        if !valid[e] {
+        if !sc.valid[e] {
             continue;
         }
         let v = [
@@ -623,21 +662,21 @@ fn flex_passive_bend(
             idx(fflap[2 * e]),
             idx(fflap[2 * e + 1]),
         ];
-        let g = &grads[e];
-        if enbl_spring && tau_spring[e] != 0.0 {
-            let ts = tau_spring[e];
+        let g = &sc.grads[e];
+        if enbl_spring && sc.tau_spring[e] != 0.0 {
+            let ts = sc.tau_spring[e];
             for i in 0..4 {
-                spring[3 * v[i]] += g[i][0] * ts;
-                spring[3 * v[i] + 1] += g[i][1] * ts;
-                spring[3 * v[i] + 2] += g[i][2] * ts;
+                sc.frc[3 * v[i]] += g[i][0] * ts;
+                sc.frc[3 * v[i] + 1] += g[i][1] * ts;
+                sc.frc[3 * v[i] + 2] += g[i][2] * ts;
             }
         }
-        if enbl_damper && tau_damp[e] != 0.0 {
-            let td = tau_damp[e];
+        if enbl_damper && sc.tau_damp[e] != 0.0 {
+            let td = sc.tau_damp[e];
             for i in 0..4 {
-                damper[3 * v[i]] += g[i][0] * td;
-                damper[3 * v[i] + 1] += g[i][1] * td;
-                damper[3 * v[i] + 2] += g[i][2] * td;
+                sc.dmp[3 * v[i]] += g[i][0] * td;
+                sc.dmp[3 * v[i] + 1] += g[i][1] * td;
+                sc.dmp[3 * v[i] + 2] += g[i][2] * td;
             }
         }
     }
@@ -645,18 +684,34 @@ fn flex_passive_bend(
     if enbl_spring {
         let mut qfrc_spring = core::mem::take(&mut data.qfrc_spring);
         if is_cage {
-            flex_node_scatter(model, data, f, &mut qfrc_spring, &spring, -1.0);
+            flex_node_scatter(model, data, f, &mut qfrc_spring, &sc.frc, -1.0);
         } else {
-            flex_scatter(model, data, f, &mut qfrc_spring, &spring, -1.0);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_spring,
+                &sc.frc,
+                -1.0,
+                &mut sc.node_buf,
+            );
         }
         data.qfrc_spring = qfrc_spring;
     }
     if enbl_damper {
         let mut qfrc_damper = core::mem::take(&mut data.qfrc_damper);
         if is_cage {
-            flex_node_scatter(model, data, f, &mut qfrc_damper, &damper, -damp);
+            flex_node_scatter(model, data, f, &mut qfrc_damper, &sc.dmp, -damp);
         } else {
-            flex_scatter(model, data, f, &mut qfrc_damper, &damper, -damp);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_damper,
+                &sc.dmp,
+                -damp,
+                &mut sc.node_buf,
+            );
         }
         data.qfrc_damper = qfrc_damper;
     }
@@ -669,6 +724,7 @@ fn flex_passive_bend_1d(
     f: usize,
     enbl_spring: bool,
     mut enbl_damper: bool,
+    sc: &mut PassiveScratch,
 ) {
     let Ok(bendingadr) = usize::try_from(model.flex_bendingadr[f]) else {
         return;
@@ -690,52 +746,47 @@ fn flex_passive_bend_1d(
     let vertnum = idx(model.flex_vertnum[f]);
     let vadr = idx(model.flex_vertadr[f]);
 
-    let vvel = if enbl_damper {
-        let mut buf = vec![0.0 as Real; 3 * vertnum];
-        flex_gather(model, data, f, &mut buf, &data.qvel);
-        buf
-    } else {
-        Vec::new()
-    };
-    let mut frc = vec![0.0 as Real; 3 * vertnum];
-    let mut dmp = vec![0.0 as Real; 3 * vertnum];
-    let mut wd_chain = if enbl_damper {
-        vec![0.0 as Real; 9 * nhinge]
-    } else {
-        Vec::new()
-    };
+    if enbl_damper {
+        reuse_zero(&mut sc.vvel, 3 * vertnum);
+        flex_gather_with_scratch(model, data, f, &mut sc.vvel, &data.qvel, &mut sc.node_buf);
+    }
+    reuse_zero(&mut sc.frc, 3 * vertnum);
+    reuse_zero(&mut sc.dmp, 3 * vertnum);
+    if enbl_damper {
+        reuse_zero(&mut sc.wd_chain, 9 * nhinge);
+    }
 
     let handled_chain = if enbl_spring {
-        rod_chain_into_qfrc_spring(
+        rod_chain_into_qfrc_spring_with_scratch(
             model,
             data,
             f,
-            &mut frc,
+            &mut sc.frc,
             if enbl_damper {
-                Some(&mut wd_chain)
+                Some(&mut sc.wd_chain)
             } else {
                 None
             },
+            &mut sc.rod,
         )
     } else {
-        let nv = mjsize_usize(model.nv);
-        let saved_qfrc_spring = core::mem::replace(&mut data.qfrc_spring, vec![0.0 as Real; nv]);
-        let saved_efm_active = data.efm_active;
-        data.efm_active = 0;
-        let res = rod_chain_into_qfrc_spring(
+        rod_chain_with_scratch(
             model,
             data,
             f,
-            &mut frc,
+            None,
+            Some(&mut sc.frc),
+            None,
+            None,
             if enbl_damper {
-                Some(&mut wd_chain)
+                Some(&mut sc.wd_chain)
             } else {
                 None
             },
-        );
-        data.qfrc_spring = saved_qfrc_spring;
-        data.efm_active = saved_efm_active;
-        res
+            None,
+            None,
+            &mut sc.rod.work,
+        )
     };
 
     if handled_chain {
@@ -769,14 +820,14 @@ fn flex_passive_bend_1d(
                 let mut udot = [0.0 as Real; 3];
                 for r in 0..3 {
                     for i in 0..3 {
-                        udot[r] += dot3(&slice3(&jac, 9 * r + 3 * i), &slice3(&vvel, 3 * v[i]));
+                        udot[r] += dot3(&slice3(&jac, 9 * r + 3 * i), &slice3(&sc.vvel, 3 * v[i]));
                     }
                 }
-                let wd = mul_mat_vec3(&slice9(&wd_chain, 9 * h), &udot);
+                let wd = mul_mat_vec3(&slice9(&sc.wd_chain, 9 * h), &udot);
                 for i in 0..3 {
                     for c in 0..3 {
                         for r in 0..3 {
-                            dmp[3 * v[i] + c] -= jac[9 * r + 3 * i + c] * wd[r];
+                            sc.dmp[3 * v[i] + c] -= jac[9 * r + 3 * i + c] * wd[r];
                         }
                     }
                 }
@@ -807,8 +858,8 @@ fn flex_passive_bend_1d(
                             0.0
                         };
 
-                        let dv0 = sub3(&slice3(&vvel, 3 * v[1]), &slice3(&vvel, 3 * v[0]));
-                        let dv1 = sub3(&slice3(&vvel, 3 * v[2]), &slice3(&vvel, 3 * v[1]));
+                        let dv0 = sub3(&slice3(&sc.vvel, 3 * v[1]), &slice3(&sc.vvel, 3 * v[0]));
+                        let dv1 = sub3(&slice3(&sc.vvel, 3 * v[2]), &slice3(&sc.vvel, 3 * v[1]));
                         let gamma_dot =
                             (w1 - w0) + dot3(&kb, &dv0) / (2.0 * l0) + dot3(&kb, &dv1) / (2.0 * l1);
                         let tau_unscaled = 2.0 * kt * gamma_dot;
@@ -843,15 +894,15 @@ fn flex_passive_bend_1d(
                         let s0 = tau_unscaled / (2.0 * l0);
                         let s1 = -tau_unscaled / (2.0 * l0) + tau_unscaled / (2.0 * l1);
                         let s2 = -tau_unscaled / (2.0 * l1);
-                        dmp[3 * v[0]] += kb[0] * s0;
-                        dmp[3 * v[0] + 1] += kb[1] * s0;
-                        dmp[3 * v[0] + 2] += kb[2] * s0;
-                        dmp[3 * v[1]] += kb[0] * s1;
-                        dmp[3 * v[1] + 1] += kb[1] * s1;
-                        dmp[3 * v[1] + 2] += kb[2] * s1;
-                        dmp[3 * v[2]] += kb[0] * s2;
-                        dmp[3 * v[2] + 1] += kb[1] * s2;
-                        dmp[3 * v[2] + 2] += kb[2] * s2;
+                        sc.dmp[3 * v[0]] += kb[0] * s0;
+                        sc.dmp[3 * v[0] + 1] += kb[1] * s0;
+                        sc.dmp[3 * v[0] + 2] += kb[2] * s0;
+                        sc.dmp[3 * v[1]] += kb[0] * s1;
+                        sc.dmp[3 * v[1] + 1] += kb[1] * s1;
+                        sc.dmp[3 * v[1] + 2] += kb[2] * s1;
+                        sc.dmp[3 * v[2]] += kb[0] * s2;
+                        sc.dmp[3 * v[2] + 1] += kb[1] * s2;
+                        sc.dmp[3 * v[2] + 2] += kb[2] * s2;
                     }
                 }
             }
@@ -859,12 +910,28 @@ fn flex_passive_bend_1d(
 
         if enbl_spring {
             let mut qfrc_spring = core::mem::take(&mut data.qfrc_spring);
-            flex_scatter(model, data, f, &mut qfrc_spring, &frc, 1.0);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_spring,
+                &sc.frc,
+                1.0,
+                &mut sc.node_buf,
+            );
             data.qfrc_spring = qfrc_spring;
         }
         if enbl_damper {
             let mut qfrc_damper = core::mem::take(&mut data.qfrc_damper);
-            flex_scatter(model, data, f, &mut qfrc_damper, &dmp, damp);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_damper,
+                &sc.dmp,
+                damp,
+                &mut sc.node_buf,
+            );
             data.qfrc_damper = qfrc_damper;
         }
         return;
@@ -946,7 +1013,7 @@ fn flex_passive_bend_1d(
                 for i in 0..nvrt {
                     udot[r] += dot3(
                         &slice3(&jac48, 3 * nvrt * r + 3 * i),
-                        &slice3(&vvel, 3 * v[i]),
+                        &slice3(&sc.vvel, 3 * v[i]),
                     );
                 }
             }
@@ -963,8 +1030,8 @@ fn flex_passive_bend_1d(
             for c in 0..3 {
                 for r in 0..nvrt {
                     let j_val = jac48[3 * nvrt * r + 3 * i + c];
-                    frc[3 * v[i] + c] -= j_val * w[r];
-                    dmp[3 * v[i] + c] -= j_val * wd[r];
+                    sc.frc[3 * v[i] + c] -= j_val * w[r];
+                    sc.dmp[3 * v[i] + c] -= j_val * wd[r];
                 }
             }
         }
@@ -972,12 +1039,28 @@ fn flex_passive_bend_1d(
 
     if enbl_spring {
         let mut qfrc_spring = core::mem::take(&mut data.qfrc_spring);
-        flex_scatter(model, data, f, &mut qfrc_spring, &frc, 1.0);
+        flex_scatter_with_scratch(
+            model,
+            data,
+            f,
+            &mut qfrc_spring,
+            &sc.frc,
+            1.0,
+            &mut sc.node_buf,
+        );
         data.qfrc_spring = qfrc_spring;
     }
     if enbl_damper {
         let mut qfrc_damper = core::mem::take(&mut data.qfrc_damper);
-        flex_scatter(model, data, f, &mut qfrc_damper, &dmp, damp);
+        flex_scatter_with_scratch(
+            model,
+            data,
+            f,
+            &mut qfrc_damper,
+            &sc.dmp,
+            damp,
+            &mut sc.node_buf,
+        );
         data.qfrc_damper = qfrc_damper;
     }
 }
@@ -989,6 +1072,7 @@ fn flex_passive_stretch(
     f: usize,
     enbl_spring: bool,
     enbl_damper: bool,
+    sc: &mut PassiveScratch,
 ) {
     let Ok(stiffnessadr) = usize::try_from(model.flex_stiffnessadr[f]) else {
         return;
@@ -1030,16 +1114,15 @@ fn flex_passive_stretch(
         None
     };
 
-    let mut frc = vec![0.0 as Real; 3 * vertnum];
-    let mut dmp = vec![0.0 as Real; 3 * vertnum];
+    reuse_zero(&mut sc.frc, 3 * vertnum);
+    reuse_zero(&mut sc.dmp, 3 * vertnum);
 
     // Scope immutable borrows of `data` so `flex_hessian(model, data, f)` can run below for SNH.
     {
         let k = &model.flex_stiffness[stiffnessadr..];
-        let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
-
-        let (elem, edgeelem): (&[i32], &[i32]) = if let Some(ref topo) = cage_topo {
-            (&topo.elem, &topo.elemedge)
+        let (elem, edgeelem): (&[i32], &[i32]) = if is_cage {
+            flex_cage_topo_model_into(model, f, true, &mut sc.cage_topo);
+            (&sc.cage_topo.topo.elem, &sc.cage_topo.topo.elemedge)
         } else {
             let elem_adr = idx(model.flex_elemdataadr[f]);
             let elemedge_adr = idx(model.flex_elemedgeadr[f]);
@@ -1049,76 +1132,66 @@ fn flex_passive_stretch(
             )
         };
 
-        let mut cage_xpos = Vec::new();
-        let mut cage_deformed = Vec::new();
-        let mut cage_vel = Vec::new();
-        let mut cage_ref = Vec::new();
-
-        let (xpos, deformed, vel, reference): (&[Real], &[Real], &[Real], &[Real]) =
-            if let Some(ref topo) = cage_topo {
-                cage_xpos.resize(3 * vertnum, 0.0);
-                flex_gather_state(model, data, f, &mut cage_xpos, None);
-                let mut vvel = if kd == 0.0 {
-                    Vec::new()
-                } else {
-                    let mut buf = vec![0.0 as Real; 3 * vertnum];
-                    flex_node_gather(model, data, f, &mut buf, &data.qvel);
-                    buf
-                };
-                cage_deformed.resize(edgenum, 0.0);
+        let (xpos, deformed, vel, reference): (&[Real], &[Real], &[Real], &[Real]) = if is_cage {
+            let topo_edge = &sc.cage_topo.topo.edge;
+            reuse_zero(&mut sc.cage_xpos, 3 * vertnum);
+            flex_gather_state(model, data, f, &mut sc.cage_xpos, None);
+            if kd != 0.0 {
+                reuse_zero(&mut sc.vvel, 3 * vertnum);
+                flex_node_gather(model, data, f, &mut sc.vvel, &data.qvel);
+            }
+            reuse_zero(&mut sc.cage_deformed, edgenum);
+            if kd != 0.0 {
+                reuse_zero(&mut sc.cage_vel, edgenum);
+            }
+            reuse_zero(&mut sc.cage_ref, edgenum);
+            flex_cage_edge_len0(model, f, topo_edge, edgenum, &mut sc.cage_ref);
+            for e in 0..edgenum {
+                let n0 = idx(topo_edge[2 * e]);
+                let n1 = idx(topo_edge[2 * e + 1]);
+                let dif = sub3(
+                    &slice3(&sc.cage_xpos, 3 * n1),
+                    &slice3(&sc.cage_xpos, 3 * n0),
+                );
+                let len = norm3(&dif);
+                sc.cage_deformed[e] = len;
                 if kd != 0.0 {
-                    cage_vel.resize(edgenum, 0.0);
+                    let dv = sub3(&slice3(&sc.vvel, 3 * n1), &slice3(&sc.vvel, 3 * n0));
+                    sc.cage_vel[e] = if len > MJ_MINVAL {
+                        dot3(&dif, &dv) / len
+                    } else {
+                        0.0
+                    };
                 }
-                cage_ref.resize(edgenum, 0.0);
-                flex_cage_edge_len0(model, f, &topo.edge, edgenum, &mut cage_ref);
-                for e in 0..edgenum {
-                    let n0 = idx(topo.edge[2 * e]);
-                    let n1 = idx(topo.edge[2 * e + 1]);
-                    let dif = sub3(&slice3(&cage_xpos, 3 * n1), &slice3(&cage_xpos, 3 * n0));
-                    let len = norm3(&dif);
-                    cage_deformed[e] = len;
-                    if kd != 0.0 {
-                        let dv = sub3(&slice3(&vvel, 3 * n1), &slice3(&vvel, 3 * n0));
-                        cage_vel[e] = if len > MJ_MINVAL {
-                            dot3(&dif, &dv) / len
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                vvel.clear();
-                (&cage_xpos, &cage_deformed, &cage_vel, &cage_ref)
-            } else {
-                let edge_adr = idx(model.flex_edgeadr[f]);
-                let vadr = idx(model.flex_vertadr[f]);
-                (
-                    &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)],
-                    &data.flexedge_length[edge_adr..edge_adr + edgenum],
-                    &data.flexedge_velocity[edge_adr..edge_adr + edgenum],
-                    &model.flexedge_length0[edge_adr..edge_adr + edgenum],
-                )
-            };
-
-        let edge_dsq: Vec<Real> = if enbl_spring && edgenum > 0 {
-            (0..edgenum)
-                .map(|e| deformed[e] * deformed[e] - reference[e] * reference[e])
-                .collect()
+            }
+            (&sc.cage_xpos, &sc.cage_deformed, &sc.cage_vel, &sc.cage_ref)
         } else {
-            Vec::new()
+            let edge_adr = idx(model.flex_edgeadr[f]);
+            let vadr = idx(model.flex_vertadr[f]);
+            (
+                &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)],
+                &data.flexedge_length[edge_adr..edge_adr + edgenum],
+                &data.flexedge_velocity[edge_adr..edge_adr + edgenum],
+                &model.flexedge_length0[edge_adr..edge_adr + edgenum],
+            )
         };
+
+        if enbl_spring && edgenum > 0 {
+            reuse_zero(&mut sc.edge_dsq, edgenum);
+            for e in 0..edgenum {
+                sc.edge_dsq[e] = deformed[e] * deformed[e] - reference[e] * reference[e];
+            }
+        }
 
         let use_edge_damp = !snh && kd != 0.0 && edgenum > 0;
-        let edge_damp: Vec<Real> = if use_edge_damp {
+        if use_edge_damp {
             let dt = model.opt.timestep;
-            (0..edgenum)
-                .map(|e| {
-                    let dl = vel[e] * dt;
-                    dl * (2.0 * deformed[e] - dl) * kd
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+            reuse_zero(&mut sc.edge_damp, edgenum);
+            for e in 0..edgenum {
+                let dl = vel[e] * dt;
+                sc.edge_damp[e] = dl * (2.0 * deformed[e] - dl) * kd;
+            }
+        }
 
         if dim == 3 && !snh {
             for t in 0..elemnum {
@@ -1132,24 +1205,24 @@ fn flex_passive_stretch(
                     if let Some(padr) = plastic_adr {
                         let ep = &data.plastic[padr + 6 * t..padr + 6 * (t + 1)];
                         for e in 0..6 {
-                            elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                            elongation[e] = sc.edge_dsq[idx(te[e])] - ep[e];
                         }
                     } else {
                         for e in 0..6 {
-                            elongation[e] = edge_dsq[idx(te[e])];
+                            elongation[e] = sc.edge_dsq[idx(te[e])];
                         }
                     }
                     let tension = stretch_tension6(packed, &elongation);
-                    stretch_force(&mut frc, vert, &tension, &edgevec, 3);
+                    stretch_force(&mut sc.frc, vert, &tension, &edgevec, 3);
                 }
 
                 if use_edge_damp {
                     let mut elongation = [0.0 as Real; 6];
                     for e in 0..6 {
-                        elongation[e] = edge_damp[idx(te[e])];
+                        elongation[e] = sc.edge_damp[idx(te[e])];
                     }
                     let tension = stretch_tension6(packed, &elongation);
-                    stretch_force(&mut dmp, vert, &tension, &edgevec, 3);
+                    stretch_force(&mut sc.dmp, vert, &tension, &edgevec, 3);
                 }
             }
         } else if dim == 2 {
@@ -1164,26 +1237,26 @@ fn flex_passive_stretch(
                     if let Some(padr) = plastic_adr {
                         let ep = &data.plastic[padr + 3 * t..padr + 3 * (t + 1)];
                         for e in 0..3 {
-                            elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                            elongation[e] = sc.edge_dsq[idx(te[e])] - ep[e];
                         }
                     } else {
                         for e in 0..3 {
-                            elongation[e] = edge_dsq[idx(te[e])];
+                            elongation[e] = sc.edge_dsq[idx(te[e])];
                         }
                     }
                     let t3 = stretch_tension3(packed, &elongation);
                     let tension = [t3[0], t3[1], t3[2], 0.0, 0.0, 0.0];
-                    stretch_force(&mut frc, vert, &tension, &edgevec, 2);
+                    stretch_force(&mut sc.frc, vert, &tension, &edgevec, 2);
                 }
 
                 if use_edge_damp {
                     let mut elongation = [0.0 as Real; 3];
                     for e in 0..3 {
-                        elongation[e] = edge_damp[idx(te[e])];
+                        elongation[e] = sc.edge_damp[idx(te[e])];
                     }
                     let t3 = stretch_tension3(packed, &elongation);
                     let tension = [t3[0], t3[1], t3[2], 0.0, 0.0, 0.0];
-                    stretch_force(&mut dmp, vert, &tension, &edgevec, 2);
+                    stretch_force(&mut sc.dmp, vert, &tension, &edgevec, 2);
                 }
             }
         } else if enbl_spring {
@@ -1197,50 +1270,73 @@ fn flex_passive_stretch(
                 if let Some(padr) = plastic_adr {
                     let ep = &data.plastic[padr + 6 * t..padr + 6 * (t + 1)];
                     for e in 0..6 {
-                        elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                        elongation[e] = sc.edge_dsq[idx(te[e])] - ep[e];
                     }
                 } else {
                     for e in 0..6 {
-                        elongation[e] = edge_dsq[idx(te[e])];
+                        elongation[e] = sc.edge_dsq[idx(te[e])];
                     }
                 }
                 let mut tension = stretch_tension6(packed, &elongation);
                 snh_cubic(&mut tension, &elongation, packed[21]);
                 let mut grad = [[0.0 as Real; 3]; 4];
                 let pressure = 2.0 * packed[22] * (snh_volume(&mut grad, &edgevec, packed) - 1.0);
-                stretch_force(&mut frc, vert, &tension, &edgevec, 3);
+                stretch_force(&mut sc.frc, vert, &tension, &edgevec, 3);
                 for v in 0..4 {
                     let vi = idx(vert[v]);
-                    frc[3 * vi] += grad[v][0] * (-pressure);
-                    frc[3 * vi + 1] += grad[v][1] * (-pressure);
-                    frc[3 * vi + 2] += grad[v][2] * (-pressure);
+                    sc.frc[3 * vi] += grad[v][0] * (-pressure);
+                    sc.frc[3 * vi + 1] += grad[v][1] * (-pressure);
+                    sc.frc[3 * vi + 2] += grad[v][2] * (-pressure);
                 }
             }
         }
     }
 
     if snh && kd != 0.0 {
-        let mut worldvel = vec![0.0 as Real; 3 * vertnum];
-        flex_gather(model, data, f, &mut worldvel, &data.qvel);
+        reuse_zero(&mut sc.vvel, 3 * vertnum);
+        flex_gather_with_scratch(model, data, f, &mut sc.vvel, &data.qvel, &mut sc.node_buf);
         flex_hessian(model, data, f);
-        flex_hessian_mul(model, data, f, &mut dmp, &worldvel, -model.flex_damping[f]);
+        flex_hessian_mul(
+            model,
+            data,
+            f,
+            &mut sc.dmp,
+            &sc.vvel,
+            -model.flex_damping[f],
+        );
     }
 
     if enbl_spring {
         let mut qfrc_spring = core::mem::take(&mut data.qfrc_spring);
         if is_cage {
-            flex_node_scatter(model, data, f, &mut qfrc_spring, &frc, 1.0);
+            flex_node_scatter(model, data, f, &mut qfrc_spring, &sc.frc, 1.0);
         } else {
-            flex_scatter(model, data, f, &mut qfrc_spring, &frc, 1.0);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_spring,
+                &sc.frc,
+                1.0,
+                &mut sc.node_buf,
+            );
         }
         data.qfrc_spring = qfrc_spring;
     }
     if kd != 0.0 {
         let mut qfrc_damper = core::mem::take(&mut data.qfrc_damper);
         if is_cage {
-            flex_node_scatter(model, data, f, &mut qfrc_damper, &dmp, 1.0);
+            flex_node_scatter(model, data, f, &mut qfrc_damper, &sc.dmp, 1.0);
         } else {
-            flex_scatter(model, data, f, &mut qfrc_damper, &dmp, 1.0);
+            flex_scatter_with_scratch(
+                model,
+                data,
+                f,
+                &mut qfrc_damper,
+                &sc.dmp,
+                1.0,
+                &mut sc.node_buf,
+            );
         }
         data.qfrc_damper = qfrc_damper;
     }
@@ -1248,10 +1344,8 @@ fn flex_passive_stretch(
 
 // ------------------------------ Spring-dampers, gravcomp, fluid, adhesion ------------------------------
 
-/// Evaluate joint, DOF, flex, flex-edge, and tendon spring and damper forces into
-/// `data.qfrc_spring` and `data.qfrc_damper` (`mj_springdamper`).
 #[allow(clippy::too_many_lines)]
-pub fn springdamper(model: &MjModel, data: &mut MjData) {
+fn springdamper_with_scratch(model: &MjModel, data: &mut MjData, sc: &mut PassiveScratch) {
     let nv = mjsize_usize(model.nv);
     let ntendon = mjsize_usize(model.ntendon);
     let nflex = mjsize_usize(model.nflex);
@@ -1376,15 +1470,15 @@ pub fn springdamper(model: &MjModel, data: &mut MjData) {
         }
 
         if model.flex_dim[f] == 1 {
-            flex_passive_bend_1d(model, data, f, enbl_spring, enbl_damper);
+            flex_passive_bend_1d(model, data, f, enbl_spring, enbl_damper, sc);
             continue;
         }
 
         if model.flex_interp[f] > 0 {
-            flex_passive_interp(model, data, f, enbl_spring, enbl_damper);
+            flex_passive_interp(model, data, f, enbl_spring, enbl_damper, sc);
         } else {
-            flex_passive_bend(model, data, f, enbl_spring, enbl_damper);
-            flex_passive_stretch(model, data, f, enbl_spring, enbl_damper);
+            flex_passive_bend(model, data, f, enbl_spring, enbl_damper, sc);
+            flex_passive_stretch(model, data, f, enbl_spring, enbl_damper, sc);
         }
     }
 
@@ -1448,6 +1542,14 @@ pub fn springdamper(model: &MjModel, data: &mut MjData) {
             }
         }
     }
+}
+
+/// Evaluate joint, DOF, flex, flex-edge, and tendon spring and damper forces into
+/// `data.qfrc_spring` and `data.qfrc_damper` (`mj_springdamper`).
+pub fn springdamper(model: &MjModel, data: &mut MjData) {
+    with_slot::<PassiveScratch, _>(data, SLOT_PASSIVE, |data, sc| {
+        springdamper_with_scratch(model, data, sc);
+    });
 }
 
 /// Evaluate body-level gravity compensation forces into `data.qfrc_gravcomp`, returning `true` if
@@ -1912,6 +2014,7 @@ fn contact_jacobian_normal(
     jac2p: &mut [Real],
     chain: &mut [i32],
     issparse: bool,
+    jac_sum_sc: &mut JacSumScratch,
 ) -> usize {
     if let Some([b0, b1]) = contact_single_body(model, con) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -1954,7 +2057,7 @@ fn contact_jacobian_normal(
     if nb == 0 || no_dofs(model, &bid[..nb]) {
         return 0;
     }
-    let nv_sum = jac_sum(
+    let nv_sum = jac_sum_with_scratch(
         model,
         data,
         chain,
@@ -1964,6 +2067,7 @@ fn contact_jacobian_normal(
         jacdifp,
         None,
         false,
+        jac_sum_sc,
     );
     if nv_sum > 0 {
         for side in 0..2 {
@@ -1995,7 +2099,7 @@ fn contact_passive(model: &MjModel, data: &mut MjData) -> bool {
     true
 }
 
-fn adhesion(model: &MjModel, data: &mut MjData) -> bool {
+fn adhesion_with_scratch(model: &MjModel, data: &mut MjData, sc: &mut PassiveScratch) -> bool {
     let ncon = usize::try_from(data.ncon.max(0)).unwrap_or(0);
     let nv = mjsize_usize(model.nv);
     if !model.flg_adhesion || model_disabled(model, DisableFlags::CONTACT) || ncon == 0 || nv == 0 {
@@ -2010,12 +2114,12 @@ fn adhesion(model: &MjModel, data: &mut MjData) -> bool {
     }
 
     let issparse = is_sparse(model);
-    let mut jac = vec![0.0 as Real; nv];
-    let mut jacdif = vec![0.0 as Real; 3 * nv];
-    let mut jac1p = vec![0.0 as Real; 3 * nv];
-    let mut jac2p = vec![0.0 as Real; 3 * nv];
-    let mut qfrc = vec![0.0 as Real; nv];
-    let mut chain = vec![0_i32; if issparse { nv } else { 0 }];
+    reuse_zero(&mut sc.adh_jac, nv);
+    reuse_zero(&mut sc.adh_jacdif, 3 * nv);
+    reuse_zero(&mut sc.adh_jac1p, 3 * nv);
+    reuse_zero(&mut sc.adh_jac2p, 3 * nv);
+    reuse_zero(&mut sc.adh_qfrc, nv);
+    reuse_zero(&mut sc.adh_chain, if issparse { nv } else { 0 });
 
     let mut qfrc_adhesion = core::mem::take(&mut data.qfrc_adhesion);
     for &con in &data.contact[..ncon] {
@@ -2026,31 +2130,36 @@ fn adhesion(model: &MjModel, data: &mut MjData) -> bool {
             model,
             data,
             &con,
-            &mut jacdif,
-            &mut jac1p,
-            &mut jac2p,
-            &mut chain,
+            &mut sc.adh_jacdif,
+            &mut sc.adh_jac1p,
+            &mut sc.adh_jac2p,
+            &mut sc.adh_chain,
             issparse,
+            &mut sc.jac_sum,
         );
         if nv_con == 0 {
             continue;
         }
         mul_mat_mat(
-            &mut jac[..nv_con],
+            &mut sc.adh_jac[..nv_con],
             &con.frame[..3],
-            &jacdif[..3 * nv_con],
+            &sc.adh_jacdif[..3 * nv_con],
             1,
             3,
             nv_con,
         );
 
         if issparse {
-            scl(&mut qfrc[..nv_con], &jac[..nv_con], -con.adhesion);
+            scl(
+                &mut sc.adh_qfrc[..nv_con],
+                &sc.adh_jac[..nv_con],
+                -con.adhesion,
+            );
             for j in 0..nv_con {
-                qfrc_adhesion[idx(chain[j])] += qfrc[j];
+                qfrc_adhesion[idx(sc.adh_chain[j])] += sc.adh_qfrc[j];
             }
         } else {
-            add_to_scl(&mut qfrc_adhesion[..nv], &jac[..nv], -con.adhesion);
+            add_to_scl(&mut qfrc_adhesion[..nv], &sc.adh_jac[..nv], -con.adhesion);
         }
     }
     data.qfrc_adhesion = qfrc_adhesion;
@@ -2093,11 +2202,15 @@ pub fn passive(model: &MjModel, data: &mut MjData) {
         return;
     }
 
-    springdamper(model, data);
-    let has_gravcomp = gravcomp(model, data);
-    let has_fluid = fluid(model, data);
-    let _ = contact_passive(model, data);
-    let has_adhesion = adhesion(model, data);
+    let (has_gravcomp, has_fluid, has_adhesion) =
+        with_slot::<PassiveScratch, _>(data, SLOT_PASSIVE, |data, sc| {
+            springdamper_with_scratch(model, data, sc);
+            let has_gravcomp = gravcomp(model, data);
+            let has_fluid = fluid(model, data);
+            let _ = contact_passive(model, data);
+            let has_adhesion = adhesion_with_scratch(model, data, sc);
+            (has_gravcomp, has_fluid, has_adhesion)
+        });
 
     if sleep_filter {
         let awake = &data.dof_awake_ind[..nv];
@@ -2256,24 +2369,28 @@ pub fn energy_pos(model: &MjModel, data: &mut MjData) {
         }
 
         // Flex-level edge springs and 1D rod bending energy.
-        for i in 0..nflex {
-            if model.flex_rigid[i] || model.flex_interp[i] != 0 {
-                continue;
-            }
-            let stiffness = model.flex_edgestiffness[i];
-            if stiffness != 0.0 && model.flex_edgenum[i] > 0 {
-                let edge_start = idx(model.flex_edgeadr[i]);
-                let edge_end = edge_start + idx(model.flex_edgenum[i]);
-                for e in edge_start..edge_end {
-                    if !model.flexedge_rigid[e] {
-                        let disp = model.flexedge_length0[e] - data.flexedge_length[e];
-                        data.energy[0] += stiffness * disp * disp / 2.0;
+        if nflex > 0 {
+            with_slot::<PassiveScratch, _>(data, SLOT_PASSIVE, |data, sc| {
+                for i in 0..nflex {
+                    if model.flex_rigid[i] || model.flex_interp[i] != 0 {
+                        continue;
+                    }
+                    let stiffness = model.flex_edgestiffness[i];
+                    if stiffness != 0.0 && model.flex_edgenum[i] > 0 {
+                        let edge_start = idx(model.flex_edgeadr[i]);
+                        let edge_end = edge_start + idx(model.flex_edgenum[i]);
+                        for e in edge_start..edge_end {
+                            if !model.flexedge_rigid[e] {
+                                let disp = model.flexedge_length0[e] - data.flexedge_length[e];
+                                data.energy[0] += stiffness * disp * disp / 2.0;
+                            }
+                        }
+                    }
+                    if model.flex_dim[i] == 1 && model.flex_bendingadr[i] >= 0 {
+                        data.energy[0] += rod_energy_with_scratch(model, data, i, &mut sc.rod.work);
                     }
                 }
-            }
-            if model.flex_dim[i] == 1 && model.flex_bendingadr[i] >= 0 {
-                data.energy[0] += rod_energy(model, data, i);
-            }
+            });
         }
     }
 
@@ -2288,9 +2405,11 @@ pub fn energy_pos(model: &MjModel, data: &mut MjData) {
 /// `data.flg_energyvel = true` (`mj_energyVel`).
 pub fn energy_vel(model: &MjModel, data: &mut MjData) {
     let nv = mjsize_usize(model.nv);
-    let mut vec = vec![0.0 as Real; nv];
-    mul_m(model, data, &mut vec, &data.qvel[..nv]);
-    data.energy[1] = dot(&vec, &data.qvel[..nv]) / 2.0;
+    with_slot::<PassiveScratch, _>(data, SLOT_PASSIVE, |data, sc| {
+        reuse_zero(&mut sc.energy_vec, nv);
+        mul_m(model, data, &mut sc.energy_vec, &data.qvel[..nv]);
+        data.energy[1] = dot(&sc.energy_vec, &data.qvel[..nv]) / 2.0;
+    });
     data.flg_energyvel = true;
     #[cfg(feature = "extensions")]
     if data.flg_energypos && data.energy_initial.is_none() {

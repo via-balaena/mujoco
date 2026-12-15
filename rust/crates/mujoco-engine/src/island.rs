@@ -25,6 +25,7 @@ use crate::core_util::{
     eff_flex_possible, eff_tendon_possible, is_metric, is_sparse, model_disabled, model_enabled,
     rod_chain_twist_jnt, rod_has_twist, warning,
 };
+use crate::scratch::{SLOT_ISLAND, reuse_fill, reuse_zero, with_slot};
 
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -48,12 +49,6 @@ const fn to_i32(i: usize) -> i32 {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn real_to_usize(x: Real) -> usize {
     if x > 0.0 { x as usize } else { 0 }
-}
-
-#[inline]
-fn resize_zero<T: Copy + Default>(vec: &mut Vec<T>, len: usize) {
-    vec.clear();
-    vec.resize(len, T::default());
 }
 
 #[inline]
@@ -123,35 +118,35 @@ fn arena_alloc_island(model: &MjModel, data: &mut MjData) -> bool {
 
     // Safe Rust stores each field in a distinct `Vec` on `MjData` rather than raw pointer aliases,
     // so all 29 vectors are unconditionally sized even when `single_efc` or `all_dofs` is active.
-    resize_zero(&mut data.tree_island, ntree);
-    resize_zero(&mut data.island_ntree, nisland);
-    resize_zero(&mut data.island_itreeadr, nisland);
-    resize_zero(&mut data.map_itree2tree, ntree);
-    resize_zero(&mut data.dof_island, nv);
-    resize_zero(&mut data.island_nv, nisland);
-    resize_zero(&mut data.island_idofadr, nisland);
-    resize_zero(&mut data.island_dofadr, nisland);
-    resize_zero(&mut data.map_dof2idof, nv);
-    resize_zero(&mut data.map_idof2dof, nv);
-    resize_zero(&mut data.ifrc_smooth, nidof);
-    resize_zero(&mut data.iacc_smooth, nidof);
-    resize_zero(&mut data.iacc, nidof);
-    resize_zero(&mut data.efc_island, nefc);
-    resize_zero(&mut data.island_ne, nisland);
-    resize_zero(&mut data.island_nf, nisland);
-    resize_zero(&mut data.island_nefc, nisland);
-    resize_zero(&mut data.island_iefcadr, nisland);
-    resize_zero(&mut data.map_efc2iefc, nefc);
-    resize_zero(&mut data.map_iefc2efc, nefc);
-    resize_zero(&mut data.iefc_type, nefc);
-    resize_zero(&mut data.iefc_id, nefc);
-    resize_zero(&mut data.iefc_frictionloss, nefc);
-    resize_zero(&mut data.iefc_D, nefc);
-    resize_zero(&mut data.iefc_R, nefc);
-    resize_zero(&mut data.iefc_aref, nefc);
-    resize_zero(&mut data.iefc_state, nefc);
-    resize_zero(&mut data.iefc_force, nefc);
-    resize_zero(&mut data.ifrc_constraint, nidof);
+    reuse_zero(&mut data.tree_island, ntree);
+    reuse_zero(&mut data.island_ntree, nisland);
+    reuse_zero(&mut data.island_itreeadr, nisland);
+    reuse_zero(&mut data.map_itree2tree, ntree);
+    reuse_zero(&mut data.dof_island, nv);
+    reuse_zero(&mut data.island_nv, nisland);
+    reuse_zero(&mut data.island_idofadr, nisland);
+    reuse_zero(&mut data.island_dofadr, nisland);
+    reuse_zero(&mut data.map_dof2idof, nv);
+    reuse_zero(&mut data.map_idof2dof, nv);
+    reuse_zero(&mut data.ifrc_smooth, nidof);
+    reuse_zero(&mut data.iacc_smooth, nidof);
+    reuse_zero(&mut data.iacc, nidof);
+    reuse_zero(&mut data.efc_island, nefc);
+    reuse_zero(&mut data.island_ne, nisland);
+    reuse_zero(&mut data.island_nf, nisland);
+    reuse_zero(&mut data.island_nefc, nisland);
+    reuse_zero(&mut data.island_iefcadr, nisland);
+    reuse_zero(&mut data.map_efc2iefc, nefc);
+    reuse_zero(&mut data.map_iefc2efc, nefc);
+    reuse_zero(&mut data.iefc_type, nefc);
+    reuse_zero(&mut data.iefc_id, nefc);
+    reuse_zero(&mut data.iefc_frictionloss, nefc);
+    reuse_zero(&mut data.iefc_D, nefc);
+    reuse_zero(&mut data.iefc_R, nefc);
+    reuse_zero(&mut data.iefc_aref, nefc);
+    reuse_zero(&mut data.iefc_state, nefc);
+    reuse_zero(&mut data.iefc_force, nefc);
+    reuse_zero(&mut data.ifrc_constraint, nidof);
 
     true
 }
@@ -731,6 +726,18 @@ fn union_constraint_trees(
 
 // -------------------------- Main entry point --------------------------
 
+/// Reusable per-`MjData` scratch buffers for constraint island discovery (`SLOT_ISLAND`).
+#[derive(Default)]
+struct IslandScratch {
+    efc_tree: Vec<i32>,
+    parent: Vec<i32>,
+    flex_tree: Vec<i32>,
+    tree_island: Vec<i32>,
+    tree_cursor: Vec<usize>,
+    dof_cursor: Vec<usize>,
+    efc_cursor: Vec<usize>,
+}
+
 /// Discover constraint islands and populate tree/DoF/constraint island counts, offsets, maps, and
 /// island-ordered `iefc_*` arrays (`mj_island`).
 pub fn island(model: &MjModel, data: &mut MjData) {
@@ -749,221 +756,237 @@ pub fn island(model: &MjModel, data: &mut MjData) {
         return;
     }
 
-    let mut efc_tree = vec![0_i32; nefc];
-    let mut parent = vec![-1_i32; ntree];
-    let nflex = mjsize_usize(model.nflex);
-    let flex_tree: Vec<i32> = if nflex > 0 && data.ncon > 0 {
-        (0..nflex).map(|f| flex_single_tree(model, f)).collect()
-    } else {
-        Vec::new()
-    };
-
-    if union_constraint_trees(model, data, &mut parent, &mut efc_tree, &flex_tree).is_err() {
-        data.nisland = 0;
-        data.nidof = 0;
-        return;
-    }
-
-    let mut tree_island = vec![-1_i32; ntree];
-    let mut nidof = 0_usize;
-    let nisland = dsu_assign(
-        &mut tree_island,
-        &mut parent,
-        &model.tree_dofnum,
-        ntree,
-        &mut nidof,
-    );
-
-    if nisland == 0 {
-        data.nisland = 0;
-        data.nidof = 0;
-        return;
-    }
-
-    data.nisland = to_i32(nisland);
-    data.nidof = to_i32(nidof);
-
-    if !arena_alloc_island(model, data) {
-        return;
-    }
-
-    // -------------------- Trees & degrees of freedom --------------------
-    if nisland == 1 && nidof == nv {
-        data.tree_island.fill(0);
-        data.island_ntree[0] = to_i32(ntree);
-        data.island_itreeadr[0] = 0;
-        for i in 0..ntree {
-            data.map_itree2tree[i] = to_i32(i);
+    with_slot::<IslandScratch, _>(data, SLOT_ISLAND, |data, scratch| {
+        reuse_zero(&mut scratch.efc_tree, nefc);
+        reuse_fill(&mut scratch.parent, ntree, -1);
+        let nflex = mjsize_usize(model.nflex);
+        if nflex > 0 && data.ncon > 0 {
+            reuse_zero(&mut scratch.flex_tree, nflex);
+            for f in 0..nflex {
+                scratch.flex_tree[f] = flex_single_tree(model, f);
+            }
+        } else {
+            scratch.flex_tree.clear();
         }
 
-        data.dof_island.fill(0);
-        data.island_nv[0] = to_i32(nv);
-        data.island_idofadr[0] = 0;
-        data.island_dofadr[0] = 0;
-        for i in 0..nv {
-            let idx_i32 = to_i32(i);
-            data.map_dof2idof[i] = idx_i32;
-            data.map_idof2dof[i] = idx_i32;
+        if union_constraint_trees(
+            model,
+            data,
+            &mut scratch.parent,
+            &mut scratch.efc_tree,
+            &scratch.flex_tree,
+        )
+        .is_err()
+        {
+            data.nisland = 0;
+            data.nidof = 0;
+            return;
         }
-    } else {
-        data.tree_island.copy_from_slice(&tree_island);
 
-        data.island_ntree.fill(0);
-        data.island_nv.fill(0);
-        for i in 0..ntree {
-            let isl = tree_island[i];
-            if isl >= 0 {
+        reuse_fill(&mut scratch.tree_island, ntree, -1);
+        let mut nidof = 0_usize;
+        let nisland = dsu_assign(
+            &mut scratch.tree_island,
+            &mut scratch.parent,
+            &model.tree_dofnum,
+            ntree,
+            &mut nidof,
+        );
+
+        if nisland == 0 {
+            data.nisland = 0;
+            data.nidof = 0;
+            return;
+        }
+
+        data.nisland = to_i32(nisland);
+        data.nidof = to_i32(nidof);
+
+        if !arena_alloc_island(model, data) {
+            return;
+        }
+
+        // -------------------- Trees & degrees of freedom --------------------
+        if nisland == 1 && nidof == nv {
+            data.tree_island.fill(0);
+            data.island_ntree[0] = to_i32(ntree);
+            data.island_itreeadr[0] = 0;
+            for i in 0..ntree {
+                data.map_itree2tree[i] = to_i32(i);
+            }
+
+            data.dof_island.fill(0);
+            data.island_nv[0] = to_i32(nv);
+            data.island_idofadr[0] = 0;
+            data.island_dofadr[0] = 0;
+            for i in 0..nv {
+                let idx_i32 = to_i32(i);
+                data.map_dof2idof[i] = idx_i32;
+                data.map_idof2dof[i] = idx_i32;
+            }
+        } else {
+            data.tree_island.copy_from_slice(&scratch.tree_island);
+
+            data.island_ntree.fill(0);
+            data.island_nv.fill(0);
+            for i in 0..ntree {
+                let isl = scratch.tree_island[i];
+                if isl >= 0 {
+                    let isl_u = idx(isl);
+                    data.island_ntree[isl_u] += 1;
+                    data.island_nv[isl_u] += model.tree_dofnum[i];
+                }
+            }
+
+            data.island_itreeadr[0] = 0;
+            data.island_idofadr[0] = 0;
+            for i in 1..nisland {
+                data.island_itreeadr[i] = data.island_itreeadr[i - 1] + data.island_ntree[i - 1];
+                data.island_idofadr[i] = data.island_idofadr[i - 1] + data.island_nv[i - 1];
+            }
+            let last_tree = data.island_itreeadr[nisland - 1] + data.island_ntree[nisland - 1];
+
+            reuse_zero(&mut scratch.tree_cursor, nisland + 1);
+            reuse_zero(&mut scratch.dof_cursor, nisland + 1);
+            for i in 0..nisland {
+                scratch.tree_cursor[i] = idx(data.island_itreeadr[i]);
+                scratch.dof_cursor[i] = idx(data.island_idofadr[i]);
+            }
+            scratch.tree_cursor[nisland] = idx(last_tree);
+            scratch.dof_cursor[nisland] = nidof;
+
+            for t in 0..ntree {
+                let isl = scratch.tree_island[t];
+                let slot = if isl >= 0 { idx(isl) } else { nisland };
+                data.map_itree2tree[scratch.tree_cursor[slot]] = to_i32(t);
+                scratch.tree_cursor[slot] += 1;
+
+                let adr = idx(model.tree_dofadr[t]);
+                let num = idx(model.tree_dofnum[t]);
+                let idof0 = scratch.dof_cursor[slot];
+                scratch.dof_cursor[slot] = idof0 + num;
+                for k in 0..num {
+                    data.dof_island[adr + k] = isl;
+                    data.map_dof2idof[adr + k] = to_i32(idof0 + k);
+                    data.map_idof2dof[idof0 + k] = to_i32(adr + k);
+                }
+            }
+
+            debug_assert_eq!(scratch.tree_cursor[nisland], ntree);
+            debug_assert_eq!(scratch.dof_cursor[nisland], nv);
+
+            for i in 0..nisland {
+                data.island_dofadr[i] = data.map_idof2dof[idx(data.island_idofadr[i])];
+            }
+        }
+
+        // -------------------- Constraints --------------------
+        if nisland == 1 {
+            data.efc_island.fill(0);
+            data.island_ne[0] = data.ne;
+            data.island_nf[0] = data.nf;
+            data.island_nefc[0] = to_i32(nefc);
+            data.island_iefcadr[0] = 0;
+
+            for c in 0..nefc {
+                let c_i32 = to_i32(c);
+                data.map_efc2iefc[c] = c_i32;
+                data.map_iefc2efc[c] = c_i32;
+            }
+
+            // Sync separate `iefc_*` vectors that C aliases to `efc_*` when `nisland == 1`.
+            let nf = idx(data.nf);
+            data.iefc_type.copy_from_slice(&data.efc_type[..nefc]);
+            data.iefc_id.copy_from_slice(&data.efc_id[..nefc]);
+            if nf > 0 && data.efc_frictionloss.len() >= nefc {
+                data.iefc_frictionloss
+                    .copy_from_slice(&data.efc_frictionloss[..nefc]);
+            } else {
+                data.iefc_frictionloss.fill(0.0);
+            }
+            if !is_metric(model) {
+                if data.efc_D.len() >= nefc {
+                    data.iefc_D.copy_from_slice(&data.efc_D[..nefc]);
+                }
+                if data.efc_R.len() >= nefc {
+                    data.iefc_R.copy_from_slice(&data.efc_R[..nefc]);
+                }
+            }
+            if data.efc_aref.len() >= nefc {
+                data.iefc_aref.copy_from_slice(&data.efc_aref[..nefc]);
+            }
+            if data.efc_force.len() >= nefc {
+                data.iefc_force.copy_from_slice(&data.efc_force[..nefc]);
+            }
+        } else {
+            let ne = idx(data.ne);
+            let nf = idx(data.nf);
+            data.island_ne.fill(0);
+            data.island_nf.fill(0);
+            data.island_nefc.fill(0);
+
+            for i in 0..ne {
+                let isl = scratch.tree_island[idx(scratch.efc_tree[i])];
+                data.efc_island[i] = isl;
                 let isl_u = idx(isl);
-                data.island_ntree[isl_u] += 1;
-                data.island_nv[isl_u] += model.tree_dofnum[i];
+                data.island_ne[isl_u] += 1;
+                data.island_nefc[isl_u] += 1;
             }
-        }
-
-        data.island_itreeadr[0] = 0;
-        data.island_idofadr[0] = 0;
-        for i in 1..nisland {
-            data.island_itreeadr[i] = data.island_itreeadr[i - 1] + data.island_ntree[i - 1];
-            data.island_idofadr[i] = data.island_idofadr[i - 1] + data.island_nv[i - 1];
-        }
-        let last_tree = data.island_itreeadr[nisland - 1] + data.island_ntree[nisland - 1];
-
-        let mut tree_cursor = vec![0_usize; nisland + 1];
-        let mut dof_cursor = vec![0_usize; nisland + 1];
-        for i in 0..nisland {
-            tree_cursor[i] = idx(data.island_itreeadr[i]);
-            dof_cursor[i] = idx(data.island_idofadr[i]);
-        }
-        tree_cursor[nisland] = idx(last_tree);
-        dof_cursor[nisland] = nidof;
-
-        for t in 0..ntree {
-            let isl = tree_island[t];
-            let slot = if isl >= 0 { idx(isl) } else { nisland };
-            data.map_itree2tree[tree_cursor[slot]] = to_i32(t);
-            tree_cursor[slot] += 1;
-
-            let adr = idx(model.tree_dofadr[t]);
-            let num = idx(model.tree_dofnum[t]);
-            let idof0 = dof_cursor[slot];
-            dof_cursor[slot] = idof0 + num;
-            for k in 0..num {
-                data.dof_island[adr + k] = isl;
-                data.map_dof2idof[adr + k] = to_i32(idof0 + k);
-                data.map_idof2dof[idof0 + k] = to_i32(adr + k);
+            for i in ne..ne + nf {
+                let isl = scratch.tree_island[idx(scratch.efc_tree[i])];
+                data.efc_island[i] = isl;
+                let isl_u = idx(isl);
+                data.island_nf[isl_u] += 1;
+                data.island_nefc[isl_u] += 1;
             }
-        }
-
-        debug_assert_eq!(tree_cursor[nisland], ntree);
-        debug_assert_eq!(dof_cursor[nisland], nv);
-
-        for i in 0..nisland {
-            data.island_dofadr[i] = data.map_idof2dof[idx(data.island_idofadr[i])];
-        }
-    }
-
-    // -------------------- Constraints --------------------
-    if nisland == 1 {
-        data.efc_island.fill(0);
-        data.island_ne[0] = data.ne;
-        data.island_nf[0] = data.nf;
-        data.island_nefc[0] = to_i32(nefc);
-        data.island_iefcadr[0] = 0;
-
-        for c in 0..nefc {
-            let c_i32 = to_i32(c);
-            data.map_efc2iefc[c] = c_i32;
-            data.map_iefc2efc[c] = c_i32;
-        }
-
-        // Sync separate `iefc_*` vectors that C aliases to `efc_*` when `nisland == 1`.
-        let nf = idx(data.nf);
-        data.iefc_type.copy_from_slice(&data.efc_type[..nefc]);
-        data.iefc_id.copy_from_slice(&data.efc_id[..nefc]);
-        if nf > 0 && data.efc_frictionloss.len() >= nefc {
-            data.iefc_frictionloss
-                .copy_from_slice(&data.efc_frictionloss[..nefc]);
-        } else {
-            data.iefc_frictionloss.fill(0.0);
-        }
-        if !is_metric(model) {
-            if data.efc_D.len() >= nefc {
-                data.iefc_D.copy_from_slice(&data.efc_D[..nefc]);
+            for i in ne + nf..nefc {
+                let isl = scratch.tree_island[idx(scratch.efc_tree[i])];
+                data.efc_island[i] = isl;
+                let isl_u = idx(isl);
+                data.island_nefc[isl_u] += 1;
             }
-            if data.efc_R.len() >= nefc {
-                data.iefc_R.copy_from_slice(&data.efc_R[..nefc]);
+
+            data.island_iefcadr[0] = 0;
+            for i in 1..nisland {
+                data.island_iefcadr[i] = data.island_iefcadr[i - 1] + data.island_nefc[i - 1];
             }
-        }
-        if data.efc_aref.len() >= nefc {
-            data.iefc_aref.copy_from_slice(&data.efc_aref[..nefc]);
-        }
-        if data.efc_force.len() >= nefc {
-            data.iefc_force.copy_from_slice(&data.efc_force[..nefc]);
-        }
-    } else {
-        let ne = idx(data.ne);
-        let nf = idx(data.nf);
-        data.island_ne.fill(0);
-        data.island_nf.fill(0);
-        data.island_nefc.fill(0);
 
-        for i in 0..ne {
-            let isl = tree_island[idx(efc_tree[i])];
-            data.efc_island[i] = isl;
-            let isl_u = idx(isl);
-            data.island_ne[isl_u] += 1;
-            data.island_nefc[isl_u] += 1;
-        }
-        for i in ne..ne + nf {
-            let isl = tree_island[idx(efc_tree[i])];
-            data.efc_island[i] = isl;
-            let isl_u = idx(isl);
-            data.island_nf[isl_u] += 1;
-            data.island_nefc[isl_u] += 1;
-        }
-        for i in ne + nf..nefc {
-            let isl = tree_island[idx(efc_tree[i])];
-            data.efc_island[i] = isl;
-            let isl_u = idx(isl);
-            data.island_nefc[isl_u] += 1;
-        }
+            reuse_zero(&mut scratch.efc_cursor, nisland);
+            for i in 0..nisland {
+                scratch.efc_cursor[i] = idx(data.island_iefcadr[i]);
+            }
+            for c in 0..nefc {
+                let isl_u = idx(data.efc_island[c]);
+                let ic = scratch.efc_cursor[isl_u];
+                scratch.efc_cursor[isl_u] += 1;
+                data.map_efc2iefc[c] = to_i32(ic);
+                data.map_iefc2efc[ic] = to_i32(c);
+            }
 
-        data.island_iefcadr[0] = 0;
-        for i in 1..nisland {
-            data.island_iefcadr[i] = data.island_iefcadr[i - 1] + data.island_nefc[i - 1];
-        }
-
-        let mut efc_cursor: Vec<usize> = data.island_iefcadr.iter().map(|&a| idx(a)).collect();
-        for c in 0..nefc {
-            let isl_u = idx(data.efc_island[c]);
-            let ic = efc_cursor[isl_u];
-            efc_cursor[isl_u] += 1;
-            data.map_efc2iefc[c] = to_i32(ic);
-            data.map_iefc2efc[ic] = to_i32(c);
-        }
-
-        for ic in 0..nefc {
-            let c = idx(data.map_iefc2efc[ic]);
-            data.iefc_type[ic] = data.efc_type[c];
-            data.iefc_id[ic] = data.efc_id[c];
-        }
-
-        if nf > 0 {
             for ic in 0..nefc {
                 let c = idx(data.map_iefc2efc[ic]);
-                data.iefc_frictionloss[ic] = data.efc_frictionloss[c];
+                data.iefc_type[ic] = data.efc_type[c];
+                data.iefc_id[ic] = data.efc_id[c];
             }
-        } else {
-            data.iefc_frictionloss.fill(0.0);
-        }
 
-        if !is_metric(model) {
-            for ic in 0..nefc {
-                let c = idx(data.map_iefc2efc[ic]);
-                data.iefc_D[ic] = data.efc_D[c];
-                data.iefc_R[ic] = data.efc_R[c];
+            if nf > 0 {
+                for ic in 0..nefc {
+                    let c = idx(data.map_iefc2efc[ic]);
+                    data.iefc_frictionloss[ic] = data.efc_frictionloss[c];
+                }
+            } else {
+                data.iefc_frictionloss.fill(0.0);
+            }
+
+            if !is_metric(model) {
+                for ic in 0..nefc {
+                    let c = idx(data.map_iefc2efc[ic]);
+                    data.iefc_D[ic] = data.efc_D[c];
+                    data.iefc_R[ic] = data.efc_R[c];
+                }
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]

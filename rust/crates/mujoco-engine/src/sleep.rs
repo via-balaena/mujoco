@@ -813,30 +813,30 @@ pub fn wake_equality(model: &MjModel, data: &mut MjData) -> Result<usize, SleepE
     Ok(nwoke)
 }
 
-fn sleep_trees(model: &MjModel, data: &mut MjData, trees: &[i32]) -> Result<(), SleepError> {
-    let n = trees.len();
-    for i in 0..n {
-        let current = idx(trees[i]);
-        let next = if i + 1 == n { trees[0] } else { trees[i + 1] };
-        let state = data.tree_asleep[current];
-        if state != -1 {
-            return Err(SleepError::TreeNotReadyToSleep {
-                tree: current,
-                state,
-            });
-        }
-        data.tree_asleep[current] = next;
-
-        let dadr = idx(model.tree_dofadr[current]);
-        let dnum = idx(model.tree_dofnum[current]);
-        data.qvel[dadr..dadr + dnum].fill(0.0);
-        data.qacc[dadr..dadr + dnum].fill(0.0);
-        data.cdof_dot[6 * dadr..6 * (dadr + dnum)].fill(0.0);
-
-        let badr = idx(model.tree_bodyadr[current]);
-        let bnum = idx(model.tree_bodynum[current]);
-        data.cvel[6 * badr..6 * (badr + bnum)].fill(0.0);
+fn sleep_one_tree(
+    model: &MjModel,
+    data: &mut MjData,
+    current: usize,
+    next: i32,
+) -> Result<(), SleepError> {
+    let state = data.tree_asleep[current];
+    if state != -1 {
+        return Err(SleepError::TreeNotReadyToSleep {
+            tree: current,
+            state,
+        });
     }
+    data.tree_asleep[current] = next;
+
+    let dadr = idx(model.tree_dofadr[current]);
+    let dnum = idx(model.tree_dofnum[current]);
+    data.qvel[dadr..dadr + dnum].fill(0.0);
+    data.qacc[dadr..dadr + dnum].fill(0.0);
+    data.cdof_dot[6 * dadr..6 * (dadr + dnum)].fill(0.0);
+
+    let badr = idx(model.tree_bodyadr[current]);
+    let bnum = idx(model.tree_bodynum[current]);
+    data.cvel[6 * badr..6 * (badr + bnum)].fill(0.0);
     Ok(())
 }
 
@@ -887,8 +887,15 @@ pub fn sleep(model: &MjModel, data: &mut MjData) -> Result<usize, SleepError> {
             }
         }
         if can_sleep {
-            let island_trees: Vec<i32> = data.map_itree2tree[start..end].to_vec();
-            sleep_trees(model, data, &island_trees)?;
+            for i in 0..count {
+                let current = idx(data.map_itree2tree[start + i]);
+                let next = if i + 1 == count {
+                    data.map_itree2tree[start]
+                } else {
+                    data.map_itree2tree[start + i + 1]
+                };
+                sleep_one_tree(model, data, current, next)?;
+            }
             nslept += count;
         }
     }
@@ -909,7 +916,7 @@ pub fn sleep(model: &MjModel, data: &mut MjData) -> Result<usize, SleepError> {
         };
         let tree = idx(tree_i32);
         if data.tree_asleep[tree] == -1 {
-            sleep_trees(model, data, &[tree_i32])?;
+            sleep_one_tree(model, data, tree, tree_i32)?;
             nslept += 1;
         }
     }

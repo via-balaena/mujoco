@@ -29,14 +29,15 @@ use crate::constraint::{
 };
 use crate::core_util::{
     actuator_damping, check_discrete, dcmotor_resistance, dcmotor_slots, flex_cage_edge_num,
-    flex_cage_elem_num, flex_gather, flex_gather_state, flex_has_stiffness, flex_node_gather,
-    is_bad, is_dual, is_free_body, is_metric, is_sparse, is_zero, model_disabled, model_enabled,
-    mul_jac_vec, rod_has_twist, sigmoid, warning, wrap_angle, x_poly_force,
+    flex_cage_elem_num, flex_gather_state, flex_gather_with_scratch, flex_has_stiffness,
+    flex_node_gather, is_bad, is_dual, is_free_body, is_metric, is_sparse, is_zero, model_disabled,
+    model_enabled, mul_jac_vec, rod_has_twist, sigmoid, warning, wrap_angle, x_poly_force,
 };
 use crate::derivative::{free_gyro_joints, free_mhat, smooth_vel};
 use crate::flex_util::{
-    dihedral_angle_grad, flex_cage_edge_len0, flex_cage_topo_model, rod_chain_advance_state,
-    rod_plastic_return, stretch_tension3, stretch_tension6,
+    FlexCageTopoScratch, RodScratch, dihedral_angle_grad, flex_cage_edge_len0,
+    flex_cage_topo_model_into, rod_chain_advance_state_with_scratch,
+    rod_plastic_return_with_scratch, stretch_tension3, stretch_tension6,
 };
 use crate::island::island;
 use crate::math::{
@@ -49,6 +50,7 @@ use crate::metric::{
     eff_solve, eff_solve_unconstrained,
 };
 use crate::passive::{def_gradient, energy_pos, energy_vel, flex_gather_cell_state, passive};
+use crate::scratch::{SLOT_FORWARD, reuse_cap, reuse_slice, reuse_zero, with_slot};
 use crate::sensor::{compute_sensor, sensor_acc, sensor_pos, sensor_vel};
 use crate::sleep::{
     actuator_sleep_state, sleep, sleep_state_or_awake, tendon_sleep_state, update_sleep,
@@ -71,6 +73,82 @@ use crate::support::{
     actuator_disabled, history_insert, integrate_pos, integrate_pos_ind, mul_m, read_ctrl,
     reset_data, xfrc_accumulate,
 };
+
+#[derive(Default)]
+struct StepScratch {
+    ctrl: Vec<Real>,
+    dyn_tmp: Vec<Real>,
+    next_act_heap: Vec<Real>,
+    tendon_total_force: Vec<Real>,
+    qfrc_eff: Vec<Real>,
+    qacc_eff: Vec<Real>,
+    jar: Vec<Real>,
+    arf: Vec<Real>,
+    da: Vec<Real>,
+    mda: Vec<Real>,
+    efc_b: Vec<Real>,
+    jnts: Vec<usize>,
+}
+
+#[derive(Default)]
+struct IntegratorScratch {
+    qfrc: Vec<Real>,
+    qacc: Vec<Real>,
+    act_dot: Vec<Real>,
+    lu_scratch: Vec<i32>,
+}
+
+#[derive(Default)]
+struct AdvanceWork {
+    rod: RodScratch,
+    cage_topo: FlexCageTopoScratch,
+    cage_rest: Vec<Real>,
+    xpos_g: Vec<Real>,
+    xpos_e: Vec<Real>,
+    xpos0_e: Vec<Real>,
+    displ_e: Vec<Real>,
+    gindices: Vec<usize>,
+    xpos: Vec<Real>,
+    npos0: Vec<Real>,
+    vel: Vec<Real>,
+    node_buf: Vec<Real>,
+    deformed_sq: Vec<Real>,
+    rest_sq: Vec<Real>,
+}
+
+#[derive(Default)]
+struct AdvanceScratch {
+    sensor_tmp: Vec<Real>,
+    newly_slept: Vec<(usize, i32)>,
+    v_snapshot: Vec<Real>,
+    work: AdvanceWork,
+}
+
+#[derive(Default)]
+struct Rk4Scratch {
+    dx: Vec<Real>,
+    x_stages: [Vec<Real>; 4],
+    f_stages: [Vec<Real>; 4],
+    actuator_length0: Vec<Real>,
+    actuator_velocity0: Vec<Real>,
+    ten_length0: Vec<Real>,
+    ten_j0: Vec<Real>,
+    flexvert_xpos0: Vec<Real>,
+    cdof0: Vec<Real>,
+    subtree_com0: Vec<Real>,
+    xpos0: Vec<Real>,
+    xquat0: Vec<Real>,
+    xmat0: Vec<Real>,
+    sensordata_delay0: Vec<Real>,
+}
+
+#[derive(Default)]
+struct ForwardScratch {
+    step: StepScratch,
+    integrator: IntegratorScratch,
+    advance: AdvanceScratch,
+    rk4: Rk4Scratch,
+}
 
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -919,10 +997,10 @@ fn act_dynamics(model: &MjModel, data: &mut MjData, ctrl: &mut [Real], sleep_fil
     }
 }
 
-fn clamp_tendon_act_force(model: &MjModel, force: &mut [Real]) {
+fn clamp_tendon_act_force(model: &MjModel, force: &mut [Real], tendon_total_force: &mut Vec<Real>) {
     let nactuator = mjsize_usize(model.nactuator);
     let ntendon = mjsize_usize(model.ntendon);
-    let mut tendon_total_force = vec![0.0 as Real; ntendon];
+    reuse_zero(tendon_total_force, ntendon);
 
     for i in 0..nactuator {
         if model.actuator_trntype[i] == (TrnType::Tendon as i32) {
@@ -1044,76 +1122,156 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
         return;
     }
 
-    let mut tendon_frclimited = false;
-    let mut ctrl = vec![0.0 as Real; nu];
-    copy(&mut ctrl, &data.ctrl[..nu]);
+    with_slot::<ForwardScratch, _>(data, SLOT_FORWARD, |data, sc| {
+        let st = &mut sc.step;
+        let mut tendon_frclimited = false;
+        reuse_slice(&mut st.ctrl, &data.ctrl[..nu]);
 
-    // Overwrite delayed actuators from circular history buffers.
-    let mut hist_tmp = [0.0 as Real; 8];
-    for i in 0..nactuator {
-        if model.actuator_delay[i] != 0.0 {
-            let adr = idx(model.actuator_ctrladr[i]);
-            let dim = idx(model.actuator_ctrlnum[i]);
-            if dim == 0 {
-                continue;
-            }
-            if dim <= hist_tmp.len() {
-                if let Ok(vals) = read_ctrl(model, data, i, data.time, &mut hist_tmp[..dim], -1) {
-                    ctrl[adr..adr + dim].copy_from_slice(vals);
+        // Overwrite delayed actuators from circular history buffers.
+        let mut hist_tmp = [0.0 as Real; 8];
+        for i in 0..nactuator {
+            if model.actuator_delay[i] != 0.0 {
+                let adr = idx(model.actuator_ctrladr[i]);
+                let dim = idx(model.actuator_ctrlnum[i]);
+                if dim == 0 {
+                    continue;
                 }
-            } else {
-                let mut dyn_tmp = vec![0.0 as Real; dim];
-                if let Ok(vals) = read_ctrl(model, data, i, data.time, &mut dyn_tmp, -1) {
-                    ctrl[adr..adr + dim].copy_from_slice(vals);
+                if dim <= hist_tmp.len() {
+                    if let Ok(vals) = read_ctrl(model, data, i, data.time, &mut hist_tmp[..dim], -1)
+                    {
+                        st.ctrl[adr..adr + dim].copy_from_slice(vals);
+                    }
+                } else {
+                    reuse_zero(&mut st.dyn_tmp, dim);
+                    if let Ok(vals) = read_ctrl(model, data, i, data.time, &mut st.dyn_tmp, -1) {
+                        st.ctrl[adr..adr + dim].copy_from_slice(vals);
+                    }
                 }
             }
         }
-    }
 
-    if !model_disabled(model, DisableFlags::CLAMPCTRL) {
-        clamp_vec(
-            &mut ctrl,
-            &model.actuator_ctrlrange,
-            &model.actuator_ctrllimited,
-            nu,
-            None,
-        );
-    }
+        if !model_disabled(model, DisableFlags::CLAMPCTRL) {
+            clamp_vec(
+                &mut st.ctrl,
+                &model.actuator_ctrlrange,
+                &model.actuator_ctrllimited,
+                nu,
+                None,
+            );
+        }
 
-    if let Some(bad_idx) = ctrl[..nu].iter().position(|&x| is_bad(x)) {
-        warning(data, WarningType::BadCtrl, to_i32(bad_idx));
-        zero(&mut ctrl);
-    }
+        if let Some(bad_idx) = st.ctrl[..nu].iter().position(|&x| is_bad(x)) {
+            warning(data, WarningType::BadCtrl, to_i32(bad_idx));
+            zero(&mut st.ctrl);
+        }
 
-    if model.na > 0 {
-        act_dynamics(model, data, &mut ctrl, sleep_filter);
-    }
+        if model.na > 0 {
+            act_dynamics(model, data, &mut st.ctrl, sleep_filter);
+        }
 
-    // Evaluate `act_dot` for stateful custom actuator plugins.
-    if !model.actuator_plugins.is_empty() {
-        let mut act_dot_buf = core::mem::take(&mut data.act_dot);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for i in 0..nactuator {
-                if model.actuator_plugin[i] < 0 || actuator_disabled(model, i) {
-                    continue;
+        // Evaluate `act_dot` for stateful custom actuator plugins.
+        if !model.actuator_plugins.is_empty() {
+            let mut act_dot_buf = core::mem::take(&mut data.act_dot);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for i in 0..nactuator {
+                    if model.actuator_plugin[i] < 0 || actuator_disabled(model, i) {
+                        continue;
+                    }
+                    if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
+                        continue;
+                    }
+                    let actnum = idx(model.actuator_actnum[i]);
+                    if actnum == 0 {
+                        continue;
+                    }
+                    let Ok(act_first) = usize::try_from(model.actuator_actadr[i]) else {
+                        continue;
+                    };
+                    if let Some(plugin) = model.actuator_plugin_for(i) {
+                        let uadr = idx(model.actuator_ctrladr[i]);
+                        let oadr = idx(model.actuator_outadr[i]);
+                        let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
+                            st.ctrl[uadr]
+                        } else {
+                            0.0
+                        };
+                        let view = ActuatorView {
+                            model,
+                            data,
+                            actuator_id: i,
+                            length: data.actuator_length[oadr],
+                            velocity: data.actuator_velocity[oadr],
+                            ctrl: ctrl_val,
+                            act: &data.act[act_first..act_first + actnum],
+                        };
+                        plugin.act_dot(view, &mut act_dot_buf[act_first..act_first + actnum]);
+                    }
                 }
-                if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
-                    continue;
+            }));
+            data.act_dot = act_dot_buf;
+            if let Err(payload) = res {
+                std::panic::resume_unwind(payload);
+            }
+        }
+
+        // Compute actuator_force = gain .* [ctrl / act] + bias.
+        for i in 0..nactuator {
+            if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
+                continue;
+            }
+            if actuator_disabled(model, i) {
+                continue;
+            }
+            if model.actuator_plugin[i] >= 0 {
+                if ntendon > 0
+                    && !tendon_frclimited
+                    && model.actuator_trntype[i] == (TrnType::Tendon as i32)
+                {
+                    tendon_frclimited =
+                        model.tendon_actfrclimited[idx(model.actuator_trnid[2 * i])];
                 }
-                let actnum = idx(model.actuator_actnum[i]);
-                if actnum == 0 {
-                    continue;
-                }
-                let Ok(act_first) = usize::try_from(model.actuator_actadr[i]) else {
-                    continue;
-                };
                 if let Some(plugin) = model.actuator_plugin_for(i) {
                     let uadr = idx(model.actuator_ctrladr[i]);
                     let oadr = idx(model.actuator_outadr[i]);
+                    let actnum = idx(model.actuator_actnum[i]);
                     let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
-                        ctrl[uadr]
+                        st.ctrl[uadr]
                     } else {
                         0.0
+                    };
+                    let mut next_act_stack = [0.0 as Real; 8];
+                    let act_slice: &[Real] = if actnum == 0 {
+                        &[]
+                    } else {
+                        let act_first = idx(model.actuator_actadr[i]);
+                        if model.actuator_actearly[i] {
+                            if actnum <= next_act_stack.len() {
+                                for (k, slot) in next_act_stack[..actnum].iter_mut().enumerate() {
+                                    *slot = next_activation(
+                                        model,
+                                        data,
+                                        i,
+                                        act_first + k,
+                                        data.act_dot[act_first + k],
+                                    );
+                                }
+                                &next_act_stack[..actnum]
+                            } else {
+                                reuse_cap(&mut st.next_act_heap, actnum);
+                                for k in 0..actnum {
+                                    st.next_act_heap.push(next_activation(
+                                        model,
+                                        data,
+                                        i,
+                                        act_first + k,
+                                        data.act_dot[act_first + k],
+                                    ));
+                                }
+                                &st.next_act_heap[..actnum]
+                            }
+                        } else {
+                            &data.act[act_first..act_first + actnum]
+                        }
                     };
                     let view = ActuatorView {
                         model,
@@ -1122,252 +1280,192 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
                         length: data.actuator_length[oadr],
                         velocity: data.actuator_velocity[oadr],
                         ctrl: ctrl_val,
-                        act: &data.act[act_first..act_first + actnum],
+                        act: act_slice,
                     };
-                    plugin.act_dot(view, &mut act_dot_buf[act_first..act_first + actnum]);
+                    let force = plugin.compute_force(view);
+                    data.actuator_force[oadr] = force;
                 }
+                continue;
             }
-        }));
-        data.act_dot = act_dot_buf;
-        if let Err(payload) = res {
-            std::panic::resume_unwind(payload);
-        }
-    }
 
-    // Compute actuator_force = gain .* [ctrl / act] + bias.
-    for i in 0..nactuator {
-        if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
-            continue;
-        }
-        if actuator_disabled(model, i) {
-            continue;
-        }
-        if model.actuator_plugin[i] >= 0 {
+            let uadr = idx(model.actuator_ctrladr[i]);
+            let oadr = idx(model.actuator_outadr[i]);
+
+            // SO(3) geodesic orientation servo.
+            if model.actuator_gaintype[i] == (GainType::So3 as i32) {
+                let q_tgt = if model.actuator_ctrlspec[i] == (CtrlChart::Quat as i32) {
+                    let mut q = slice4(&st.ctrl, uadr);
+                    let _ = normalize4(&mut q);
+                    q
+                } else {
+                    let u = if model.actuator_dyntype[i] == (DynType::None as i32) {
+                        slice3(&st.ctrl, uadr)
+                    } else {
+                        let act_adr = idx(model.actuator_actadr[i]);
+                        if model.actuator_actearly[i] {
+                            [
+                                next_activation(model, data, i, act_adr, data.act_dot[act_adr]),
+                                next_activation(
+                                    model,
+                                    data,
+                                    i,
+                                    act_adr + 1,
+                                    data.act_dot[act_adr + 1],
+                                ),
+                                next_activation(
+                                    model,
+                                    data,
+                                    i,
+                                    act_adr + 2,
+                                    data.act_dot[act_adr + 2],
+                                ),
+                            ]
+                        } else {
+                            slice3(&data.act, act_adr)
+                        }
+                    };
+                    expmap_2_quat(&u)
+                };
+
+                let q_cur = expmap_2_quat(&slice3(&data.actuator_length, oadr));
+                let err = sub_quat(&q_tgt, &q_cur);
+                let kp = model.actuator_gainprm[MJ_NGAIN * i];
+                let prm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
+                for k in 0..3 {
+                    data.actuator_force[oadr + k] =
+                        kp * err[k] + prm[0] + prm[2] * data.actuator_velocity[oadr + k];
+                }
+                continue;
+            }
+
             if ntendon > 0
                 && !tendon_frclimited
                 && model.actuator_trntype[i] == (TrnType::Tendon as i32)
             {
                 tendon_frclimited = model.tendon_actfrclimited[idx(model.actuator_trnid[2 * i])];
             }
-            if let Some(plugin) = model.actuator_plugin_for(i) {
-                let uadr = idx(model.actuator_ctrladr[i]);
-                let oadr = idx(model.actuator_outadr[i]);
-                let actnum = idx(model.actuator_actnum[i]);
-                let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
-                    ctrl[uadr]
-                } else {
-                    0.0
-                };
-                let mut next_act_stack = [0.0 as Real; 8];
-                let mut next_act_heap = Vec::new();
-                let act_slice: &[Real] = if actnum == 0 {
-                    &[]
-                } else {
-                    let act_first = idx(model.actuator_actadr[i]);
-                    if model.actuator_actearly[i] {
-                        if actnum <= next_act_stack.len() {
-                            for (k, slot) in next_act_stack[..actnum].iter_mut().enumerate() {
-                                *slot = next_activation(
-                                    model,
-                                    data,
-                                    i,
-                                    act_first + k,
-                                    data.act_dot[act_first + k],
-                                );
-                            }
-                            &next_act_stack[..actnum]
+
+            let dynprm = &model.actuator_dynprm[MJ_NDYN * i..MJ_NDYN * (i + 1)];
+            let gainprm = &model.actuator_gainprm[MJ_NGAIN * i..MJ_NGAIN * (i + 1)];
+            let gaintype = GainType::try_from(model.actuator_gaintype[i]);
+            let actnum = idx(model.actuator_actnum[i]);
+
+            let gain = match gaintype {
+                Ok(GainType::Fixed) => gainprm[0],
+                Ok(GainType::Pid) => 0.0,
+                Ok(GainType::Affine) => {
+                    gainprm[0]
+                        + gainprm[1] * data.actuator_length[oadr]
+                        + gainprm[2] * data.actuator_velocity[oadr]
+                }
+                Ok(GainType::Muscle) => muscle_gain(
+                    data.actuator_length[oadr],
+                    data.actuator_velocity[oadr],
+                    &slice2(&model.actuator_lengthrange, 2 * oadr),
+                    model.actuator_acc0[oadr],
+                    gainprm,
+                ),
+                Ok(GainType::DcMotor) => {
+                    let r = dcmotor_resistance(model, data, i);
+                    let k = gainprm[1];
+                    let slots = dcmotor_slots(dynprm, gainprm);
+                    let g = if dynprm[0] > 0.0 { k } else { k / r };
+                    let cnum = idx(model.actuator_ctrlnum[i]);
+                    if model.actuator_ctrlspec[i] != ctrl_input::VOLTAGE && cnum > 0 {
+                        let x_i = if slots.integral >= 0 {
+                            data.act[idx(model.actuator_actadr[i] + slots.integral)]
                         } else {
-                            next_act_heap.reserve_exact(actnum);
-                            for k in 0..actnum {
-                                next_act_heap.push(next_activation(
-                                    model,
-                                    data,
-                                    i,
-                                    act_first + k,
-                                    data.act_dot[act_first + k],
-                                ));
-                            }
-                            &next_act_heap[..actnum]
-                        }
-                    } else {
-                        &data.act[act_first..act_first + actnum]
+                            0.0
+                        };
+                        st.ctrl[uadr] = dcmotor_voltage(
+                            &st.ctrl[uadr..uadr + cnum],
+                            model.actuator_ctrlspec[i],
+                            data.actuator_length[oadr],
+                            data.actuator_velocity[oadr],
+                            x_i,
+                            gainprm,
+                        );
                     }
-                };
-                let view = ActuatorView {
-                    model,
-                    data,
-                    actuator_id: i,
-                    length: data.actuator_length[oadr],
-                    velocity: data.actuator_velocity[oadr],
-                    ctrl: ctrl_val,
-                    act: act_slice,
-                };
-                let force = plugin.compute_force(view);
-                data.actuator_force[oadr] = force;
-            }
-            continue;
-        }
-
-        let uadr = idx(model.actuator_ctrladr[i]);
-        let oadr = idx(model.actuator_outadr[i]);
-
-        // SO(3) geodesic orientation servo.
-        if model.actuator_gaintype[i] == (GainType::So3 as i32) {
-            let q_tgt = if model.actuator_ctrlspec[i] == (CtrlChart::Quat as i32) {
-                let mut q = slice4(&ctrl, uadr);
-                let _ = normalize4(&mut q);
-                q
-            } else {
-                let u = if model.actuator_dyntype[i] == (DynType::None as i32) {
-                    slice3(&ctrl, uadr)
-                } else {
-                    let act_adr = idx(model.actuator_actadr[i]);
-                    if model.actuator_actearly[i] {
-                        [
-                            next_activation(model, data, i, act_adr, data.act_dot[act_adr]),
-                            next_activation(model, data, i, act_adr + 1, data.act_dot[act_adr + 1]),
-                            next_activation(model, data, i, act_adr + 2, data.act_dot[act_adr + 2]),
-                        ]
-                    } else {
-                        slice3(&data.act, act_adr)
-                    }
-                };
-                expmap_2_quat(&u)
+                    g
+                }
+                Ok(GainType::So3 | GainType::User) | Err(_) => 1.0,
             };
 
-            let q_cur = expmap_2_quat(&slice3(&data.actuator_length, oadr));
-            let err = sub_quat(&q_tgt, &q_cur);
-            let kp = model.actuator_gainprm[MJ_NGAIN * i];
-            let prm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
-            for k in 0..3 {
-                data.actuator_force[oadr + k] =
-                    kp * err[k] + prm[0] + prm[2] * data.actuator_velocity[oadr + k];
-            }
-            continue;
-        }
+            let dcmotor_no_current = gaintype == Ok(GainType::DcMotor) && dynprm[0] <= 0.0;
 
-        if ntendon > 0
-            && !tendon_frclimited
-            && model.actuator_trntype[i] == (TrnType::Tendon as i32)
-        {
-            tendon_frclimited = model.tendon_actfrclimited[idx(model.actuator_trnid[2 * i])];
-        }
-
-        let dynprm = &model.actuator_dynprm[MJ_NDYN * i..MJ_NDYN * (i + 1)];
-        let gainprm = &model.actuator_gainprm[MJ_NGAIN * i..MJ_NGAIN * (i + 1)];
-        let gaintype = GainType::try_from(model.actuator_gaintype[i]);
-        let actnum = idx(model.actuator_actnum[i]);
-
-        let gain = match gaintype {
-            Ok(GainType::Fixed) => gainprm[0],
-            Ok(GainType::Pid) => 0.0,
-            Ok(GainType::Affine) => {
-                gainprm[0]
-                    + gainprm[1] * data.actuator_length[oadr]
-                    + gainprm[2] * data.actuator_velocity[oadr]
-            }
-            Ok(GainType::Muscle) => muscle_gain(
-                data.actuator_length[oadr],
-                data.actuator_velocity[oadr],
-                &slice2(&model.actuator_lengthrange, 2 * oadr),
-                model.actuator_acc0[oadr],
-                gainprm,
-            ),
-            Ok(GainType::DcMotor) => {
-                let r = dcmotor_resistance(model, data, i);
-                let k = gainprm[1];
-                let slots = dcmotor_slots(dynprm, gainprm);
-                let g = if dynprm[0] > 0.0 { k } else { k / r };
+            if gaintype == Ok(GainType::Pid) {
+                let prm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
                 let cnum = idx(model.actuator_ctrlnum[i]);
-                if model.actuator_ctrlspec[i] != ctrl_input::VOLTAGE && cnum > 0 {
-                    let x_i = if slots.integral >= 0 {
-                        data.act[idx(model.actuator_actadr[i] + slots.integral)]
+                let u4 =
+                    unpack_servo_inputs(&st.ctrl[uadr..uadr + cnum], model.actuator_ctrlspec[i]);
+                let qref = wrap_act_setpoint(model, i, u4[0], data.actuator_length[oadr]);
+                let vref = u4[1];
+                let ff = u4[2];
+                data.actuator_force[oadr] = -prm[1] * qref - prm[2] * vref + ff;
+
+                if actnum > 0 && gainprm[0] > 0.0 {
+                    let act_adr = idx(model.actuator_actadr[i]) + actnum - 1;
+                    let z = if model.actuator_actearly[i] {
+                        next_activation(model, data, i, act_adr, data.act_dot[act_adr])
+                    } else {
+                        data.act[act_adr]
+                    };
+                    data.actuator_force[oadr] += gainprm[0] * z;
+                }
+            } else {
+                let raw_input = if actnum == 0 || dcmotor_no_current {
+                    if model.actuator_ctrlnum[i] > 0 {
+                        st.ctrl[uadr]
                     } else {
                         0.0
-                    };
-                    ctrl[uadr] = dcmotor_voltage(
-                        &ctrl[uadr..uadr + cnum],
-                        model.actuator_ctrlspec[i],
-                        data.actuator_length[oadr],
-                        data.actuator_velocity[oadr],
-                        x_i,
-                        gainprm,
-                    );
-                }
-                g
-            }
-            Ok(GainType::So3 | GainType::User) | Err(_) => 1.0,
-        };
-
-        let dcmotor_no_current = gaintype == Ok(GainType::DcMotor) && dynprm[0] <= 0.0;
-
-        if gaintype == Ok(GainType::Pid) {
-            let prm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
-            let cnum = idx(model.actuator_ctrlnum[i]);
-            let u4 = unpack_servo_inputs(&ctrl[uadr..uadr + cnum], model.actuator_ctrlspec[i]);
-            let qref = wrap_act_setpoint(model, i, u4[0], data.actuator_length[oadr]);
-            let vref = u4[1];
-            let ff = u4[2];
-            data.actuator_force[oadr] = -prm[1] * qref - prm[2] * vref + ff;
-
-            if actnum > 0 && gainprm[0] > 0.0 {
-                let act_adr = idx(model.actuator_actadr[i]) + actnum - 1;
-                let z = if model.actuator_actearly[i] {
-                    next_activation(model, data, i, act_adr, data.act_dot[act_adr])
+                    }
                 } else {
-                    data.act[act_adr]
+                    let act_adr = idx(model.actuator_actadr[i]) + actnum - 1;
+                    if model.actuator_actearly[i] {
+                        next_activation(model, data, i, act_adr, data.act_dot[act_adr])
+                    } else {
+                        data.act[act_adr]
+                    }
                 };
-                data.actuator_force[oadr] += gainprm[0] * z;
+                let input = wrap_act_setpoint(model, i, raw_input, data.actuator_length[oadr]);
+                data.actuator_force[oadr] = gain * input;
             }
-        } else {
-            let raw_input = if actnum == 0 || dcmotor_no_current {
-                if model.actuator_ctrlnum[i] > 0 {
-                    ctrl[uadr]
-                } else {
-                    0.0
+
+            let biasprm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
+            let bias = match BiasType::try_from(model.actuator_biastype[i]) {
+                Ok(BiasType::None | BiasType::So3 | BiasType::User) | Err(_) => 0.0,
+                Ok(BiasType::Affine) => {
+                    biasprm[0]
+                        + biasprm[1] * data.actuator_length[oadr]
+                        + biasprm[2] * data.actuator_velocity[oadr]
                 }
-            } else {
-                let act_adr = idx(model.actuator_actadr[i]) + actnum - 1;
-                if model.actuator_actearly[i] {
-                    next_activation(model, data, i, act_adr, data.act_dot[act_adr])
-                } else {
-                    data.act[act_adr]
+                Ok(BiasType::Muscle) => muscle_bias(
+                    data.actuator_length[oadr],
+                    &slice2(&model.actuator_lengthrange, 2 * oadr),
+                    model.actuator_acc0[oadr],
+                    biasprm,
+                ),
+                Ok(BiasType::DcMotor) => {
+                    let te = model.actuator_dynprm[MJ_NDYN * i];
+                    if te <= 0.0 {
+                        -gain * gainprm[1] * data.actuator_velocity[oadr]
+                    } else {
+                        0.0
+                    }
                 }
             };
-            let input = wrap_act_setpoint(model, i, raw_input, data.actuator_length[oadr]);
-            data.actuator_force[oadr] = gain * input;
+
+            data.actuator_force[oadr] += bias;
         }
 
-        let biasprm = &model.actuator_biasprm[MJ_NBIAS * i..MJ_NBIAS * (i + 1)];
-        let bias = match BiasType::try_from(model.actuator_biastype[i]) {
-            Ok(BiasType::None | BiasType::So3 | BiasType::User) | Err(_) => 0.0,
-            Ok(BiasType::Affine) => {
-                biasprm[0]
-                    + biasprm[1] * data.actuator_length[oadr]
-                    + biasprm[2] * data.actuator_velocity[oadr]
-            }
-            Ok(BiasType::Muscle) => muscle_bias(
-                data.actuator_length[oadr],
-                &slice2(&model.actuator_lengthrange, 2 * oadr),
-                model.actuator_acc0[oadr],
-                biasprm,
-            ),
-            Ok(BiasType::DcMotor) => {
-                let te = model.actuator_dynprm[MJ_NDYN * i];
-                if te <= 0.0 {
-                    -gain * gainprm[1] * data.actuator_velocity[oadr]
-                } else {
-                    0.0
-                }
-            }
-        };
-
-        data.actuator_force[oadr] += bias;
-    }
-
-    if tendon_frclimited {
-        clamp_tendon_act_force(model, &mut data.actuator_force[..nout]);
-    }
+        if tendon_frclimited {
+            clamp_tendon_act_force(
+                model,
+                &mut data.actuator_force[..nout],
+                &mut st.tendon_total_force,
+            );
+        }
+    });
     clamp_act_force(model, &mut data.actuator_force[..nout]);
 
     let mut force_buf = core::mem::take(&mut data.actuator_force);
@@ -1506,31 +1604,34 @@ fn fwd_acceleration_impl(model: &MjModel, data: &mut MjData, skip_smooth: i32) {
             return;
         }
 
-        let mut qfrc_eff = vec![0.0 as Real; full_nv];
-        if sleep_filter {
-            let nv_awake = idx(data.nv_awake);
-            let awake = &data.dof_awake_ind[..nv_awake];
-            add_ind(&mut qfrc_eff, &data.qfrc_smooth, &data.efm_c, awake);
-            if !data.efm_ca.is_empty() {
-                add_to_ind(&mut qfrc_eff, &data.efm_ca, awake);
+        with_slot::<ForwardScratch, _>(data, SLOT_FORWARD, |data, sc| {
+            let st = &mut sc.step;
+            reuse_zero(&mut st.qfrc_eff, full_nv);
+            if sleep_filter {
+                let nv_awake = idx(data.nv_awake);
+                let awake = &data.dof_awake_ind[..nv_awake];
+                add_ind(&mut st.qfrc_eff, &data.qfrc_smooth, &data.efm_c, awake);
+                if !data.efm_ca.is_empty() {
+                    add_to_ind(&mut st.qfrc_eff, &data.efm_ca, awake);
+                }
+                reuse_zero(&mut st.qacc_eff, full_nv);
+                eff_solve(model, data, &mut st.qacc_eff, &st.qfrc_eff);
+                let awake = &data.dof_awake_ind[..nv_awake];
+                copy_ind(&mut data.qacc_smooth, &st.qacc_eff, awake);
+            } else {
+                add(
+                    &mut st.qfrc_eff[..full_nv],
+                    &data.qfrc_smooth[..full_nv],
+                    &data.efm_c[..full_nv],
+                );
+                if !data.efm_ca.is_empty() {
+                    add_to(&mut st.qfrc_eff[..full_nv], &data.efm_ca[..full_nv]);
+                }
+                let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
+                eff_solve(model, data, &mut qacc_smooth[..full_nv], &st.qfrc_eff);
+                data.qacc_smooth = qacc_smooth;
             }
-            let mut qacc_eff = vec![0.0 as Real; full_nv];
-            eff_solve(model, data, &mut qacc_eff, &qfrc_eff);
-            let awake = &data.dof_awake_ind[..nv_awake];
-            copy_ind(&mut data.qacc_smooth, &qacc_eff, awake);
-        } else {
-            add(
-                &mut qfrc_eff[..full_nv],
-                &data.qfrc_smooth[..full_nv],
-                &data.efm_c[..full_nv],
-            );
-            if !data.efm_ca.is_empty() {
-                add_to(&mut qfrc_eff[..full_nv], &data.efm_ca[..full_nv]);
-            }
-            let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
-            eff_solve(model, data, &mut qacc_smooth[..full_nv], &qfrc_eff);
-            data.qacc_smooth = qacc_smooth;
-        }
+        });
         return;
     }
 
@@ -1590,53 +1691,66 @@ fn warmstart(model: &MjModel, data: &mut MjData) {
 
     copy(&mut data.qacc[..nv], &data.qacc_warmstart[..nv]);
 
-    let mut jar = vec![0.0 as Real; nefc];
-    mul_jac_vec(model, data, &mut jar, &data.qacc_warmstart[..nv]);
-    sub_from(&mut jar, &data.efc_aref[..nefc]);
+    with_slot::<ForwardScratch, _>(data, SLOT_FORWARD, |data, sc| {
+        let st = &mut sc.step;
+        reuse_zero(&mut st.jar, nefc);
+        mul_jac_vec(model, data, &mut st.jar, &data.qacc_warmstart[..nv]);
+        sub_from(&mut st.jar, &data.efc_aref[..nefc]);
 
-    let mut cost_warmstart: Real = 0.0;
-    constraint_update(model, data, &jar, Some(&mut cost_warmstart));
+        let mut cost_warmstart: Real = 0.0;
+        constraint_update(model, data, &st.jar, Some(&mut cost_warmstart));
 
-    if model.opt.solver == (SolverType::Pgs as i32) {
-        let mut pgs_warmstart = dot(&data.efc_force[..nefc], &data.efc_b[..nefc]);
-        let mut arf = vec![0.0 as Real; nefc];
-        if is_sparse(model) {
-            mul_mat_vec_sparse(
-                &mut arf,
-                &data.efc_AR,
-                &data.efc_force[..nefc],
-                nefc,
-                &data.efc_AR_rownnz[..nefc],
-                &data.efc_AR_rowadr[..nefc],
-                &data.efc_AR_colind,
-                None,
-            );
+        if model.opt.solver == (SolverType::Pgs as i32) {
+            let mut pgs_warmstart = dot(&data.efc_force[..nefc], &data.efc_b[..nefc]);
+            reuse_zero(&mut st.arf, nefc);
+            if is_sparse(model) {
+                mul_mat_vec_sparse(
+                    &mut st.arf,
+                    &data.efc_AR,
+                    &data.efc_force[..nefc],
+                    nefc,
+                    &data.efc_AR_rownnz[..nefc],
+                    &data.efc_AR_rowadr[..nefc],
+                    &data.efc_AR_colind,
+                    None,
+                );
+            } else {
+                mul_mat_vec(
+                    &mut st.arf,
+                    &data.efc_AR,
+                    &data.efc_force[..nefc],
+                    nefc,
+                    nefc,
+                );
+            }
+            pgs_warmstart += dot(&data.efc_force[..nefc], &st.arf) / 2.0;
+
+            if pgs_warmstart > 0.0 {
+                zero(&mut data.efc_force[..nefc]);
+            }
         } else {
-            mul_mat_vec(&mut arf, &data.efc_AR, &data.efc_force[..nefc], nefc, nefc);
-        }
-        pgs_warmstart += dot(&data.efc_force[..nefc], &arf) / 2.0;
+            reuse_zero(&mut st.da, nv);
+            reuse_zero(&mut st.mda, nv);
+            sub(
+                &mut st.da,
+                &data.qacc_warmstart[..nv],
+                &data.qacc_smooth[..nv],
+            );
+            mul_m(model, data, &mut st.mda, &st.da);
+            if data.efm_active != 0 {
+                eff_mul_add(model, data, &mut st.mda, &st.da, true);
+            }
+            cost_warmstart += dot(&st.da, &st.mda) / 2.0;
 
-        if pgs_warmstart > 0.0 {
-            zero(&mut data.efc_force[..nefc]);
-        }
-    } else {
-        let mut da = vec![0.0 as Real; nv];
-        let mut mda = vec![0.0 as Real; nv];
-        sub(&mut da, &data.qacc_warmstart[..nv], &data.qacc_smooth[..nv]);
-        mul_m(model, data, &mut mda, &da);
-        if data.efm_active != 0 {
-            eff_mul_add(model, data, &mut mda, &da, true);
-        }
-        cost_warmstart += dot(&da, &mda) / 2.0;
+            reuse_slice(&mut st.efc_b, &data.efc_b[..nefc]);
+            let mut cost_smooth: Real = 0.0;
+            constraint_update(model, data, &st.efc_b, Some(&mut cost_smooth));
 
-        let efc_b = data.efc_b[..nefc].to_vec();
-        let mut cost_smooth: Real = 0.0;
-        constraint_update(model, data, &efc_b, Some(&mut cost_smooth));
-
-        if cost_warmstart > cost_smooth {
-            copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
+            if cost_warmstart > cost_smooth {
+                copy(&mut data.qacc[..nv], &data.qacc_smooth[..nv]);
+            }
         }
-    }
+    });
 
     // `constraint_update` populates `qfrc_constraint`; `fwd_constraint_core` owns `qfrc_constraint`
     // and expects unconstrained tail DOFs to remain zero when islands scatter only `nidof` DOFs.
@@ -1668,31 +1782,34 @@ fn discrete_gyro(model: &MjModel, data: &mut MjData) {
         return;
     }
 
-    let mut jnts = vec![0_usize; ntree];
-    let njnt = free_gyro_joints(model, data, &mut jnts);
-    for &j in &jnts[..njnt] {
-        let mut a_mat = [0.0 as Real; 36];
-        if !free_mhat(model, data, j, model.opt.timestep, &mut a_mat, true) {
-            continue;
-        }
+    with_slot::<ForwardScratch, _>(data, SLOT_FORWARD, |data, sc| {
+        let st = &mut sc.step;
+        reuse_zero(&mut st.jnts, ntree);
+        let njnt = free_gyro_joints(model, data, &mut st.jnts);
+        for &j in &st.jnts[..njnt] {
+            let mut a_mat = [0.0 as Real; 36];
+            if !free_mhat(model, data, j, model.opt.timestep, &mut a_mat, true) {
+                continue;
+            }
 
-        let adr = idx(model.jnt_dofadr[j]);
-        let mut rhs = [0.0 as Real; 6];
-        add(
-            &mut rhs,
-            &data.qfrc_smooth[adr..adr + 6],
-            &data.efm_c[adr..adr + 6],
-        );
-        if !data.efm_ca.is_empty() {
-            add_to(&mut rhs, &data.efm_ca[adr..adr + 6]);
-        }
+            let adr = idx(model.jnt_dofadr[j]);
+            let mut rhs = [0.0 as Real; 6];
+            add(
+                &mut rhs,
+                &data.qfrc_smooth[adr..adr + 6],
+                &data.efm_c[adr..adr + 6],
+            );
+            if !data.efm_ca.is_empty() {
+                add_to(&mut rhs, &data.efm_ca[adr..adr + 6]);
+            }
 
-        let mut pivot = [0_usize; 6];
-        if factor_lu6(&mut a_mat, &mut pivot) {
-            let x = solve_lu6(&a_mat, &rhs, &pivot);
-            data.qacc[adr..adr + 6].copy_from_slice(&x);
+            let mut pivot = [0_usize; 6];
+            if factor_lu6(&mut a_mat, &mut pivot) {
+                let x = solve_lu6(&a_mat, &rhs, &pivot);
+                data.qacc[adr..adr + 6].copy_from_slice(&x);
+            }
         }
-    }
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1928,12 +2045,12 @@ fn is_delayed_sensor_due(model: &MjModel, data: &MjData, i: usize) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn advance_start(
+fn advance_history_and_act(
     model: &MjModel,
     data: &mut MjData,
     act_dot: &[Real],
     sensordata_delay: Option<&[Real]>,
-    from_rk4: bool,
+    sensor_tmp: &mut Vec<Real>,
 ) {
     let nactuator = mjsize_usize(model.nactuator);
     let nsensor = mjsize_usize(model.nsensor);
@@ -1992,12 +2109,12 @@ fn advance_start(
                     }
                     delay_offset += dim;
                 } else {
-                    let mut tmp = vec![0.0 as Real; dim];
-                    compute_sensor(model, data, i, &mut tmp);
+                    reuse_zero(sensor_tmp, dim);
+                    compute_sensor(model, data, i, sensor_tmp);
                     let t = data.time;
                     let slot = history_insert(&mut data.history[hadr..], nsample, dim, t);
                     if slot.len() >= dim {
-                        slot[..dim].copy_from_slice(&tmp);
+                        slot[..dim].copy_from_slice(sensor_tmp);
                     }
                 }
             } else {
@@ -2061,7 +2178,14 @@ fn advance_start(
             }
         }
     }
+}
 
+fn advance_sleep(
+    model: &MjModel,
+    data: &mut MjData,
+    from_rk4: bool,
+    mut sc: Box<ForwardScratch>,
+) -> Box<ForwardScratch> {
     // Put islands to sleep according to velocity tolerance (`D-RK4-SLEEP`: under `RK4`, re-evaluate
     // from `Stage::None` so position-dependent kinematics correspond to `X[0]` rather than stage 3;
     // temporarily hide newly-created `tree_asleep >= 0` cycles across `forward_skip(Stage::None)`
@@ -2070,19 +2194,23 @@ fn advance_start(
     if sleep(model, data).unwrap_or(0) > 0 {
         let ntree = mjsize_usize(model.ntree);
         if from_rk4 {
-            let mut newly_slept = Vec::new();
+            sc.advance.newly_slept.clear();
             for i in 0..ntree {
                 if data.tree_asleep[i] >= 0 && data.tree_awake[i] != 0 {
-                    newly_slept.push((i, data.tree_asleep[i]));
+                    sc.advance.newly_slept.push((i, data.tree_asleep[i]));
                     data.tree_asleep[i] = -1;
                 }
             }
+            data.scratch.put_slot(SLOT_FORWARD, sc);
             forward_skip(model, data, Stage::None, false);
-            for (i, cycle_next) in newly_slept {
+            sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+            for &(i, cycle_next) in &sc.advance.newly_slept {
                 data.tree_asleep[i] = cycle_next;
             }
         } else {
+            data.scratch.put_slot(SLOT_FORWARD, sc);
             forward_skip(model, data, Stage::Pos, false);
+            sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
         }
 
         for i in 0..ntree {
@@ -2096,6 +2224,7 @@ fn advance_start(
         data.flg_rnepost = false;
         update_sleep(model, data);
     }
+    sc
 }
 
 /// Gram determinant and optional gradient for 6 squared edge lengths in `mj_stretchEdges[1]` order.
@@ -2124,7 +2253,12 @@ fn gram_det_3d(grad: Option<&mut [Real; 6]>, q: &[Real; 6]) -> Real {
 }
 
 #[allow(clippy::too_many_lines)]
-fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
+fn advance_finish_with_scratch(
+    model: &MjModel,
+    data: &mut MjData,
+    qvel: &[Real],
+    work: &mut AdvanceWork,
+) {
     data.time += model.opt.timestep;
 
     let nflex = mjsize_usize(model.nflex);
@@ -2142,7 +2276,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
             {
                 continue;
             }
-            let _ = rod_chain_advance_state(model, data, f);
+            let _ = rod_chain_advance_state_with_scratch(model, data, f, &mut work.rod);
         }
     }
 
@@ -2277,11 +2411,11 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                 let k_adr = idx(model.flex_stiffnessadr[f]);
                 let k_all = &model.flex_stiffness[k_adr..];
 
-                let mut xpos_g = vec![0.0 as Real; 3 * nodenum];
-                let mut xpos_e = vec![0.0 as Real; 3 * npe];
-                let mut xpos0_e = vec![0.0 as Real; 3 * npe];
-                let mut displ_e = vec![0.0 as Real; 3 * npe];
-                let mut gindices = vec![0_usize; npe];
+                reuse_zero(&mut work.xpos_g, 3 * nodenum);
+                reuse_zero(&mut work.xpos_e, 3 * npe);
+                reuse_zero(&mut work.xpos0_e, 3 * npe);
+                reuse_zero(&mut work.displ_e, 3 * npe);
+                reuse_zero(&mut work.gindices, npe);
 
                 for i in 0..nodenum {
                     let bid_raw = bodyid[i];
@@ -2327,7 +2461,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         }
                         add_to_scl3(&mut pnode, &vnode, model.opt.timestep);
                     }
-                    xpos_g[3 * i..3 * i + 3].copy_from_slice(&pnode);
+                    work.xpos_g[3 * i..3 * i + 3].copy_from_slice(&pnode);
                 }
 
                 let elem_stride = 9 * npe * npe;
@@ -2348,31 +2482,31 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         ci,
                         cj,
                         ck,
-                        &xpos_g,
+                        &work.xpos_g,
                         None,
                         xpos0,
-                        &mut xpos_e,
+                        &mut work.xpos_e,
                         None,
-                        &mut xpos0_e,
-                        &mut gindices,
+                        &mut work.xpos0_e,
+                        &mut work.gindices,
                     );
 
                     for n in 0..npe {
-                        let rotated = rot_vec_quat(&slice3(&xpos_e, 3 * n), &quat);
-                        xpos_e[3 * n..3 * n + 3].copy_from_slice(&rotated);
-                        let disp = sub3(&rotated, &slice3(&xpos0_e, 3 * n));
-                        displ_e[3 * n..3 * n + 3].copy_from_slice(&disp);
+                        let rotated = rot_vec_quat(&slice3(&work.xpos_e, 3 * n), &quat);
+                        work.xpos_e[3 * n..3 * n + 3].copy_from_slice(&rotated);
+                        let disp = sub3(&rotated, &slice3(&work.xpos0_e, 3 * n));
+                        work.displ_e[3 * n..3 * n + 3].copy_from_slice(&disp);
                     }
 
-                    let dx = xpos0_e[3 * (npe - 1)] - xpos0_e[0];
-                    let dy = xpos0_e[3 * (npe - 1) + 1] - xpos0_e[1];
-                    let dz = xpos0_e[3 * (npe - 1) + 2] - xpos0_e[2];
+                    let dx = work.xpos0_e[3 * (npe - 1)] - work.xpos0_e[0];
+                    let dy = work.xpos0_e[3 * (npe - 1) + 1] - work.xpos0_e[1];
+                    let dz = work.xpos0_e[3 * (npe - 1) + 2] - work.xpos0_e[2];
                     if dx <= MJ_MINVAL || dy <= MJ_MINVAL || dz <= MJ_MINVAL {
                         continue;
                     }
                     let p_center = [0.5, 0.5, 0.5];
                     let mut grad_d = [0.0 as Real; 9];
-                    def_gradient(&mut grad_d, &p_center, &displ_e, order);
+                    def_gradient(&mut grad_d, &p_center, &work.displ_e, order);
 
                     let sp = &mut data.plastic[p_adr + 6 * fe..p_adr + 6 * (fe + 1)];
                     let e_el = [
@@ -2420,7 +2554,7 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
             let is_cage = model.flex_interp[f] < 0;
             if !is_cage && model.flex_dim[f] == 1 {
                 if (mode & 1) != 0 {
-                    rod_plastic_return(model, data, f, qvel);
+                    rod_plastic_return_with_scratch(model, data, f, qvel, &mut work.rod);
                 }
                 continue;
             }
@@ -2447,28 +2581,33 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                 idx(model.flex_elemnum[f])
             };
 
-            let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
-            let mut cage_rest = Vec::new();
-            if let Some(ref topo) = cage_topo {
-                cage_rest.resize(edgenum, 0.0);
-                flex_cage_edge_len0(model, f, &topo.edge, edgenum, &mut cage_rest);
+            if is_cage {
+                flex_cage_topo_model_into(model, f, true, &mut work.cage_topo);
+                reuse_zero(&mut work.cage_rest, edgenum);
+                flex_cage_edge_len0(
+                    model,
+                    f,
+                    &work.cage_topo.topo.edge,
+                    edgenum,
+                    &mut work.cage_rest,
+                );
             }
 
-            let mut xpos = vec![0.0 as Real; 3 * vertnum];
+            reuse_zero(&mut work.xpos, 3 * vertnum);
             if is_cage {
-                let mut npos0 = vec![0.0 as Real; 3 * vertnum];
-                flex_gather_state(model, data, f, &mut npos0, None);
-                let mut nvel = vec![0.0 as Real; 3 * vertnum];
-                flex_node_gather(model, data, f, &mut nvel, qvel);
-                add_scl(&mut xpos, &npos0, &nvel, model.opt.timestep);
+                reuse_zero(&mut work.npos0, 3 * vertnum);
+                flex_gather_state(model, data, f, &mut work.npos0, None);
+                reuse_zero(&mut work.vel, 3 * vertnum);
+                flex_node_gather(model, data, f, &mut work.vel, qvel);
+                add_scl(&mut work.xpos, &work.npos0, &work.vel, model.opt.timestep);
             } else {
-                let mut vvel = vec![0.0 as Real; 3 * vertnum];
-                flex_gather(model, data, f, &mut vvel, qvel);
+                reuse_zero(&mut work.vel, 3 * vertnum);
+                flex_gather_with_scratch(model, data, f, &mut work.vel, qvel, &mut work.node_buf);
                 let vadr = idx(model.flex_vertadr[f]);
                 add_scl(
-                    &mut xpos,
+                    &mut work.xpos,
                     &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)],
-                    &vvel,
+                    &work.vel,
                     model.opt.timestep,
                 );
             }
@@ -2478,28 +2617,31 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
             let stretch_pnum = if (mode & 2) != 0 { nedge * elemnum } else { 0 };
             if stretch_pnum > 0 && stiffnessadr >= 0 {
                 let k_all = &model.flex_stiffness[idx(stiffnessadr)..];
-                let (eelem, edges, rest): (&[i32], &[i32], &[Real]) =
-                    if let Some(ref topo) = cage_topo {
-                        (&topo.elemedge, &topo.edge, &cage_rest)
-                    } else {
-                        let eeadr = idx(model.flex_elemedgeadr[f]);
-                        let eadr = idx(model.flex_edgeadr[f]);
-                        (
-                            &model.flex_elemedge[eeadr..],
-                            &model.flex_edge[2 * eadr..],
-                            &model.flexedge_length0[eadr..],
-                        )
-                    };
+                let (eelem, edges, rest): (&[i32], &[i32], &[Real]) = if is_cage {
+                    (
+                        &work.cage_topo.topo.elemedge,
+                        &work.cage_topo.topo.edge,
+                        &work.cage_rest,
+                    )
+                } else {
+                    let eeadr = idx(model.flex_elemedgeadr[f]);
+                    let eadr = idx(model.flex_edgeadr[f]);
+                    (
+                        &model.flex_elemedge[eeadr..],
+                        &model.flex_edge[2 * eadr..],
+                        &model.flexedge_length0[eadr..],
+                    )
+                };
                 let stride = if dim == 2 { 21_usize } else { 24_usize };
 
-                let mut deformed_sq = vec![0.0 as Real; edgenum];
-                let mut rest_sq = vec![0.0 as Real; edgenum];
+                reuse_zero(&mut work.deformed_sq, edgenum);
+                reuse_zero(&mut work.rest_sq, edgenum);
                 for e in 0..edgenum {
                     let v0 = idx(edges[2 * e]);
                     let v1 = idx(edges[2 * e + 1]);
-                    let diff = sub3(&slice3(&xpos, 3 * v1), &slice3(&xpos, 3 * v0));
-                    deformed_sq[e] = dot3(&diff, &diff);
-                    rest_sq[e] = rest[e] * rest[e];
+                    let diff = sub3(&slice3(&work.xpos, 3 * v1), &slice3(&work.xpos, 3 * v0));
+                    work.deformed_sq[e] = dot3(&diff, &diff);
+                    work.rest_sq[e] = rest[e] * rest[e];
                 }
 
                 let min_ratio = f64_to_real(0.99);
@@ -2518,8 +2660,8 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                     if dim == 3 {
                         for e in 0..6 {
                             let ei = idx(te[e]);
-                            g[e] = rest_sq[ei];
-                            s_el[e] = deformed_sq[ei] - g[e] - splastic[e];
+                            g[e] = work.rest_sq[ei];
+                            s_el[e] = work.deformed_sq[ei] - g[e] - splastic[e];
                         }
                         f_vec = stretch_tension6(packed, &s_el);
                         h_vec = stretch_tension6(packed, &g);
@@ -2569,8 +2711,8 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         let mut s3 = [0.0 as Real; 3];
                         for e in 0..3 {
                             let ei = idx(te[e]);
-                            g3[e] = rest_sq[ei];
-                            s3[e] = deformed_sq[ei] - g3[e] - splastic[e];
+                            g3[e] = work.rest_sq[ei];
+                            s3[e] = work.deformed_sq[ei] - g3[e] - splastic[e];
                             g[e] = g3[e];
                             s_el[e] = s3[e];
                         }
@@ -2685,17 +2827,20 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                 if thickness > MJ_MINVAL {
                     let bend_base = p_adr + stretch_pnum;
                     let b_all = &model.flex_bending[idx(bendingadr)..];
-                    let (bedgebase, bflapbase, rest): (&[i32], &[i32], &[Real]) =
-                        if let Some(ref topo) = cage_topo {
-                            (&topo.edge, &topo.edgeflap, &cage_rest)
-                        } else {
-                            let eadr = idx(model.flex_edgeadr[f]);
-                            (
-                                &model.flex_edge[2 * eadr..],
-                                &model.flex_edgeflap[2 * eadr..],
-                                &model.flexedge_length0[eadr..],
-                            )
-                        };
+                    let (bedgebase, bflapbase, rest): (&[i32], &[i32], &[Real]) = if is_cage {
+                        (
+                            &work.cage_topo.topo.edge,
+                            &work.cage_topo.topo.edgeflap,
+                            &work.cage_rest,
+                        )
+                    } else {
+                        let eadr = idx(model.flex_edgeadr[f]);
+                        (
+                            &model.flex_edge[2 * eadr..],
+                            &model.flex_edgeflap[2 * eadr..],
+                            &model.flexedge_length0[eadr..],
+                        )
+                    };
                     let kappa_yield = 2.0 * yld_bend / thickness;
                     let mut dummy_grad = [[0.0 as Real; 3]; 4];
 
@@ -2709,10 +2854,10 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
                         let v2 = idx(bflapbase[2 * e]);
                         let v3 = idx(v3_raw);
 
-                        let x0 = slice3(&xpos, 3 * v0);
-                        let x1 = slice3(&xpos, 3 * v1);
-                        let x2 = slice3(&xpos, 3 * v2);
-                        let x3 = slice3(&xpos, 3 * v3);
+                        let x0 = slice3(&work.xpos, 3 * v0);
+                        let x1 = slice3(&work.xpos, 3 * v1);
+                        let x2 = slice3(&work.xpos, 3 * v2);
+                        let x3 = slice3(&work.xpos, 3 * v3);
                         let Some(theta) = dihedral_angle_grad(&x0, &x1, &x2, &x3, &mut dummy_grad)
                         else {
                             continue;
@@ -2743,17 +2888,14 @@ fn advance_finish(model: &MjModel, data: &mut MjData, qvel: &[Real]) {
     }
 }
 
-fn advance_with_delay(
+fn advance_integrate_and_finish(
     model: &MjModel,
     data: &mut MjData,
-    act_dot: &[Real],
     qacc: &[Real],
     qvel: Option<&[Real]>,
-    sensordata_delay: Option<&[Real]>,
-    from_rk4: bool,
+    adv: &mut AdvanceScratch,
 ) {
     let nv = mjsize_usize(model.nv);
-    advance_start(model, data, act_dot, sensordata_delay, from_rk4);
 
     let sleep_filter =
         model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.ntree_awake) < model.ntree;
@@ -2784,7 +2926,7 @@ fn advance_with_delay(
             body_ind,
             nbody,
         );
-        advance_finish(model, data, v);
+        advance_finish_with_scratch(model, data, v, &mut adv.work);
     } else {
         let mut qpos = core::mem::take(&mut data.qpos);
         let body_ind = sleep_filter.then_some(&data.body_awake_ind[..nbody]);
@@ -2797,8 +2939,8 @@ fn advance_with_delay(
             nbody,
         );
         data.qpos = qpos;
-        let v_snapshot = data.qvel[..nv].to_vec();
-        advance_finish(model, data, &v_snapshot);
+        reuse_slice(&mut adv.v_snapshot, &data.qvel[..nv]);
+        advance_finish_with_scratch(model, data, &adv.v_snapshot, &mut adv.work);
     }
 
     copy(&mut data.qacc_warmstart[..nv], &data.qacc[..nv]);
@@ -2813,7 +2955,11 @@ pub fn advance(
     qacc: &[Real],
     qvel: Option<&[Real]>,
 ) {
-    advance_with_delay(model, data, act_dot, qacc, qvel, None, false);
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    advance_history_and_act(model, data, act_dot, None, &mut sc.advance.sensor_tmp);
+    sc = advance_sleep(model, data, false, sc);
+    advance_integrate_and_finish(model, data, qacc, qvel, &mut sc.advance);
+    data.scratch.put_slot(SLOT_FORWARD, sc);
 }
 
 /// Commit a position-level verified endpoint (`qpos`, `qvel`, effective `qacc`) after updating
@@ -2829,10 +2975,13 @@ pub fn commit(
     let nq = mjsize_usize(model.nq);
     let nv = mjsize_usize(model.nv);
     copy(&mut data.qacc[..nv], &qacc[..nv]);
-    advance_start(model, data, act_dot, None, false);
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    advance_history_and_act(model, data, act_dot, None, &mut sc.advance.sensor_tmp);
+    sc = advance_sleep(model, data, false, sc);
     copy(&mut data.qpos[..nq], &qpos[..nq]);
     copy(&mut data.qvel[..nv], &qvel[..nv]);
-    advance_finish(model, data, &qvel[..nv]);
+    advance_finish_with_scratch(model, data, &qvel[..nv], &mut sc.advance.work);
+    data.scratch.put_slot(SLOT_FORWARD, sc);
 }
 
 // ------------------------------ Integrators ------------------------------
@@ -2873,8 +3022,9 @@ pub fn dof_damping_deriv(model: &MjModel, data: &MjData, dof: usize) -> Real {
 #[allow(clippy::too_many_lines, clippy::if_not_else)]
 pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
     let full_nv = mjsize_usize(model.nv);
-    let mut qfrc = vec![0.0 as Real; full_nv];
-    let mut qacc = vec![0.0 as Real; full_nv];
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    reuse_zero(&mut sc.integrator.qfrc, full_nv);
+    reuse_zero(&mut sc.integrator.qacc, full_nv);
 
     let sleep_filter =
         model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
@@ -2892,9 +3042,13 @@ pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
 
     if !dof_damping {
         if sleep_filter {
-            copy_ind(&mut qacc, &data.qacc, &data.dof_awake_ind[..nv]);
+            copy_ind(
+                &mut sc.integrator.qacc,
+                &data.qacc,
+                &data.dof_awake_ind[..nv],
+            );
         } else {
-            copy(&mut qacc[..nv], &data.qacc[..nv]);
+            copy(&mut sc.integrator.qacc[..nv], &data.qacc[..nv]);
         }
     } else {
         if !skipfactor {
@@ -2959,10 +3113,15 @@ pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
 
         if sleep_filter {
             let awake = &data.dof_awake_ind[..nv];
-            add_ind(&mut qfrc, &data.qfrc_smooth, &data.qfrc_constraint, awake);
-            copy_ind(&mut qacc, &qfrc, awake);
+            add_ind(
+                &mut sc.integrator.qfrc,
+                &data.qfrc_smooth,
+                &data.qfrc_constraint,
+                awake,
+            );
+            copy_ind(&mut sc.integrator.qacc, &sc.integrator.qfrc, awake);
             solve_ld(
-                &mut qacc,
+                &mut sc.integrator.qacc,
                 &data.qH,
                 &data.qHDiagInv,
                 nv,
@@ -2974,13 +3133,13 @@ pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
             );
         } else {
             add(
-                &mut qfrc[..nv],
+                &mut sc.integrator.qfrc[..nv],
                 &data.qfrc_smooth[..nv],
                 &data.qfrc_constraint[..nv],
             );
-            copy(&mut qacc[..nv], &qfrc[..nv]);
+            copy(&mut sc.integrator.qacc[..nv], &sc.integrator.qfrc[..nv]);
             solve_ld(
-                &mut qacc,
+                &mut sc.integrator.qacc,
                 &data.qH,
                 &data.qHDiagInv,
                 nv,
@@ -2993,8 +3152,17 @@ pub fn euler_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
         }
     }
 
-    let act_dot = data.act_dot.clone();
-    advance(model, data, &act_dot, &qacc, None);
+    reuse_slice(&mut sc.integrator.act_dot, &data.act_dot);
+    advance_history_and_act(
+        model,
+        data,
+        &sc.integrator.act_dot,
+        None,
+        &mut sc.advance.sensor_tmp,
+    );
+    sc = advance_sleep(model, data, false, sc);
+    advance_integrate_and_finish(model, data, &sc.integrator.qacc, None, &mut sc.advance);
+    data.scratch.put_slot(SLOT_FORWARD, sc);
 
     let tm_adv = &mut data.timer[TimerType::Advance as usize];
     tm_adv.number = tm_adv.number.saturating_add(1);
@@ -3007,9 +3175,20 @@ pub fn euler(model: &MjModel, data: &mut MjData) {
 
 /// 4.1 effective-metric `Discrete` integrator (`mj_discrete`).
 pub fn discrete(model: &MjModel, data: &mut MjData) {
-    let act_dot = data.act_dot.clone();
-    let qacc = data.qacc[..mjsize_usize(model.nv)].to_vec();
-    advance(model, data, &act_dot, &qacc, None);
+    let nv = mjsize_usize(model.nv);
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    reuse_slice(&mut sc.integrator.act_dot, &data.act_dot);
+    reuse_slice(&mut sc.integrator.qacc, &data.qacc[..nv]);
+    advance_history_and_act(
+        model,
+        data,
+        &sc.integrator.act_dot,
+        None,
+        &mut sc.advance.sensor_tmp,
+    );
+    sc = advance_sleep(model, data, false, sc);
+    advance_integrate_and_finish(model, data, &sc.integrator.qacc, None, &mut sc.advance);
+    data.scratch.put_slot(SLOT_FORWARD, sc);
     let tm_adv = &mut data.timer[TimerType::Advance as usize];
     tm_adv.number = tm_adv.number.saturating_add(1);
 }
@@ -3049,9 +3228,14 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
     let a_tab = RK4_A.map(f64_to_real);
     let b_tab = RK4_B.map(f64_to_real);
 
-    let mut dx = vec![0.0 as Real; 2 * nv + na];
-    let mut x_stages = vec![vec![0.0 as Real; nq + nv + na]; n];
-    let mut f_stages = vec![vec![0.0 as Real; nv + na]; n];
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    reuse_zero(&mut sc.rk4.dx, 2 * nv + na);
+    for stage in &mut sc.rk4.x_stages {
+        reuse_zero(stage, nq + nv + na);
+    }
+    for stage in &mut sc.rk4.f_stages {
+        reuse_zero(stage, nv + na);
+    }
 
     let mut c_nodes = [0.0 as Real; 3];
     let mut t_nodes = [0.0 as Real; 3];
@@ -3064,18 +3248,21 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
         t_nodes[i - 1] = data.time + sum * h;
     }
 
-    copy(&mut x_stages[0][..nq], &data.qpos[..nq]);
-    copy(&mut x_stages[0][nq..nq + nv], &data.qvel[..nv]);
-    copy(&mut f_stages[0][..nv], &data.qacc[..nv]);
+    copy(&mut sc.rk4.x_stages[0][..nq], &data.qpos[..nq]);
+    copy(&mut sc.rk4.x_stages[0][nq..nq + nv], &data.qvel[..nv]);
+    copy(&mut sc.rk4.f_stages[0][..nv], &data.qacc[..nv]);
     if na > 0 {
-        copy(&mut x_stages[0][nq + nv..nq + nv + na], &data.act[..na]);
-        copy(&mut f_stages[0][nv..nv + na], &data.act_dot[..na]);
+        copy(
+            &mut sc.rk4.x_stages[0][nq + nv..nq + nv + na],
+            &data.act[..na],
+        );
+        copy(&mut sc.rk4.f_stages[0][nv..nv + na], &data.act_dot[..na]);
     }
 
-    // Save stage-0 derived fields read by `advance_start` / `advance_finish`.
+    // Save stage-0 derived fields read by `advance_history_and_act` / `advance_finish_with_scratch`.
     let nout = mjsize_usize(model.nout);
-    let mut actuator_length0: Option<Vec<Real>> = None;
-    let mut actuator_velocity0: Option<Vec<Real>> = None;
+    let mut has_actuator_length0 = false;
+    let mut has_actuator_velocity0 = false;
     if na > 0 && nout > 0 && !model_disabled(model, DisableFlags::ACTUATION) {
         let mut save_len = false;
         let mut save_vel = false;
@@ -3093,33 +3280,52 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
             }
         }
         if save_len {
-            actuator_length0 = Some(data.actuator_length[..nout].to_vec());
+            reuse_slice(&mut sc.rk4.actuator_length0, &data.actuator_length[..nout]);
+            has_actuator_length0 = true;
         }
         if save_vel {
-            actuator_velocity0 = Some(data.actuator_velocity[..nout].to_vec());
+            reuse_slice(
+                &mut sc.rk4.actuator_velocity0,
+                &data.actuator_velocity[..nout],
+            );
+            has_actuator_velocity0 = true;
         }
     }
 
     let ntendon = mjsize_usize(model.ntendon);
     let njten = mjsize_usize(model.nJten);
-    let ten_length0 =
-        (model.nplastic > 0 && ntendon > 0).then(|| data.ten_length[..ntendon].to_vec());
-    let ten_j0 =
-        (model.nplastic > 0 && ntendon > 0 && njten > 0).then(|| data.ten_J[..njten].to_vec());
+    let has_ten_length0 = model.nplastic > 0 && ntendon > 0;
+    if has_ten_length0 {
+        reuse_slice(&mut sc.rk4.ten_length0, &data.ten_length[..ntendon]);
+    }
+    let has_ten_j0 = has_ten_length0 && njten > 0;
+    if has_ten_j0 {
+        reuse_slice(&mut sc.rk4.ten_j0, &data.ten_J[..njten]);
+    }
 
     let nflexvert = mjsize_usize(model.nflexvert);
     let nbody = mjsize_usize(model.nbody);
     let save_flex_plastic = model.nplastic > 0 && nflexvert > 0;
-    let flexvert_xpos0 = save_flex_plastic.then(|| data.flexvert_xpos[..3 * nflexvert].to_vec());
-    let cdof0 = (save_flex_plastic && nv > 0).then(|| data.cdof[..6 * nv].to_vec());
-    let subtree_com0 =
-        (save_flex_plastic && nbody > 0).then(|| data.subtree_com[..3 * nbody].to_vec());
-    let xpos0 = (save_flex_plastic && nbody > 0).then(|| data.xpos[..3 * nbody].to_vec());
-    let xquat0 = (save_flex_plastic && nbody > 0).then(|| data.xquat[..4 * nbody].to_vec());
-    let xmat0 = (save_flex_plastic && nbody > 0).then(|| data.xmat[..9 * nbody].to_vec());
+    if save_flex_plastic {
+        reuse_slice(
+            &mut sc.rk4.flexvert_xpos0,
+            &data.flexvert_xpos[..3 * nflexvert],
+        );
+    }
+    let has_cdof0 = save_flex_plastic && nv > 0;
+    if has_cdof0 {
+        reuse_slice(&mut sc.rk4.cdof0, &data.cdof[..6 * nv]);
+    }
+    let has_body0 = save_flex_plastic && nbody > 0;
+    if has_body0 {
+        reuse_slice(&mut sc.rk4.subtree_com0, &data.subtree_com[..3 * nbody]);
+        reuse_slice(&mut sc.rk4.xpos0, &data.xpos[..3 * nbody]);
+        reuse_slice(&mut sc.rk4.xquat0, &data.xquat[..4 * nbody]);
+        reuse_slice(&mut sc.rk4.xmat0, &data.xmat[..9 * nbody]);
+    }
 
     // Pre-evaluate due delayed sensors at stage 0 before stages 1..n-1 overwrite `data`.
-    let mut sensordata_delay0: Option<Vec<Real>> = None;
+    let mut has_sensordata_delay0 = false;
     if model.nhistory > 0 {
         let nsensor = mjsize_usize(model.nsensor);
         let mut ndelaydata = 0_usize;
@@ -3129,98 +3335,134 @@ pub fn runge_kutta(model: &MjModel, data: &mut MjData, n: usize) {
             }
         }
         if ndelaydata > 0 {
-            let mut buf = vec![0.0 as Real; ndelaydata];
+            reuse_zero(&mut sc.rk4.sensordata_delay0, ndelaydata);
             let mut offset = 0_usize;
             for i in 0..nsensor {
                 if is_delayed_sensor_due(model, data, i) {
                     let dim = idx(model.sensor_dim[i]);
-                    compute_sensor(model, data, i, &mut buf[offset..offset + dim]);
+                    compute_sensor(
+                        model,
+                        data,
+                        i,
+                        &mut sc.rk4.sensordata_delay0[offset..offset + dim],
+                    );
                     offset += dim;
                 }
             }
-            sensordata_delay0 = Some(buf);
+            has_sensordata_delay0 = true;
         }
     }
 
     for i in 1..n {
-        zero(&mut dx);
+        zero(&mut sc.rk4.dx);
         for j in 0..i {
             let w = a_tab[(i - 1) * (n - 1) + j];
-            add_to_scl(&mut dx[..nv], &x_stages[j][nq..nq + nv], w);
-            add_to_scl(&mut dx[nv..2 * nv + na], &f_stages[j][..nv + na], w);
+            add_to_scl(&mut sc.rk4.dx[..nv], &sc.rk4.x_stages[j][nq..nq + nv], w);
+            add_to_scl(
+                &mut sc.rk4.dx[nv..2 * nv + na],
+                &sc.rk4.f_stages[j][..nv + na],
+                w,
+            );
         }
 
-        let x0_copy = x_stages[0].clone();
-        x_stages[i].copy_from_slice(&x0_copy);
-        integrate_pos(model, &mut x_stages[i][..nq], &dx[..nv], h);
-        add_to_scl(&mut x_stages[i][nq..nq + nv + na], &dx[nv..2 * nv + na], h);
+        let (head, tail) = sc.rk4.x_stages.split_at_mut(i);
+        let x_i = &mut tail[0];
+        x_i.copy_from_slice(&head[0]);
+        integrate_pos(model, &mut x_i[..nq], &sc.rk4.dx[..nv], h);
+        add_to_scl(&mut x_i[nq..nq + nv + na], &sc.rk4.dx[nv..2 * nv + na], h);
 
-        copy(&mut data.qpos[..nq], &x_stages[i][..nq]);
-        copy(&mut data.qvel[..nv], &x_stages[i][nq..nq + nv]);
+        copy(&mut data.qpos[..nq], &x_i[..nq]);
+        copy(&mut data.qvel[..nv], &x_i[nq..nq + nv]);
         if na > 0 {
-            copy(&mut data.act[..na], &x_stages[i][nq + nv..nq + nv + na]);
+            copy(&mut data.act[..na], &x_i[nq + nv..nq + nv + na]);
         }
         data.time = t_nodes[i - 1];
 
-        rk_correct_vel(model, &mut x_stages[i][nq..nq + nv], &dx[..nv], h);
+        rk_correct_vel(model, &mut x_i[nq..nq + nv], &sc.rk4.dx[..nv], h);
 
+        data.scratch.put_slot(SLOT_FORWARD, sc);
         forward_skip(model, data, Stage::None, true);
-        copy(&mut f_stages[i][..nv], &data.qacc[..nv]);
+        sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+        copy(&mut sc.rk4.f_stages[i][..nv], &data.qacc[..nv]);
         if na > 0 {
-            copy(&mut f_stages[i][nv..nv + na], &data.act_dot[..na]);
+            copy(&mut sc.rk4.f_stages[i][nv..nv + na], &data.act_dot[..na]);
         }
     }
 
-    zero(&mut dx);
+    zero(&mut sc.rk4.dx);
     for j in 0..n {
         let w = b_tab[j];
-        add_to_scl(&mut dx[..nv], &x_stages[j][nq..nq + nv], w);
-        add_to_scl(&mut dx[nv..2 * nv + na], &f_stages[j][..nv + na], w);
+        add_to_scl(&mut sc.rk4.dx[..nv], &sc.rk4.x_stages[j][nq..nq + nv], w);
+        add_to_scl(
+            &mut sc.rk4.dx[nv..2 * nv + na],
+            &sc.rk4.f_stages[j][..nv + na],
+            w,
+        );
     }
 
     data.time = time0;
-    copy(&mut data.qpos[..nq], &x_stages[0][..nq]);
-    copy(&mut data.qvel[..nv], &x_stages[0][nq..nq + nv]);
+    copy(&mut data.qpos[..nq], &sc.rk4.x_stages[0][..nq]);
+    copy(&mut data.qvel[..nv], &sc.rk4.x_stages[0][nq..nq + nv]);
     if na > 0 {
-        copy(&mut data.act[..na], &x_stages[0][nq + nv..nq + nv + na]);
+        copy(
+            &mut data.act[..na],
+            &sc.rk4.x_stages[0][nq + nv..nq + nv + na],
+        );
     }
-    if let Some(ref len0) = actuator_length0 {
-        copy(&mut data.actuator_length[..nout], len0);
+    if has_actuator_length0 {
+        copy(&mut data.actuator_length[..nout], &sc.rk4.actuator_length0);
     }
-    if let Some(ref vel0) = actuator_velocity0 {
-        copy(&mut data.actuator_velocity[..nout], vel0);
+    if has_actuator_velocity0 {
+        copy(
+            &mut data.actuator_velocity[..nout],
+            &sc.rk4.actuator_velocity0,
+        );
     }
-    if let Some(ref tl0) = ten_length0 {
-        copy(&mut data.ten_length[..ntendon], tl0);
-        if let Some(ref tj0) = ten_j0 {
-            copy(&mut data.ten_J[..njten], tj0);
+    if has_ten_length0 {
+        copy(&mut data.ten_length[..ntendon], &sc.rk4.ten_length0);
+        if has_ten_j0 {
+            copy(&mut data.ten_J[..njten], &sc.rk4.ten_j0);
         }
     }
-    if let Some(ref fv0) = flexvert_xpos0 {
-        copy(&mut data.flexvert_xpos[..3 * nflexvert], fv0);
-        if let Some(ref c0) = cdof0 {
-            copy(&mut data.cdof[..6 * nv], c0);
+    if save_flex_plastic {
+        copy(
+            &mut data.flexvert_xpos[..3 * nflexvert],
+            &sc.rk4.flexvert_xpos0,
+        );
+        if has_cdof0 {
+            copy(&mut data.cdof[..6 * nv], &sc.rk4.cdof0);
         }
-        if let (Some(sc0), Some(xp0), Some(xq0), Some(xm0)) = (subtree_com0, xpos0, xquat0, xmat0) {
-            copy(&mut data.subtree_com[..3 * nbody], &sc0);
-            copy(&mut data.xpos[..3 * nbody], &xp0);
-            copy(&mut data.xquat[..4 * nbody], &xq0);
-            copy(&mut data.xmat[..9 * nbody], &xm0);
+        if has_body0 {
+            copy(&mut data.subtree_com[..3 * nbody], &sc.rk4.subtree_com0);
+            copy(&mut data.xpos[..3 * nbody], &sc.rk4.xpos0);
+            copy(&mut data.xquat[..4 * nbody], &sc.rk4.xquat0);
+            copy(&mut data.xmat[..9 * nbody], &sc.rk4.xmat0);
         }
     }
 
-    advance_with_delay(
+    let delay_slice = has_sensordata_delay0.then_some(sc.rk4.sensordata_delay0.as_slice());
+    advance_history_and_act(
         model,
         data,
-        &dx[2 * nv..2 * nv + na],
-        &dx[nv..2 * nv],
-        Some(&dx[..nv]),
-        sensordata_delay0.as_deref(),
-        true,
+        &sc.rk4.dx[2 * nv..2 * nv + na],
+        delay_slice,
+        &mut sc.advance.sensor_tmp,
+    );
+    sc = advance_sleep(model, data, true, sc);
+    advance_integrate_and_finish(
+        model,
+        data,
+        &sc.rk4.dx[nv..2 * nv],
+        Some(&sc.rk4.dx[..nv]),
+        &mut sc.advance,
     );
 
-    copy(&mut data.qacc[..nv], &dx[nv..2 * nv]);
-    copy(&mut data.qacc_warmstart[..nv], &f_stages[n - 1][..nv]);
+    copy(&mut data.qacc[..nv], &sc.rk4.dx[nv..2 * nv]);
+    copy(
+        &mut data.qacc_warmstart[..nv],
+        &sc.rk4.f_stages[n - 1][..nv],
+    );
+    data.scratch.put_slot(SLOT_FORWARD, sc);
 }
 
 /// Assemble `M - dt * qDeriv` into `mat` (`flg_full = true`: full asymmetric `nD` sparsity
@@ -3235,14 +3477,10 @@ pub fn implicit_matrix(model: &MjModel, data: &mut MjData, mat: &mut [Real], flg
         add_to_scl(&mut mat[..nd], &data.qDeriv[..nd], -model.opt.timestep);
     } else {
         let nc = mjsize_usize(model.nC);
-        let mut lower_deriv = vec![0.0 as Real; nc];
-        gather(&mut lower_deriv, &data.qDeriv, &model.mapD2M, nc);
-        add_scl(
-            &mut mat[..nc],
-            &data.M[..nc],
-            &lower_deriv,
-            -model.opt.timestep,
-        );
+        let neg_dt = -model.opt.timestep;
+        for i in 0..nc {
+            mat[i] = data.M[i] + data.qDeriv[idx(model.mapD2M[i])] * neg_dt;
+        }
     }
 }
 
@@ -3254,10 +3492,17 @@ pub fn implicit_matrix(model: &MjModel, data: &mut MjData, mat: &mut [Real], flg
 /// [`Integrator::ImplicitFast`].
 #[allow(clippy::too_many_lines)]
 pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
+    let is_implicit = match Integrator::try_from(model.opt.integrator) {
+        Ok(Integrator::Implicit) => true,
+        Ok(Integrator::ImplicitFast) => false,
+        _ => panic!("integrator must be implicit or implicitfast"),
+    };
+
     let full_nv = mjsize_usize(model.nv);
     let njnt = mjsize_usize(model.njnt);
-    let mut qfrc = vec![0.0 as Real; full_nv];
-    let mut qacc = vec![0.0 as Real; full_nv];
+    let mut sc = data.scratch.take_slot::<ForwardScratch>(SLOT_FORWARD);
+    reuse_zero(&mut sc.integrator.qfrc, full_nv);
+    reuse_zero(&mut sc.integrator.qacc, full_nv);
 
     let sleep_filter =
         model_enabled(model, EnableFlags::SLEEP) && MjSize::from(data.nv_awake) < model.nv;
@@ -3269,24 +3514,18 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
 
     if sleep_filter {
         add_ind(
-            &mut qfrc,
+            &mut sc.integrator.qfrc,
             &data.qfrc_smooth,
             &data.qfrc_constraint,
             &data.dof_awake_ind[..nv],
         );
     } else {
         add(
-            &mut qfrc[..nv],
+            &mut sc.integrator.qfrc[..nv],
             &data.qfrc_smooth[..nv],
             &data.qfrc_constraint[..nv],
         );
     }
-
-    let is_implicit = match Integrator::try_from(model.opt.integrator) {
-        Ok(Integrator::Implicit) => true,
-        Ok(Integrator::ImplicitFast) => false,
-        _ => panic!("integrator must be implicit or implicitfast"),
-    };
 
     if !skipfactor {
         if is_implicit {
@@ -3313,13 +3552,13 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
         }
 
         let clamped = if is_implicit {
-            let mut scratch = vec![0_i32; nv];
+            reuse_zero(&mut sc.integrator.lu_scratch, nv);
             let mut qlu = core::mem::take(&mut data.qLU);
             let res = if sleep_filter {
                 factor_lu_sparse(
                     &mut qlu,
                     nv,
-                    &mut scratch,
+                    &mut sc.integrator.lu_scratch,
                     &model.D_rownnz,
                     &model.D_rowadr,
                     &model.D_colind,
@@ -3329,7 +3568,7 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
                 factor_lu_sparse(
                     &mut qlu,
                     nv,
-                    &mut scratch,
+                    &mut sc.integrator.lu_scratch,
                     &model.D_rownnz,
                     &model.D_rowadr,
                     &model.D_colind,
@@ -3375,9 +3614,9 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
     if is_implicit {
         let awake = sleep_filter.then_some(&data.dof_awake_ind[..nv]);
         solve_lu_sparse(
-            &mut qacc,
+            &mut sc.integrator.qacc,
             &data.qLU,
-            &qfrc,
+            &sc.integrator.qfrc,
             nv,
             &model.D_rownnz,
             &model.D_rowadr,
@@ -3387,9 +3626,9 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
         );
     } else if sleep_filter {
         let awake = &data.dof_awake_ind[..nv];
-        copy_ind(&mut qacc, &qfrc, awake);
+        copy_ind(&mut sc.integrator.qacc, &sc.integrator.qfrc, awake);
         solve_ld(
-            &mut qacc,
+            &mut sc.integrator.qacc,
             &data.qH,
             &data.qHDiagInv,
             nv,
@@ -3400,9 +3639,9 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
             Some(awake),
         );
     } else {
-        copy(&mut qacc[..nv], &qfrc[..nv]);
+        copy(&mut sc.integrator.qacc[..nv], &sc.integrator.qfrc[..nv]);
         solve_ld(
-            &mut qacc,
+            &mut sc.integrator.qacc,
             &data.qH,
             &data.qHDiagInv,
             nv,
@@ -3425,15 +3664,24 @@ pub fn implicit_skip(model: &MjModel, data: &mut MjData, skipfactor: bool) {
             let mut pivot = [0_usize; 6];
             if factor_lu6(&mut a_mat, &mut pivot) {
                 let mut b_rhs = [0.0 as Real; 6];
-                b_rhs.copy_from_slice(&qfrc[adr..adr + 6]);
+                b_rhs.copy_from_slice(&sc.integrator.qfrc[adr..adr + 6]);
                 let x = solve_lu6(&a_mat, &b_rhs, &pivot);
-                qacc[adr..adr + 6].copy_from_slice(&x);
+                sc.integrator.qacc[adr..adr + 6].copy_from_slice(&x);
             }
         }
     }
 
-    let act_dot = data.act_dot.clone();
-    advance(model, data, &act_dot, &qacc, None);
+    reuse_slice(&mut sc.integrator.act_dot, &data.act_dot);
+    advance_history_and_act(
+        model,
+        data,
+        &sc.integrator.act_dot,
+        None,
+        &mut sc.advance.sensor_tmp,
+    );
+    sc = advance_sleep(model, data, false, sc);
+    advance_integrate_and_finish(model, data, &sc.integrator.qacc, None, &mut sc.advance);
+    data.scratch.put_slot(SLOT_FORWARD, sc);
 
     let tm_adv = &mut data.timer[TimerType::Advance as usize];
     tm_adv.number = tm_adv.number.saturating_add(1);

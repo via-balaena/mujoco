@@ -18,8 +18,8 @@ pub use compare::{
     compare_real_slice,
 };
 pub use data::{
-    MJ_TREE_AWAKE, MjContact, MjData, MjPreContact, MjSolverStat, MjTimerStat, MjWarningStat,
-    StateError, extract_state, state_size,
+    MJ_NSCRATCH_SLOTS, MJ_TREE_AWAKE, MjContact, MjData, MjDataScratch, MjPreContact, MjSolverStat,
+    MjTimerStat, MjWarningStat, StateError, extract_state, state_size,
 };
 pub use enums::*;
 pub use flags::{DisableFlags, EnableFlags, StateSpec};

@@ -256,6 +256,59 @@ impl FieldData {
         }
     }
 
+    /// Ensure this buffer contains at least `needed` elements, growing with zeros only when needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_len(&mut self, needed: usize) {
+        match self {
+            Self::Real(v) if v.len() < needed => v.resize(needed, 0.0 as Real),
+            Self::F32(v) if v.len() < needed => v.resize(needed, 0.0_f32),
+            Self::I32(v) if v.len() < needed => v.resize(needed, 0_i32),
+            Self::I64(v) if v.len() < needed => v.resize(needed, 0_i64),
+            Self::U8(v) if v.len() < needed => v.resize(needed, 0_u8),
+            Self::Bool(v) if v.len() < needed => v.resize(needed, false),
+            Self::Usize(v) if v.len() < needed => v.resize(needed, 0_usize),
+            _ => {}
+        }
+    }
+
+    /// Copy `count` scalar elements from `src[src_off..src_off + count]` into
+    /// `self[dst_off..dst_off + count]` without heap allocation.
+    pub(crate) fn copy_range_from(
+        &mut self,
+        dst_off: usize,
+        src: &Self,
+        src_off: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        match (self, src) {
+            (Self::Real(d), Self::Real(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::F32(d), Self::F32(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::I32(d), Self::I32(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::I64(d), Self::I64(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::U8(d), Self::U8(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::Bool(d), Self::Bool(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            (Self::Usize(d), Self::Usize(s)) => {
+                d[dst_off..dst_off + count].copy_from_slice(&s[src_off..src_off + count]);
+            }
+            _ => unreachable!("mismatched FieldData kinds"),
+        }
+    }
+
     /// Compare row `row_idx` (length `row_len`) against row `row_idx` of `other` bitwise.
     pub(crate) fn row_differs_from(&self, other: &Self, row_idx: usize, row_len: usize) -> bool {
         let lo = row_idx * row_len;
@@ -352,6 +405,7 @@ pub(crate) enum FieldSlice<'a> {
     I64(&'a [i64]),
     U8(&'a [u8]),
     Bool(&'a [bool]),
+    #[allow(dead_code)]
     Usize(&'a [usize]),
 }
 
@@ -382,34 +436,6 @@ impl FieldSliceMut<'_> {
             Self::U8(v) => v.copy_within(s_lo..s_hi, d_lo),
             Self::Bool(v) => v.copy_within(s_lo..s_hi, d_lo),
             Self::Usize(v) => v.copy_within(s_lo..s_hi, d_lo),
-        }
-    }
-
-    pub(crate) fn copy_row_from_slice(
-        &mut self,
-        dst_row: usize,
-        src: FieldSlice<'_>,
-        src_row: usize,
-        row_len: usize,
-    ) {
-        if row_len == 0 {
-            return;
-        }
-        let d_lo = dst_row * row_len;
-        let d_hi = d_lo + row_len;
-        let s_lo = src_row * row_len;
-        let s_hi = s_lo + row_len;
-        match (self, src) {
-            (Self::Real(d), FieldSlice::Real(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::F32(d), FieldSlice::F32(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::I32(d), FieldSlice::I32(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::I64(d), FieldSlice::I64(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::U8(d), FieldSlice::U8(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::Bool(d), FieldSlice::Bool(s)) => d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]),
-            (Self::Usize(d), FieldSlice::Usize(s)) => {
-                d[d_lo..d_hi].copy_from_slice(&s[s_lo..s_hi]);
-            }
-            _ => unreachable!("mismatched FieldSliceMut / FieldSlice kinds"),
         }
     }
 }

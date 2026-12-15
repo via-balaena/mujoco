@@ -20,12 +20,13 @@ pub use crate::core_util::{
     flex_cage_elem_num, flex_cage_quad_num, rod_box_size, rod_chain_twist_dof, rod_chain_twist_jnt,
     rod_clamped_ends, rod_edge_twist_jnt, rod_has_twist, rod_vert_elem, wrap_angle,
 };
-use crate::core_util::{eff_couplings, flex_gather, is_zero, x_poly_force};
+use crate::core_util::{eff_couplings, flex_gather_with_scratch, is_zero, x_poly_force};
 use crate::math::{
     add_scl3, add_to, add_to_scl, add_to_scl3, add_to3, add3, dist3, dot, dot3, mju_clip, mju_max,
     mju_min, mju_round, mul_mat_mat_t3, mul_mat_mat3, mul_mat_t_vec3, mul_mat_vec3, norm3,
     normalize3, scl3, sub_from3, sub3,
 };
+use crate::scratch::{reuse_cap, reuse_fill, reuse_zero};
 use crate::spatial::{cross, mul_quat, quat_2_mat, rot_vec_quat, try_make_frame};
 
 /// Relative zero-curvature smoothing parameter for curved 1D rod references (`mjROD_SMOOTH`).
@@ -1142,10 +1143,10 @@ pub fn flex_hessian(model: &MjModel, data: &mut MjData, f: usize) {
     };
 
     let nelem = idx(model.flex_elemnum[f]);
-    let mut edge_dsq: Vec<Real> = vec![0.0; nedgenum];
-    for (e, slot) in edge_dsq.iter_mut().enumerate() {
-        *slot = length[e] * length[e] - rest[e] * rest[e];
-    }
+    let edge_dsq = |e_raw: i32| -> Real {
+        let eid = idx(e_raw);
+        length[eid] * length[eid] - rest[eid] * rest[eid]
+    };
 
     let offdiag = &mut data.flexedge_hessian[9 * ea..9 * (ea + nedgenum)];
 
@@ -1162,11 +1163,11 @@ pub fn flex_hessian(model: &MjModel, data: &mut MjData, f: usize) {
             if let Some(pl) = plastic {
                 let ep = &pl[6 * t..6 * t + 6];
                 for e in 0..6 {
-                    elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                    elongation[e] = edge_dsq(te[e]) - ep[e];
                 }
             } else {
                 for e in 0..6 {
-                    elongation[e] = edge_dsq[idx(te[e])];
+                    elongation[e] = edge_dsq(te[e]);
                 }
             }
             let projected = snh_project(packed, &edges, &elongation, vert0, vert, &size);
@@ -1191,11 +1192,11 @@ pub fn flex_hessian(model: &MjModel, data: &mut MjData, f: usize) {
             if let Some(pl) = plastic {
                 let ep = &pl[6 * t..6 * t + 6];
                 for e in 0..6 {
-                    elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                    elongation[e] = edge_dsq(te[e]) - ep[e];
                 }
             } else {
                 for e in 0..6 {
-                    elongation[e] = edge_dsq[idx(te[e])];
+                    elongation[e] = edge_dsq(te[e]);
                 }
             }
             let mut tension = stretch_tension6(packed, &elongation);
@@ -1223,11 +1224,11 @@ pub fn flex_hessian(model: &MjModel, data: &mut MjData, f: usize) {
             if let Some(pl) = plastic {
                 let ep = &pl[3 * t..3 * t + 3];
                 for e in 0..3 {
-                    elongation[e] = edge_dsq[idx(te[e])] - ep[e];
+                    elongation[e] = edge_dsq(te[e]) - ep[e];
                 }
             } else {
                 for e in 0..3 {
-                    elongation[e] = edge_dsq[idx(te[e])];
+                    elongation[e] = edge_dsq(te[e]);
                 }
             }
             let metric = stretch_metric(packed, 3);
@@ -1430,14 +1431,30 @@ fn cage_emit_quad(
     }
 }
 
-/// Reconstruct coarse shell cage surface triangles (and optional edges/flaps) from `cellnum`
-/// `[cx, cy, cz]` and per-quad `diag` split flags (`mj_flexCageTopo`).
-#[must_use]
+/// Reusable scratch workspace for [`flex_cage_topo_into`] and [`flex_cage_topo_model_into`].
+#[derive(Default)]
+pub(crate) struct FlexCageTopoScratch {
+    pub(crate) topo: FlexCageTopo,
+    adj_cnt: Vec<usize>,
+    adj_to: Vec<i32>,
+    adj_id: Vec<i32>,
+}
+
+/// Zero-allocation scratch variant of [`flex_cage_topo`], populating `sc.topo`.
 #[allow(clippy::too_many_lines)]
-pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> FlexCageTopo {
+pub(crate) fn flex_cage_topo_into(
+    cellnum: &[i32; 3],
+    diag: &[bool],
+    want_edges: bool,
+    sc: &mut FlexCageTopoScratch,
+) {
     let (cx, cy, cz) = (cellnum[0], cellnum[1], cellnum[2]);
     if cx < 1 || cy < 1 || cz < 1 {
-        return FlexCageTopo::default();
+        sc.topo.elem.clear();
+        sc.topo.elemedge.clear();
+        sc.topo.edge.clear();
+        sc.topo.edgeflap.clear();
+        return;
     }
     let (nx, ny, nz) = (cx + 1, cy + 1, cz + 1);
     let (cx_u, cy_u, cz_u) = (idx(cx), idx(cy), idx(cz));
@@ -1446,39 +1463,19 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
     let ncg = 3 * nq;
     let nn = nq + 2;
 
-    let mut topo = FlexCageTopo {
-        elem: vec![0_i32; 3 * nce],
-        elemedge: if want_edges {
-            vec![0_i32; 3 * nce]
-        } else {
-            Vec::new()
-        },
-        edge: if want_edges {
-            vec![0_i32; 2 * ncg]
-        } else {
-            Vec::new()
-        },
-        edgeflap: if want_edges {
-            vec![0_i32; 2 * ncg]
-        } else {
-            Vec::new()
-        },
-    };
-    let mut adj_cnt = if want_edges {
-        vec![0_usize; nn]
+    reuse_zero(&mut sc.topo.elem, 3 * nce);
+    if want_edges {
+        reuse_zero(&mut sc.topo.elemedge, 3 * nce);
+        reuse_zero(&mut sc.topo.edge, 2 * ncg);
+        reuse_zero(&mut sc.topo.edgeflap, 2 * ncg);
+        reuse_zero(&mut sc.adj_cnt, nn);
+        reuse_zero(&mut sc.adj_to, 8 * nn);
+        reuse_zero(&mut sc.adj_id, 8 * nn);
     } else {
-        Vec::new()
-    };
-    let mut adj_to = if want_edges {
-        vec![0_i32; 8 * nn]
-    } else {
-        Vec::new()
-    };
-    let mut adj_id = if want_edges {
-        vec![0_i32; 8 * nn]
-    } else {
-        Vec::new()
-    };
+        sc.topo.elemedge.clear();
+        sc.topo.edge.clear();
+        sc.topo.edgeflap.clear();
+    }
 
     let mut qi = 0_usize;
     let mut nedge = 0_usize;
@@ -1493,11 +1490,11 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, 0, j + 1, k + 1),
                 box_surface_node_id(nx, ny, nz, 0, j + 1, k),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
@@ -1508,11 +1505,11 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, nx - 1, j + 1, k + 1),
                 box_surface_node_id(nx, ny, nz, nx - 1, j, k + 1),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
@@ -1529,11 +1526,11 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, i + 1, 0, k + 1),
                 box_surface_node_id(nx, ny, nz, i, 0, k + 1),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
@@ -1544,11 +1541,11 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, i + 1, ny - 1, k + 1),
                 box_surface_node_id(nx, ny, nz, i + 1, ny - 1, k),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
@@ -1565,11 +1562,11 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, i + 1, j + 1, 0),
                 box_surface_node_id(nx, ny, nz, i + 1, j, 0),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
@@ -1580,26 +1577,31 @@ pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> Fl
                 box_surface_node_id(nx, ny, nz, i + 1, j + 1, nz - 1),
                 box_surface_node_id(nx, ny, nz, i, j + 1, nz - 1),
                 diag,
-                &mut topo,
+                &mut sc.topo,
                 want_edges,
-                &mut adj_cnt,
-                &mut adj_to,
-                &mut adj_id,
+                &mut sc.adj_cnt,
+                &mut sc.adj_to,
+                &mut sc.adj_id,
                 &mut nedge,
             );
             qi += 1;
         }
     }
-
-    topo
 }
 
-/// Reconstruct coarse shell cage surface topology directly from `model` for shell cage flex `f`
-/// (`mj_flexCageTopoStack`).
-#[must_use]
-pub fn flex_cage_topo_model(model: &MjModel, f: usize, want_edges: bool) -> FlexCageTopo {
+/// Zero-allocation scratch variant of [`flex_cage_topo_model`], returning `true` when `flex_interp[f] < 0`.
+pub(crate) fn flex_cage_topo_model_into(
+    model: &MjModel,
+    f: usize,
+    want_edges: bool,
+    sc: &mut FlexCageTopoScratch,
+) -> bool {
     if model.flex_interp[f] >= 0 {
-        return FlexCageTopo::default();
+        sc.topo.elem.clear();
+        sc.topo.elemedge.clear();
+        sc.topo.edge.clear();
+        sc.topo.edgeflap.clear();
+        return false;
     }
     let cellnum = [
         model.flex_cellnum[3 * f],
@@ -1611,7 +1613,26 @@ pub fn flex_cage_topo_model(model: &MjModel, f: usize, want_edges: bool) -> Flex
         .ok()
         .and_then(|adr| model.flex_cagediag.get(adr..adr + nq))
         .unwrap_or(&[]);
-    flex_cage_topo(&cellnum, diag, want_edges)
+    flex_cage_topo_into(&cellnum, diag, want_edges, sc);
+    true
+}
+
+/// Reconstruct coarse shell cage surface triangles (and optional edges/flaps) from `cellnum`
+/// `[cx, cy, cz]` and per-quad `diag` split flags (`mj_flexCageTopo`).
+#[must_use]
+pub fn flex_cage_topo(cellnum: &[i32; 3], diag: &[bool], want_edges: bool) -> FlexCageTopo {
+    let mut sc = FlexCageTopoScratch::default();
+    flex_cage_topo_into(cellnum, diag, want_edges, &mut sc);
+    sc.topo
+}
+
+/// Reconstruct coarse shell cage surface topology directly from `model` for shell cage flex `f`
+/// (`mj_flexCageTopoStack`).
+#[must_use]
+pub fn flex_cage_topo_model(model: &MjModel, f: usize, want_edges: bool) -> FlexCageTopo {
+    let mut sc = FlexCageTopoScratch::default();
+    let _ = flex_cage_topo_model_into(model, f, want_edges, &mut sc);
+    sc.topo
 }
 
 /// Compute rest edge lengths of shell cage flex `f` from `model.flex_node0` (`mj_flexCageEdgeLen0`).
@@ -2377,6 +2398,38 @@ fn rod_any_normal(t: &[Real; 3], u_out: &mut [Real; 3], v_out: &mut [Real; 3]) {
     *v_out = cross(t, u_out);
 }
 
+/// Inner reusable scratch buffers for 1D `DER` rod chain evaluation.
+#[derive(Default)]
+pub(crate) struct RodChainWork {
+    xpos0: Vec<[Real; 3]>,
+    v_chain: Vec<usize>,
+    om0: Vec<Real>,
+    t_ref: Vec<[Real; 3]>,
+    u_ref: Vec<[Real; 3]>,
+    t_prev: Vec<[Real; 3]>,
+    t_edge: Vec<[Real; 3]>,
+    u_edge: Vec<[Real; 3]>,
+    v_edge: Vec<[Real; 3]>,
+    l_edge: Vec<Real>,
+    anchored: Vec<bool>,
+    dpsi: Vec<Real>,
+    theta: Vec<Real>,
+    kb_all: Vec<[Real; 3]>,
+    j_all: Vec<[Real; 27]>,
+    grad_theta: Vec<Real>,
+    g_edge: Vec<[Real; 3]>,
+}
+
+/// Reusable scratch workspace for 1D `DER` rod chain, spring, state-advance, and plasticity routines.
+#[derive(Default)]
+pub(crate) struct RodScratch {
+    pub(crate) work: RodChainWork,
+    ktheta: Vec<Real>,
+    next_state: Vec<Real>,
+    xpos: Vec<Real>,
+    node_buf: Vec<Real>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rod_chain_ref_frame(
     model: &MjModel,
@@ -2392,6 +2445,7 @@ fn rod_chain_ref_frame(
     mut t_ref: Option<&mut [[Real; 3]]>,
     mut u_ref: Option<&mut [[Real; 3]]>,
     mut om0: Option<&mut [Real]>,
+    xpos0: &mut Vec<[Real; 3]>,
 ) -> bool {
     let va = idx(model.flex_vertadr[f]);
     let b0 = model.flex_vertbodyid[va + v_chain[0]];
@@ -2399,7 +2453,7 @@ fn rod_chain_ref_frame(
     let (_, q0_b0) = rod_body_pose0(model, b0);
     let r0_0 = quat_2_mat(&q0_b0);
 
-    let mut xpos0: Vec<[Real; 3]> = Vec::with_capacity(nvert_ref);
+    reuse_cap(xpos0, nvert_ref);
     for &vk in v_chain.iter().take(nvert_ref) {
         xpos0.push(rod_vert_pos0(model, va + vk));
     }
@@ -2480,6 +2534,7 @@ fn rod_chain_views(
     mut ktheta_out: Option<&mut [Real]>,
     state_out: Option<&mut [Real]>,
     elem_mat_out: Option<&mut [Real]>,
+    work: &mut RodChainWork,
 ) -> bool {
     let Ok(bendingadr) = usize::try_from(model.flex_bendingadr[f]) else {
         return false;
@@ -2552,16 +2607,16 @@ fn rod_chain_views(
         energy_out.is_some() || frc.is_some() || qfrc_out.is_some() || state_out.is_some();
     let need_ref_chain = (need_eval && any_kb0) || tail_clamped;
 
-    let mut v_chain = vec![0_usize; nvert_chain];
-    for (h, slot) in v_chain.iter_mut().enumerate().take(nhinge) {
+    reuse_zero(&mut work.v_chain, nvert_chain);
+    for (h, slot) in work.v_chain.iter_mut().enumerate().take(nhinge) {
         *slot = idx(real_to_i32(b[1 + MJ_ROD_HINGE_SIZE * h]));
     }
-    v_chain[nhinge] = idx(real_to_i32(last_hinge[1]));
-    v_chain[nhinge + 1] = idx(real_to_i32(last_hinge[2]));
+    work.v_chain[nhinge] = idx(real_to_i32(last_hinge[1]));
+    work.v_chain[nhinge + 1] = idx(real_to_i32(last_hinge[2]));
 
-    let mut om0: Vec<Real> = vec![0.0; 2 * nhinge];
-    let mut t_ref: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-    let mut u_ref: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
+    reuse_zero(&mut work.om0, 2 * nhinge);
+    reuse_zero(&mut work.t_ref, nedge);
+    reuse_zero(&mut work.u_ref, nedge);
     let mut frame_loc: [Real; 9] = [0.0; 9];
     let mut u_loc: [Real; 3] = [0.0; 3];
     let mut v_loc: [Real; 3] = [0.0; 3];
@@ -2569,16 +2624,17 @@ fn rod_chain_views(
         model,
         f,
         b,
-        &v_chain,
+        &work.v_chain,
         nhinge,
         need_ref_chain,
         need_eval,
         &mut frame_loc,
         &mut u_loc,
         &mut v_loc,
-        Some(&mut t_ref),
-        Some(&mut u_ref),
-        Some(&mut om0),
+        Some(&mut work.t_ref),
+        Some(&mut work.u_ref),
+        Some(&mut work.om0),
+        &mut work.xpos0,
     ) {
         return false;
     }
@@ -2592,21 +2648,21 @@ fn rod_chain_views(
         let r0_t = quat_2_mat(&qt);
         let xmat_bt = slice9(view.xmat, 9 * idx(b_tail));
         let r_rel = mul_mat_mat_t3(&xmat_bt, &r0_t);
-        tt_ref = mul_mat_vec3(&r_rel, &t_ref[nhinge]);
-        ut_ref = mul_mat_vec3(&r_rel, &u_ref[nhinge]);
+        tt_ref = mul_mat_vec3(&r_rel, &work.t_ref[nhinge]);
+        ut_ref = mul_mat_vec3(&r_rel, &work.u_ref[nhinge]);
     }
 
-    let mut t_prev: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-    let mut t_edge: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-    let mut u_edge: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-    let mut v_edge: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-    let mut l_edge: Vec<Real> = vec![0.0; nedge];
+    reuse_zero(&mut work.t_prev, nedge);
+    reuse_zero(&mut work.t_edge, nedge);
+    reuse_zero(&mut work.u_edge, nedge);
+    reuse_zero(&mut work.v_edge, nedge);
+    reuse_zero(&mut work.l_edge, nedge);
     for e in 0..nedge {
-        let p_next = slice3(xpos, 3 * v_chain[e + 1]);
-        let p_curr = slice3(xpos, 3 * v_chain[e]);
-        t_edge[e] = sub3(&p_next, &p_curr);
-        l_edge[e] = normalize3(&mut t_edge[e]);
-        if l_edge[e] < MJ_MINVAL {
+        let p_next = slice3(xpos, 3 * work.v_chain[e + 1]);
+        let p_curr = slice3(xpos, 3 * work.v_chain[e]);
+        work.t_edge[e] = sub3(&p_next, &p_curr);
+        work.l_edge[e] = normalize3(&mut work.t_edge[e]);
+        if work.l_edge[e] < MJ_MINVAL {
             return false;
         }
     }
@@ -2619,82 +2675,95 @@ fn rod_chain_views(
         None
     };
 
-    let mut anchored = vec![false; nedge];
+    reuse_fill(&mut work.anchored, nedge, false);
     for e in 0..nedge {
-        let te = t_edge[e];
+        let te = work.t_edge[e];
         if (e == 0 && root_clamped) || (e == nhinge && tail_clamped) {
             let (tc, uc) = if e == 0 {
                 (&t0_ref, &u0_ref)
             } else {
                 (&tt_ref, &ut_ref)
             };
-            t_prev[e] = *tc;
-            anchored[e] = true;
-            if !rod_parallel_transport(tc, &te, uc, &mut u_edge[e], &mut v_edge[e]) {
+            work.t_prev[e] = *tc;
+            work.anchored[e] = true;
+            if !rod_parallel_transport(tc, &te, uc, &mut work.u_edge[e], &mut work.v_edge[e]) {
                 return false;
             }
             continue;
         }
         if state.is_some()
             && let Some((st_t, st_u)) = rod_edge_state(model, view.plastic, f, e)
-            && rod_parallel_transport(&st_t, &te, &st_u, &mut u_edge[e], &mut v_edge[e])
+            && rod_parallel_transport(&st_t, &te, &st_u, &mut work.u_edge[e], &mut work.v_edge[e])
         {
-            t_prev[e] = st_t;
-            anchored[e] = true;
+            work.t_prev[e] = st_t;
+            work.anchored[e] = true;
             continue;
         }
-        anchored[e] = false;
-        t_prev[e] = te;
+        work.anchored[e] = false;
+        work.t_prev[e] = te;
         let ok = if e > 0 {
-            let prev_t = t_edge[e - 1];
-            let prev_u = u_edge[e - 1];
-            rod_parallel_transport(&prev_t, &te, &prev_u, &mut u_edge[e], &mut v_edge[e])
+            let prev_t = work.t_edge[e - 1];
+            let prev_u = work.u_edge[e - 1];
+            rod_parallel_transport(
+                &prev_t,
+                &te,
+                &prev_u,
+                &mut work.u_edge[e],
+                &mut work.v_edge[e],
+            )
         } else {
-            rod_parallel_transport(&t_ref[0], &te, &u_ref[0], &mut u_edge[0], &mut v_edge[0])
+            rod_parallel_transport(
+                &work.t_ref[0],
+                &te,
+                &work.u_ref[0],
+                &mut work.u_edge[0],
+                &mut work.v_edge[0],
+            )
         };
         if !ok {
-            rod_any_normal(&te, &mut u_edge[e], &mut v_edge[e]);
+            rod_any_normal(&te, &mut work.u_edge[e], &mut work.v_edge[e]);
         }
     }
 
     let psi_state = state.map(|st| &st[6 * nedge..]);
-    let mut dpsi: Vec<Real> = vec![0.0; nhinge];
+    reuse_zero(&mut work.dpsi, nhinge);
     if need_dpsi {
         for h in 0..nhinge {
             let mut u_trans: [Real; 3] = [0.0; 3];
             let mut v_trans: [Real; 3] = [0.0; 3];
             if !rod_parallel_transport(
-                &t_edge[h],
-                &t_edge[h + 1],
-                &u_edge[h],
+                &work.t_edge[h],
+                &work.t_edge[h + 1],
+                &work.u_edge[h],
                 &mut u_trans,
                 &mut v_trans,
             ) {
                 return false;
             }
-            dpsi[h] = dot3(&u_edge[h + 1], &v_trans).atan2(dot3(&u_edge[h + 1], &u_trans));
+            work.dpsi[h] =
+                dot3(&work.u_edge[h + 1], &v_trans).atan2(dot3(&work.u_edge[h + 1], &u_trans));
             if let Some(ps) = psi_state
-                && anchored[h]
-                && anchored[h + 1]
+                && work.anchored[h]
+                && work.anchored[h + 1]
             {
-                let jump = dpsi[h] - ps[h];
-                dpsi[h] -= (2.0 * MJ_PI) * i32_to_real(mju_round(jump / (2.0 * MJ_PI)));
+                let jump = work.dpsi[h] - ps[h];
+                work.dpsi[h] -= (2.0 * MJ_PI) * i32_to_real(mju_round(jump / (2.0 * MJ_PI)));
             }
         }
     }
     if let Some(st_out) = state_out {
         for e in 0..nedge {
-            st_out[6 * e..6 * e + 3].copy_from_slice(&t_edge[e]);
-            st_out[6 * e + 3..6 * e + 6].copy_from_slice(&u_edge[e]);
+            st_out[6 * e..6 * e + 3].copy_from_slice(&work.t_edge[e]);
+            st_out[6 * e + 3..6 * e + 6].copy_from_slice(&work.u_edge[e]);
         }
-        st_out[6 * nedge..6 * nedge + nhinge].copy_from_slice(&dpsi);
+        st_out[6 * nedge..6 * nedge + nhinge].copy_from_slice(&work.dpsi);
     }
     if !need_eval && elem_mat_out.is_none() {
         return true;
     }
 
-    let mut theta: Vec<Real> = vec![0.0; nedge];
-    for (e, slot) in theta.iter_mut().enumerate() {
+    reuse_zero(&mut work.theta, nedge);
+    for (e, slot) in work.theta.iter_mut().enumerate() {
         if let Some(jnt) = rod_edge_twist_jnt_raw(model, b, nhinge, root_clamped, e) {
             let qadr = idx(model.jnt_qposadr[jnt]);
             *slot = view.qpos[qadr] - model.qpos0[qadr];
@@ -2703,28 +2772,32 @@ fn rod_chain_views(
 
     let mut energy: Real = 0.0;
     if need_eval {
-        let mut kb_all: Vec<[Real; 3]> = vec![[0.0; 3]; nhinge];
-        let mut j_all: Vec<[Real; 27]> = if need_j {
-            vec![[0.0; 27]; nhinge]
+        reuse_zero(&mut work.kb_all, nhinge);
+        if need_j {
+            reuse_zero(&mut work.j_all, nhinge);
         } else {
-            Vec::new()
-        };
+            work.j_all.clear();
+        }
         for h in 0..nhinge {
-            let p0 = slice3(xpos, 3 * v_chain[h]);
-            let p1 = slice3(xpos, 3 * v_chain[h + 1]);
-            let p2 = slice3(xpos, 3 * v_chain[h + 2]);
-            let j_opt = if need_j { Some(&mut j_all[h]) } else { None };
-            if !rod_hinge(&p0, &p1, &p2, &mut kb_all[h], j_opt) {
+            let p0 = slice3(xpos, 3 * work.v_chain[h]);
+            let p1 = slice3(xpos, 3 * work.v_chain[h + 1]);
+            let p2 = slice3(xpos, 3 * work.v_chain[h + 2]);
+            let j_opt = if need_j {
+                Some(&mut work.j_all[h])
+            } else {
+                None
+            };
+            if !rod_hinge(&p0, &p1, &p2, &mut work.kb_all[h], j_opt) {
                 return false;
             }
         }
 
-        let mut grad_theta: Vec<Real> = vec![0.0; nedge];
-        let mut g_edge: Vec<[Real; 3]> = if frc.is_some() {
-            vec![[0.0; 3]; nedge]
+        reuse_zero(&mut work.grad_theta, nedge);
+        if frc.is_some() {
+            reuse_zero(&mut work.g_edge, nedge);
         } else {
-            Vec::new()
-        };
+            work.g_edge.clear();
+        }
         if let Some(ref mut kth_out) = ktheta_out {
             kth_out[..nedge].fill(0.0);
         }
@@ -2745,20 +2818,20 @@ fn rod_chain_views(
             } else {
                 0.0
             };
-            let w1_0 = om0[2 * h] + bend_plastic.map_or(0.0, |bp| bp[3 * h]);
-            let w2_0 = om0[2 * h + 1] + bend_plastic.map_or(0.0, |bp| bp[3 * h + 1]);
+            let w1_0 = work.om0[2 * h] + bend_plastic.map_or(0.0, |bp| bp[3 * h]);
+            let w2_0 = work.om0[2 * h + 1] + bend_plastic.map_or(0.0, |bp| bp[3 * h + 1]);
 
             let mut g_kb: [Real; 3] = [0.0; 3];
             let mut wk_h: [Real; 9] = [0.0; 9];
             let mut wd_h: [Real; 9] = [0.0; 9];
             for side in 0..2 {
                 let e = h + side;
-                let ue = &u_edge[e];
-                let ve = &v_edge[e];
-                let om_e0 = dot3(&kb_all[h], ue);
-                let om_e1 = dot3(&kb_all[h], ve);
-                let ce = theta[e].cos();
-                let se = theta[e].sin();
+                let ue = &work.u_edge[e];
+                let ve = &work.v_edge[e];
+                let om_e0 = dot3(&work.kb_all[h], ue);
+                let om_e1 = dot3(&work.kb_all[h], ve);
+                let ce = work.theta[e].cos();
+                let se = work.theta[e].sin();
                 let mut m1: [Real; 3] = [0.0; 3];
                 let mut m2: [Real; 3] = [0.0; 3];
                 for c in 0..3 {
@@ -2791,7 +2864,7 @@ fn rod_chain_views(
                     }
                 }
                 let de_dtheta = k1 * dw1 * w2 - k2 * dw2 * w1;
-                grad_theta[e] += de_dtheta;
+                work.grad_theta[e] += de_dtheta;
 
                 if let Some(ref mut kth_out) = ktheta_out
                     && (any_aniso || any_kb0 || bend_plastic.is_some())
@@ -2803,17 +2876,21 @@ fn rod_chain_views(
 
             if need_dpsi {
                 let dtheta_p = bend_plastic.map_or(0.0, |bp| bp[3 * h + 2]);
-                let dtheta = theta[h + 1] - theta[h] + dpsi[h] - dtheta_p;
+                let dtheta = work.theta[h + 1] - work.theta[h] + work.dpsi[h] - dtheta_p;
                 energy += kt * dtheta * dtheta;
                 let tau_h = 2.0 * kt * dtheta;
-                grad_theta[h] -= tau_h;
-                grad_theta[h + 1] += tau_h;
+                work.grad_theta[h] -= tau_h;
+                work.grad_theta[h + 1] += tau_h;
                 if frc.is_some() {
-                    add_to_scl3(&mut g_edge[h], &kb_all[h], tau_h / (2.0 * l_edge[h]));
                     add_to_scl3(
-                        &mut g_edge[h + 1],
-                        &kb_all[h],
-                        tau_h / (2.0 * l_edge[h + 1]),
+                        &mut work.g_edge[h],
+                        &work.kb_all[h],
+                        tau_h / (2.0 * work.l_edge[h]),
+                    );
+                    add_to_scl3(
+                        &mut work.g_edge[h + 1],
+                        &work.kb_all[h],
+                        tau_h / (2.0 * work.l_edge[h + 1]),
                     );
                 }
             }
@@ -2822,11 +2899,15 @@ fn rod_chain_views(
                 wk[9 * h..9 * h + 9].copy_from_slice(&wk_h);
             }
             if let Some(ref mut wd) = wd_out {
-                let r = norm3(&kb_all[h]);
+                let r = norm3(&work.kb_all[h]);
                 if r < MJ_MINVAL {
                     wd[9 * h..9 * h + 9].copy_from_slice(&wd_h);
                 } else {
-                    let n = [kb_all[h][0] / r, kb_all[h][1] / r, kb_all[h][2] / r];
+                    let n = [
+                        work.kb_all[h][0] / r,
+                        work.kb_all[h][1] / r,
+                        work.kb_all[h][2] / r,
+                    ];
                     let wn = mul_mat_vec3(&wd_h, &n);
                     let keff2 = dot3(&n, &wn);
                     for (r_i, &nr) in n.iter().enumerate() {
@@ -2837,9 +2918,9 @@ fn rod_chain_views(
                 }
             }
             if let Some(ref mut frc_out) = frc {
-                let j_h = &j_all[h];
+                let j_h = &work.j_all[h];
                 for i in 0..3 {
-                    let vbase = 3 * v_chain[h + i];
+                    let vbase = 3 * work.v_chain[h + i];
                     for c in 0..3 {
                         for (r, &g_r) in g_kb.iter().enumerate() {
                             frc_out[vbase + c] -= j_h[9 * r + 3 * i + c] * g_r;
@@ -2850,7 +2931,7 @@ fn rod_chain_views(
         }
 
         if let Some(ref mut qf) = qfrc_out {
-            for (e, &gt) in grad_theta.iter().enumerate() {
+            for (e, &gt) in work.grad_theta.iter().enumerate() {
                 if let Some(jnt) = rod_edge_twist_jnt_raw(model, b, nhinge, root_clamped, e) {
                     qf[idx(model.jnt_dofadr[jnt])] -= gt;
                 }
@@ -2859,16 +2940,16 @@ fn rod_chain_views(
 
         if let Some(ref mut frc_out) = frc {
             for e in 0..nedge {
-                if grad_theta[e] != 0.0 {
-                    let cross_e = cross(&t_prev[e], &t_edge[e]);
-                    let denom_e = l_edge[e] * (1.0 + dot3(&t_prev[e], &t_edge[e]));
+                if work.grad_theta[e] != 0.0 {
+                    let cross_e = cross(&work.t_prev[e], &work.t_edge[e]);
+                    let denom_e = work.l_edge[e] * (1.0 + dot3(&work.t_prev[e], &work.t_edge[e]));
                     if denom_e >= MJ_MINVAL {
-                        add_to_scl3(&mut g_edge[e], &cross_e, -grad_theta[e] / denom_e);
+                        add_to_scl3(&mut work.g_edge[e], &cross_e, -work.grad_theta[e] / denom_e);
                     }
                 }
-                let v0_base = 3 * v_chain[e];
-                let v1_base = 3 * v_chain[e + 1];
-                for (c, &ge) in g_edge[e].iter().enumerate() {
+                let v0_base = 3 * work.v_chain[e];
+                let v1_base = 3 * work.v_chain[e + 1];
+                for (c, &ge) in work.g_edge[e].iter().enumerate() {
                     frc_out[v0_base + c] += ge;
                     frc_out[v1_base + c] -= ge;
                 }
@@ -2880,14 +2961,14 @@ fn rod_chain_views(
                 let is_tail = end != 0;
                 let e = if is_tail { nhinge } else { 0 };
                 let clamped = if is_tail { tail_clamped } else { root_clamped };
-                if !clamped || grad_theta[e] == 0.0 {
+                if !clamped || work.grad_theta[e] == 0.0 {
                     continue;
                 }
                 let tc = if is_tail { &tt_ref } else { &t0_ref };
-                let d0 = 1.0 + dot3(tc, &t_edge[e]);
+                let d0 = 1.0 + dot3(tc, &work.t_edge[e]);
                 if d0 >= MJ_MINVAL {
-                    let sum0 = add3(tc, &t_edge[e]);
-                    let tau_b = scl3(&sum0, -grad_theta[e] / d0);
+                    let sum0 = add3(tc, &work.t_edge[e]);
+                    let tau_b = scl3(&sum0, -work.grad_theta[e] / d0);
                     let end_body = if is_tail { b_tail } else { b0 };
                     let bw = idx(model.body_weldid[idx(end_body)]);
                     let mut i = model.body_dofadr[bw] + model.body_dofnum[bw] - 1;
@@ -2908,18 +2989,18 @@ fn rod_chain_views(
             let v0 = idx(edata[2 * e]);
             let v1 = idx(edata[2 * e + 1]);
             let mut c_found: Option<(usize, Real)> =
-                if e < nedge && v_chain[e] == v0 && v_chain[e + 1] == v1 {
+                if e < nedge && work.v_chain[e] == v0 && work.v_chain[e + 1] == v1 {
                     Some((e, 1.0))
                 } else {
                     None
                 };
             if c_found.is_none() {
                 for k in 0..nedge {
-                    if v_chain[k] == v0 && v_chain[k + 1] == v1 {
+                    if work.v_chain[k] == v0 && work.v_chain[k + 1] == v1 {
                         c_found = Some((k, 1.0));
                         break;
                     }
-                    if v_chain[k] == v1 && v_chain[k + 1] == v0 {
+                    if work.v_chain[k] == v1 && work.v_chain[k + 1] == v0 {
                         c_found = Some((k, -1.0));
                         break;
                     }
@@ -2927,11 +3008,11 @@ fn rod_chain_views(
             }
             let dst = &mut em_out[9 * e..9 * e + 9];
             if let Some((c, sgn)) = c_found {
-                let ce = theta[c].cos();
-                let se = theta[c].sin();
-                let uc = &u_edge[c];
-                let vc = &v_edge[c];
-                let tc = &t_edge[c];
+                let ce = work.theta[c].cos();
+                let se = work.theta[c].sin();
+                let uc = &work.u_edge[c];
+                let vc = &work.v_edge[c];
+                let tc = &work.t_edge[c];
                 for r in 0..3 {
                     dst[3 * r] = ce * uc[r] + se * vc[r];
                     dst[3 * r + 1] = sgn * (-se * uc[r] + ce * vc[r]);
@@ -2949,6 +3030,28 @@ fn rod_chain_views(
     true
 }
 
+/// Zero-allocation scratch variant of [`rod_chain`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rod_chain_with_scratch(
+    model: &MjModel,
+    data: &MjData,
+    f: usize,
+    energy_out: Option<&mut Real>,
+    frc: Option<&mut [Real]>,
+    qfrc_out: Option<&mut [Real]>,
+    wk_out: Option<&mut [Real]>,
+    wd_out: Option<&mut [Real]>,
+    ktheta_out: Option<&mut [Real]>,
+    state_out: Option<&mut [Real]>,
+    work: &mut RodChainWork,
+) -> bool {
+    let view = RodChainDataView::from_data(data);
+    rod_chain_views(
+        model, &view, f, energy_out, frc, qfrc_out, wk_out, wd_out, ktheta_out, state_out, None,
+        work,
+    )
+}
+
 /// Evaluate a 1D `DER` rod chain of single hinges with time-parallel reference directors and
 /// per-edge twist hinge `DoFs`, returning `true` if handled (`mj_rodChain`).
 #[allow(clippy::too_many_arguments)]
@@ -2964,21 +3067,20 @@ pub fn rod_chain(
     ktheta_out: Option<&mut [Real]>,
     state_out: Option<&mut [Real]>,
 ) -> bool {
-    let view = RodChainDataView::from_data(data);
-    rod_chain_views(
-        model, &view, f, energy_out, frc, qfrc_out, wk_out, wd_out, ktheta_out, state_out, None,
+    let mut work = RodChainWork::default();
+    rod_chain_with_scratch(
+        model, data, f, energy_out, frc, qfrc_out, wk_out, wd_out, ktheta_out, state_out, &mut work,
     )
 }
 
-/// Evaluate 1D `DER` rod chain spring forces directly into `frc` and `data.qfrc_spring`, and
-/// update `data.efm_ck` twist stiffness couplings when the discrete effective metric is active
-/// (`engine_passive.c:mj_flexPassiveBend1D` helper without aliasing `MjData` borrows).
-pub fn rod_chain_into_qfrc_spring(
+/// Zero-allocation scratch variant of [`rod_chain_into_qfrc_spring`].
+pub(crate) fn rod_chain_into_qfrc_spring_with_scratch(
     model: &MjModel,
     data: &mut MjData,
     f: usize,
     frc: &mut [Real],
     wd_out: Option<&mut [Real]>,
+    sc: &mut RodScratch,
 ) -> bool {
     let Ok(bendingadr) = usize::try_from(model.flex_bendingadr[f]) else {
         return false;
@@ -2989,11 +3091,11 @@ pub fn rod_chain_into_qfrc_spring(
     }
     let nhinge = idx(nhinge_i);
     let need_ktheta = data.efm_active != 0 && !data.efm_ck.is_empty() && eff_couplings(model);
-    let mut ktheta: Vec<Real> = if need_ktheta {
-        vec![0.0; nhinge + 1]
+    if need_ktheta {
+        reuse_zero(&mut sc.ktheta, nhinge + 1);
     } else {
-        Vec::new()
-    };
+        sc.ktheta.clear();
+    }
 
     let handled = {
         let view = RodChainDataView {
@@ -3012,9 +3114,14 @@ pub fn rod_chain_into_qfrc_spring(
             Some(&mut data.qfrc_spring),
             None,
             wd_out,
-            if need_ktheta { Some(&mut ktheta) } else { None },
+            if need_ktheta {
+                Some(&mut sc.ktheta)
+            } else {
+                None
+            },
             None,
             None,
+            &mut sc.work,
         )
     };
     if !handled {
@@ -3023,7 +3130,7 @@ pub fn rod_chain_into_qfrc_spring(
 
     if need_ktheta {
         let h = model.opt.timestep;
-        for (e, &kth_e) in ktheta.iter().enumerate().take(nhinge + 1) {
+        for (e, &kth_e) in sc.ktheta.iter().enumerate().take(nhinge + 1) {
             if let Some(j) = rod_chain_twist_jnt(model, f, e) {
                 let padr = idx(model.jnt_qposadr[j]);
                 let dadr = idx(model.jnt_dofadr[j]);
@@ -3053,9 +3160,27 @@ pub fn rod_chain_into_qfrc_spring(
     true
 }
 
-/// Carry the time-parallel reference directors and unwrapped reference twists of 1D `DER` rod `f`
-/// into `data.plastic` (`engine_forward.c:advanceFinish` helper without aliasing `MjData` borrows).
-pub fn rod_chain_advance_state(model: &MjModel, data: &mut MjData, f: usize) -> bool {
+/// Evaluate 1D `DER` rod chain spring forces directly into `frc` and `data.qfrc_spring`, and
+/// update `data.efm_ck` twist stiffness couplings when the discrete effective metric is active
+/// (`engine_passive.c:mj_flexPassiveBend1D` helper without aliasing `MjData` borrows).
+pub fn rod_chain_into_qfrc_spring(
+    model: &MjModel,
+    data: &mut MjData,
+    f: usize,
+    frc: &mut [Real],
+    wd_out: Option<&mut [Real]>,
+) -> bool {
+    let mut sc = RodScratch::default();
+    rod_chain_into_qfrc_spring_with_scratch(model, data, f, frc, wd_out, &mut sc)
+}
+
+/// Zero-allocation scratch variant of [`rod_chain_advance_state`].
+pub(crate) fn rod_chain_advance_state_with_scratch(
+    model: &MjModel,
+    data: &mut MjData,
+    f: usize,
+    sc: &mut RodScratch,
+) -> bool {
     let Ok(padr) = usize::try_from(model.flex_plasticadr[f]) else {
         return false;
     };
@@ -3068,8 +3193,8 @@ pub fn rod_chain_advance_state(model: &MjModel, data: &mut MjData, f: usize) -> 
     }
     let nhinge = idx(nhinge_i);
     let state_len = 6 * (nhinge + 1) + nhinge;
-    let mut next_state: Vec<Real> = vec![0.0; state_len];
-    let handled = rod_chain(
+    reuse_zero(&mut sc.next_state, state_len);
+    let handled = rod_chain_with_scratch(
         model,
         data,
         f,
@@ -3079,12 +3204,20 @@ pub fn rod_chain_advance_state(model: &MjModel, data: &mut MjData, f: usize) -> 
         None,
         None,
         None,
-        Some(&mut next_state),
+        Some(&mut sc.next_state),
+        &mut sc.work,
     );
     if handled {
-        data.plastic[padr..padr + state_len].copy_from_slice(&next_state);
+        data.plastic[padr..padr + state_len].copy_from_slice(&sc.next_state);
     }
     handled
+}
+
+/// Carry the time-parallel reference directors and unwrapped reference twists of 1D `DER` rod `f`
+/// into `data.plastic` (`engine_forward.c:advanceFinish` helper without aliasing `MjData` borrows).
+pub fn rod_chain_advance_state(model: &MjModel, data: &mut MjData, f: usize) -> bool {
+    let mut sc = RodScratch::default();
+    rod_chain_advance_state_with_scratch(model, data, f, &mut sc)
 }
 
 fn rod_hinge_energy(kb: &[Real; 3], k: Real, kb0: Real) -> Real {
@@ -3148,10 +3281,15 @@ fn rod_pair_energy(om: &[Real; 4], w0: Real, w1: Real, prm: &[Real; 4]) -> Real 
     energy
 }
 
-/// Advance plastic bending and twist offsets of 1D flex rod `f` via radial/scalar return mapping
-/// (`mj_rodPlasticReturn`).
+/// Zero-allocation scratch variant of [`rod_plastic_return`].
 #[allow(clippy::too_many_lines)]
-pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[Real]) {
+pub(crate) fn rod_plastic_return_with_scratch(
+    model: &MjModel,
+    data: &mut MjData,
+    f: usize,
+    qvel: &[Real],
+    sc: &mut RodScratch,
+) {
     if model.flex_dim[f] != 1 || (model.flex_plasticmode[f] & 1) == 0 || data.plastic.is_empty() {
         return;
     }
@@ -3172,10 +3310,10 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
     let vertnum = idx(model.flex_vertnum[f]);
     let va = idx(model.flex_vertadr[f]);
 
-    let mut xpos: Vec<Real> = vec![0.0; 3 * vertnum];
-    flex_gather(model, data, f, &mut xpos, qvel);
+    reuse_zero(&mut sc.xpos, 3 * vertnum);
+    flex_gather_with_scratch(model, data, f, &mut sc.xpos, qvel, &mut sc.node_buf);
     let dt = model.opt.timestep;
-    for (k, slot) in xpos.iter_mut().enumerate() {
+    for (k, slot) in sc.xpos.iter_mut().enumerate() {
         *slot = data.flexvert_xpos[3 * va + k] + (*slot) * dt;
     }
 
@@ -3201,42 +3339,48 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
         let nedge = nhinge + 1;
         let nvert_chain = nhinge + 2;
         let last_hinge = &b[1 + MJ_ROD_HINGE_SIZE * (nhinge - 1)..=MJ_ROD_HINGE_SIZE * nhinge];
-        let mut v_chain = vec![0_usize; nvert_chain];
-        for (h, slot) in v_chain.iter_mut().enumerate().take(nhinge) {
+        reuse_zero(&mut sc.work.v_chain, nvert_chain);
+        for (h, slot) in sc.work.v_chain.iter_mut().enumerate().take(nhinge) {
             *slot = idx(real_to_i32(b[1 + MJ_ROD_HINGE_SIZE * h]));
         }
-        v_chain[nhinge] = idx(real_to_i32(last_hinge[1]));
-        v_chain[nhinge + 1] = idx(real_to_i32(last_hinge[2]));
+        sc.work.v_chain[nhinge] = idx(real_to_i32(last_hinge[1]));
+        sc.work.v_chain[nhinge + 1] = idx(real_to_i32(last_hinge[2]));
 
-        let mut t_next: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-        let mut u_next: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-        let mut v_next: Vec<[Real; 3]> = vec![[0.0; 3]; nedge];
-        let mut l_next: Vec<Real> = vec![0.0; nedge];
-        let mut theta_next: Vec<Real> = vec![0.0; nedge];
+        reuse_zero(&mut sc.work.t_edge, nedge);
+        reuse_zero(&mut sc.work.u_edge, nedge);
+        reuse_zero(&mut sc.work.v_edge, nedge);
+        reuse_zero(&mut sc.work.l_edge, nedge);
+        reuse_zero(&mut sc.work.theta, nedge);
 
         let root_clamped = rod_root_clamped_b(model, f, b);
         let tail_clamped = rod_tail_clamped_b(model, f, b);
-        let b0 = model.flex_vertbodyid[va + v_chain[0]];
-        let b_tail = model.flex_vertbodyid[va + v_chain[nhinge + 1]];
+        let b0 = model.flex_vertbodyid[va + sc.work.v_chain[0]];
+        let b_tail = model.flex_vertbodyid[va + sc.work.v_chain[nhinge + 1]];
 
         for e in 0..nedge {
-            t_next[e] = sub3(
-                &slice3(&xpos, 3 * v_chain[e + 1]),
-                &slice3(&xpos, 3 * v_chain[e]),
+            sc.work.t_edge[e] = sub3(
+                &slice3(&sc.xpos, 3 * sc.work.v_chain[e + 1]),
+                &slice3(&sc.xpos, 3 * sc.work.v_chain[e]),
             );
-            l_next[e] = normalize3(&mut t_next[e]);
-            if l_next[e] < MJ_MINVAL {
+            sc.work.l_edge[e] = normalize3(&mut sc.work.t_edge[e]);
+            if sc.work.l_edge[e] < MJ_MINVAL {
                 return;
             }
             let Some((st_t, st_u)) = rod_edge_state(model, &data.plastic, f, e) else {
                 return;
             };
-            if !rod_parallel_transport(&st_t, &t_next[e], &st_u, &mut u_next[e], &mut v_next[e]) {
+            if !rod_parallel_transport(
+                &st_t,
+                &sc.work.t_edge[e],
+                &st_u,
+                &mut sc.work.u_edge[e],
+                &mut sc.work.v_edge[e],
+            ) {
                 return;
             }
             if let Some(jnt) = rod_edge_twist_jnt_raw(model, b, nhinge, root_clamped, e) {
                 let qadr = idx(model.jnt_qposadr[jnt]);
-                theta_next[e] = data.qpos[qadr] - model.qpos0[qadr];
+                sc.work.theta[e] = data.qpos[qadr] - model.qpos0[qadr];
             } else if (e == 0 && root_clamped) || (e == nhinge && tail_clamped) {
                 let end_b = if e == 0 { b0 } else { b_tail };
                 let bw = idx(model.body_weldid[idx(end_b)]);
@@ -3247,13 +3391,13 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
                     add_to_scl3(&mut omega, &slice3(&data.cdof, 6 * iu), qvel[iu]);
                     i = model.dof_parentid[iu];
                 }
-                theta_next[e] = dt * dot3(&omega, &st_t);
+                sc.work.theta[e] = dt * dot3(&omega, &st_t);
             } else {
-                theta_next[e] = 0.0;
+                sc.work.theta[e] = 0.0;
             }
         }
 
-        let mut om0: Vec<Real> = vec![0.0; 2 * nhinge];
+        reuse_zero(&mut sc.work.om0, 2 * nhinge);
         let any_kb0 = (0..nhinge).any(|h| b[1 + MJ_ROD_HINGE_SIZE * h + 6] > 0.0);
         if any_kb0 {
             let mut frame_loc: [Real; 9] = [0.0; 9];
@@ -3263,7 +3407,7 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
                 model,
                 f,
                 b,
-                &v_chain,
+                &sc.work.v_chain,
                 nhinge,
                 true,
                 true,
@@ -3272,7 +3416,8 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
                 &mut v_loc,
                 None,
                 None,
-                Some(&mut om0),
+                Some(&mut sc.work.om0),
+                &mut sc.work.xpos0,
             ) {
                 return;
             }
@@ -3286,9 +3431,9 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
         for h in 0..nhinge {
             let mut kb_h: [Real; 3] = [0.0; 3];
             if !rod_hinge(
-                &slice3(&xpos, 3 * v_chain[h]),
-                &slice3(&xpos, 3 * v_chain[h + 1]),
-                &slice3(&xpos, 3 * v_chain[h + 2]),
+                &slice3(&sc.xpos, 3 * sc.work.v_chain[h]),
+                &slice3(&sc.xpos, 3 * sc.work.v_chain[h + 1]),
+                &slice3(&sc.xpos, 3 * sc.work.v_chain[h + 2]),
                 &mut kb_h,
                 None,
             ) {
@@ -3297,15 +3442,16 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
             let mut u_trans: [Real; 3] = [0.0; 3];
             let mut v_trans: [Real; 3] = [0.0; 3];
             if !rod_parallel_transport(
-                &t_next[h],
-                &t_next[h + 1],
-                &u_next[h],
+                &sc.work.t_edge[h],
+                &sc.work.t_edge[h + 1],
+                &sc.work.u_edge[h],
                 &mut u_trans,
                 &mut v_trans,
             ) {
                 continue;
             }
-            let mut dpsi_h = dot3(&u_next[h + 1], &v_trans).atan2(dot3(&u_next[h + 1], &u_trans));
+            let mut dpsi_h = dot3(&sc.work.u_edge[h + 1], &v_trans)
+                .atan2(dot3(&sc.work.u_edge[h + 1], &u_trans));
             dpsi_h -=
                 (2.0 * MJ_PI) * i32_to_real(mju_round((dpsi_h - psi_state[h]) / (2.0 * MJ_PI)));
 
@@ -3313,24 +3459,24 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
             let mut w2_sum: Real = 0.0;
             for side in 0..2 {
                 let e = h + side;
-                let om_e0 = dot3(&kb_h, &u_next[e]);
-                let om_e1 = dot3(&kb_h, &v_next[e]);
-                let ce = theta_next[e].cos();
-                let se = theta_next[e].sin();
+                let om_e0 = dot3(&kb_h, &sc.work.u_edge[e]);
+                let om_e1 = dot3(&kb_h, &sc.work.v_edge[e]);
+                let ce = sc.work.theta[e].cos();
+                let se = sc.work.theta[e].sin();
                 w1_sum += ce * om_e0 + se * om_e1;
                 w2_sum += -se * om_e0 + ce * om_e1;
             }
             let bp = &mut bend_plastic[3 * h..3 * h + 3];
-            let dw1 = 0.5 * w1_sum - (om0[2 * h] + bp[0]);
-            let dw2 = 0.5 * w2_sum - (om0[2 * h + 1] + bp[1]);
+            let dw1 = 0.5 * w1_sum - (sc.work.om0[2 * h] + bp[0]);
+            let dw2 = 0.5 * w2_sum - (sc.work.om0[2 * h + 1] + bp[1]);
             let kt = b[1 + MJ_ROD_HINGE_SIZE * h + 8];
             let dtheta = if kt > 0.0 {
-                (theta_next[h + 1] - theta_next[h] + dpsi_h) - bp[2]
+                (sc.work.theta[h + 1] - sc.work.theta[h] + dpsi_h) - bp[2]
             } else {
                 0.0
             };
 
-            let lbar = 0.5 * (l_next[h] + l_next[h + 1]);
+            let lbar = 0.5 * (sc.work.l_edge[h] + sc.work.l_edge[h + 1]);
             let e1 = c1 * dw1 / lbar;
             let e2 = c2 * dw2 / lbar;
             let et = if kt > 0.0 {
@@ -3366,9 +3512,9 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
         let v0 = idx(real_to_i32(hinge[0]));
         let v1 = idx(real_to_i32(hinge[1]));
         let v2 = idx(real_to_i32(hinge[2]));
-        let p0 = slice3(&xpos, 3 * v0);
-        let p1 = slice3(&xpos, 3 * v1);
-        let p2 = slice3(&xpos, 3 * v2);
+        let p0 = slice3(&sc.xpos, 3 * v0);
+        let p1 = slice3(&sc.xpos, 3 * v1);
+        let p2 = slice3(&sc.xpos, 3 * v2);
 
         if rod_hinge_vert(hinge) == 3 {
             let mut kb: [Real; 3] = [0.0; 3];
@@ -3390,7 +3536,7 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
             }
         } else {
             let v3 = idx(real_to_i32(hinge[3]));
-            let p3 = slice3(&xpos, 3 * v3);
+            let p3 = slice3(&sc.xpos, 3 * v3);
             let mut om: [Real; 4] = [0.0; 4];
             if !rod_pair(&p0, &p1, &p2, &p3, &mut om, None) {
                 continue;
@@ -3440,15 +3586,27 @@ pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[
     }
 }
 
-/// Evaluate total bending and torsional potential energy of 1D flex rod `f` (`mj_rodEnergy`).
+/// Advance plastic bending and twist offsets of 1D flex rod `f` via radial/scalar return mapping
+/// (`mj_rodPlasticReturn`).
+pub fn rod_plastic_return(model: &MjModel, data: &mut MjData, f: usize, qvel: &[Real]) {
+    let mut sc = RodScratch::default();
+    rod_plastic_return_with_scratch(model, data, f, qvel, &mut sc);
+}
+
+/// Zero-allocation scratch variant of [`rod_energy`].
 #[must_use]
-pub fn rod_energy(model: &MjModel, data: &MjData, f: usize) -> Real {
+pub(crate) fn rod_energy_with_scratch(
+    model: &MjModel,
+    data: &MjData,
+    f: usize,
+    work: &mut RodChainWork,
+) -> Real {
     let Ok(bendingadr) = usize::try_from(model.flex_bendingadr[f]) else {
         return 0.0;
     };
 
     let mut energy: Real = 0.0;
-    if rod_chain(
+    if rod_chain_with_scratch(
         model,
         data,
         f,
@@ -3459,6 +3617,7 @@ pub fn rod_energy(model: &MjModel, data: &MjData, f: usize) -> Real {
         None,
         None,
         None,
+        work,
     ) {
         return energy;
     }
@@ -3497,6 +3656,13 @@ pub fn rod_energy(model: &MjModel, data: &MjData, f: usize) -> Real {
         }
     }
     energy
+}
+
+/// Evaluate total bending and torsional potential energy of 1D flex rod `f` (`mj_rodEnergy`).
+#[must_use]
+pub fn rod_energy(model: &MjModel, data: &MjData, f: usize) -> Real {
+    let mut work = RodChainWork::default();
+    rod_energy_with_scratch(model, data, f, &mut work)
 }
 
 /// Number of `Real` state scalars occupied by 1D rod `f` in `data.plastic` (`mj_rodStateSize`).
@@ -3542,6 +3708,7 @@ pub fn rod_box_edge(
         return true;
     };
     let view = RodChainDataView::from_data(data);
+    let mut work = RodChainWork::default();
     rod_chain_views(
         model,
         &view,
@@ -3554,6 +3721,7 @@ pub fn rod_box_edge(
         None,
         None,
         Some(em),
+        &mut work,
     )
 }
 

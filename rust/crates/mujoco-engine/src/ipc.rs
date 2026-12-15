@@ -27,9 +27,10 @@ use mujoco_types::{
     f64_to_real, i32_to_real,
 };
 
+use crate::collision::continuous::candidates_topo_into;
 use crate::collision::{
-    FlexPair, FlexPairType, advance, cand_topo_init, candidates_topo, geom_edges, geom_verts,
-    ipc_owns_flex_flex, pair_band, pair_gap, pair_verts, standoff,
+    FlexPair, FlexPairType, advance, cand_topo_init, geom_edges, geom_verts, ipc_owns_flex_flex,
+    pair_band, pair_gap, pair_verts, standoff,
 };
 use crate::constraint::constraint_update;
 use crate::contact_param::contact_param;
@@ -44,8 +45,8 @@ use crate::derivative::{
     flex_vert_mass,
 };
 use crate::flex_util::{
-    dihedral_angle_grad, flex_cage_edge_len0, flex_cage_hessian, flex_cage_topo_model,
-    shell_bend_patch,
+    FlexCageTopoScratch, dihedral_angle_grad, flex_cage_edge_len0, flex_cage_hessian,
+    flex_cage_topo_model_into, shell_bend_patch,
 };
 use crate::forward::{commit, fwd_constraint};
 use crate::math::{
@@ -53,6 +54,7 @@ use crate::math::{
     mul_mat_vec3, norm3, normalize3, sub, sub_from, sub3, zero, zero3,
 };
 use crate::metric::{eff_con_k_reserve_stack, eff_mul_add, eff_solve};
+use crate::scratch::{SLOT_IPC, reuse_cap, reuse_fill, reuse_slice, reuse_zero, with_slot};
 use crate::sensor::sensor_acc;
 use crate::smooth::{com_pos, kinematics, solve_m};
 use crate::spatial::{cross, try_make_frame};
@@ -312,6 +314,195 @@ impl IpcCon {
     }
 }
 
+// ------------------------------ Reusable per-subsystem scratch buffers ------------------------------
+
+#[derive(Default)]
+struct MergeActiveSetScratch {
+    mkey: Vec<u64>,
+    mtab: Vec<i32>,
+    rem: Vec<Real>,
+    nnew: Vec<i32>,
+    amerge: Vec<IpcCon>,
+}
+
+#[derive(Default)]
+struct CountDistinctScratch {
+    cadmit: Vec<i32>,
+    pal: Vec<Real>,
+    conage: Vec<i32>,
+    pt2vg: Vec<i32>,
+}
+
+#[derive(Default)]
+struct SeamDedupScratch {
+    key_v: Vec<i32>,
+    key_w: Vec<Real>,
+    key_n: Vec<i32>,
+    key_g: Vec<i32>,
+    key_f: Vec<i32>,
+    key_sgn: Vec<Real>,
+    htab: Vec<i32>,
+    next: Vec<i32>,
+}
+
+#[derive(Default)]
+struct ElasticMassScratch {
+    cage_topo: FlexCageTopoScratch,
+    rest: Vec<Real>,
+    diag: Vec<Real>,
+    off: Vec<Real>,
+    grads: Vec<Real>,
+    valid: Vec<bool>,
+}
+
+#[derive(Default)]
+struct AreaMassScratch {
+    vact: Vec<bool>,
+    vseen: Vec<bool>,
+    seenlist: Vec<usize>,
+    wnn: Vec<usize>,
+    wnode: Vec<i32>,
+    wval: Vec<Real>,
+}
+
+#[derive(Default)]
+struct EfcPublishScratch {
+    efc_type: Vec<i32>,
+    efc_id: Vec<i32>,
+    rownnz: Vec<i32>,
+    rowadr: Vec<i32>,
+    rowsuper: Vec<i32>,
+    colind: Vec<i32>,
+    state: Vec<i32>,
+    j_mat: Vec<Real>,
+    d_arr: Vec<Real>,
+    r_arr: Vec<Real>,
+    floss: Vec<Real>,
+    aref: Vec<Real>,
+    force: Vec<Real>,
+    b_arr: Vec<Real>,
+}
+
+#[derive(Default)]
+struct MeritScratch {
+    qacc: Vec<Real>,
+    da: Vec<Real>,
+    mda: Vec<Real>,
+    jar: Vec<Real>,
+}
+
+#[derive(Default)]
+struct SeedLambdaScratch {
+    eng: Vec<bool>,
+    rem: Vec<Real>,
+    wsum: Vec<Real>,
+}
+
+#[derive(Default)]
+struct FrictionScratch {
+    rest: Vec<bool>,
+    mu: Vec<Real>,
+    fn_eff: Vec<Real>,
+}
+
+#[derive(Default)]
+struct IpcScratch {
+    lam_gcnt: Vec<i32>,
+    merge: MergeActiveSetScratch,
+    count_distinct: CountDistinctScratch,
+    seam: SeamDedupScratch,
+    elastic_mass: ElasticMassScratch,
+    area_mass: AreaMassScratch,
+    efc_pub: EfcPublishScratch,
+    merit: MeritScratch,
+    adh_best_c: Vec<i32>,
+    seed_lam: SeedLambdaScratch,
+    fric: FrictionScratch,
+    flist: Vec<i32>,
+    fxadr: Vec<i32>,
+    pt2vg: Vec<i32>,
+    pt2flex: Vec<i32>,
+    isflexvert: Vec<bool>,
+    dofadr: Vec<i32>,
+    fidx: Vec<i32>,
+    mass: Vec<Real>,
+    rad: Vec<Real>,
+    pbody: Vec<i32>,
+    nvertbody: Vec<i32>,
+    nnodebody: Vec<i32>,
+    nemass: Vec<Real>,
+    interp: IpcInterp,
+    isartictree: Vec<bool>,
+    atid: Vec<usize>,
+    own: Vec<bool>,
+    isflexdof: Vec<bool>,
+    pjnv: Vec<i32>,
+    pjadr: Vec<i32>,
+    apinned: Vec<bool>,
+    chain: Vec<i32>,
+    npin: Vec<i32>,
+    pjdof: Vec<i32>,
+    pjac: Vec<Real>,
+    pvel: Vec<Real>,
+    gv: Vec<Real>,
+    ge: Vec<Real>,
+    gvgeom: Vec<i32>,
+    gegeom: Vec<i32>,
+    w: Vec<Real>,
+    wfree: Vec<Real>,
+    wtil: Vec<Real>,
+    wn: Vec<Real>,
+    wprop: Vec<Real>,
+    ddw: Vec<Real>,
+    wtmp: Vec<Real>,
+    qn_a: Vec<Real>,
+    x: Vec<Real>,
+    xfree: Vec<Real>,
+    xtil: Vec<Real>,
+    xold: Vec<Real>,
+    xn: Vec<Real>,
+    xprop: Vec<Real>,
+    dxp: Vec<Real>,
+    qfrc_rows: Vec<Real>,
+    ageload: Vec<bool>,
+    crad_adh: Vec<Real>,
+    adh: IpcAdh,
+    aset: Vec<IpcCon>,
+    efm_c_saved: Vec<Real>,
+    qacc_smooth_saved: Vec<Real>,
+    adh_fmax: Vec<Real>,
+    adh_da: Vec<Real>,
+    qfrc_eff: Vec<Real>,
+    efm_c_base: Vec<Real>,
+    qfrc_smooth_base: Vec<Real>,
+    qacc_smooth_base: Vec<Real>,
+    tcol: Vec<i32>,
+    tval: Vec<Real>,
+    qfrc_soft: Vec<Real>,
+    esnpt: Vec<i32>,
+    esbase: Vec<i32>,
+    esw: Vec<Real>,
+    es_d: Vec<Real>,
+    esref: Vec<Real>,
+    esxadr: Vec<i32>,
+    esxnum: Vec<i32>,
+    esxdof: Vec<i32>,
+    esxval: Vec<Real>,
+    inws: Vec<bool>,
+    inws_adh: Vec<bool>,
+    ws_entry: Vec<Real>,
+    cgap: Vec<Real>,
+    toi: Vec<Real>,
+    appr: Vec<i32>,
+    actc: Vec<i32>,
+    vmin: Vec<Real>,
+    qend: Vec<Real>,
+    vend: Vec<Real>,
+    aeff: Vec<Real>,
+    act_dot: Vec<Real>,
+    cand_pairs: Vec<FlexPair>,
+}
+
 /// Involved flex vertex slice of `con` (`idx[1..]` for `GeomCornerTri..=GeomCornerEdge`, else `idx[0..]`; `ipc_conVerts`).
 #[inline]
 fn con_verts(con: &IpcCon) -> &[i32] {
@@ -489,6 +680,7 @@ fn flex_lam_update(
     npt: usize,
     adh_fmax: Option<&[Real]>,
     adh_da: Option<&[Real]>,
+    gcnt_buf: &mut Vec<i32>,
 ) {
     let ncand = cand.len();
     let mut has_dup = false;
@@ -595,7 +787,8 @@ fn flex_lam_update(
     if has_dup {
         let mark = data.arena.mark_stack();
         stack_alloc_typed::<i32>(&mut data.arena, ncand);
-        let mut gcnt = vec![1_i32; ncand];
+        reuse_fill(gcnt_buf, ncand, 1_i32);
+        let gcnt = gcnt_buf.as_mut_slice();
         for con in cand.iter() {
             if con.dup_rep >= 0 {
                 gcnt[idx(con.dup_rep)] += 1;
@@ -632,6 +825,7 @@ fn merge_active_set(
     conage: &[i32],
     pt2vg: &[i32],
     npt: usize,
+    sc: &mut MergeActiveSetScratch,
 ) {
     let mut bound = aset.len();
     for &adm in cadmit.iter().take(cand.len()) {
@@ -669,16 +863,21 @@ fn merge_active_set(
     stack_alloc_typed::<Real>(&mut data.arena, npt.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
 
-    let mut mkey = vec![0_u64; cap];
-    let mut mtab = vec![0_i32; cap];
-    let mut rem = vec![0.0 as Real; npt.max(1)];
-    let mut nnew = vec![0_i32; npt.max(1)];
+    reuse_zero(&mut sc.mkey, cap);
+    reuse_zero(&mut sc.mtab, cap);
+    reuse_zero(&mut sc.rem, npt.max(1));
+    reuse_zero(&mut sc.nnew, npt.max(1));
+    let mkey = &mut sc.mkey;
+    let mtab = &mut sc.mtab;
+    let rem = &mut sc.rem;
+    let nnew = &mut sc.nnew;
     for v in 0..npt {
         let lv = pal[idx(pt2vg[v])];
         rem[v] = if lv > 0.0 { lv } else { 0.0 };
     }
     let mask = cap - 1;
-    let mut amerge: Vec<IpcCon> = Vec::with_capacity(bound);
+    reuse_cap(&mut sc.amerge, bound);
+    let amerge = &mut sc.amerge;
 
     // 1) Keep existing pairs that have not aged out.
     for (c, old_c) in aset.iter().enumerate() {
@@ -778,7 +977,7 @@ fn merge_active_set(
         con.lam = s;
     }
 
-    *aset = amerge;
+    core::mem::swap(aset, amerge);
     let _ = data.arena.free_stack(mark);
 }
 
@@ -812,56 +1011,67 @@ pub fn ipc_count_distinct(data: &mut MjData, cand: &[FlexPair], old: Option<&[Fl
 
     let ncand = cand.len();
     let nold = old_slice.len();
-    let mark = data.arena.mark_stack();
-    stack_alloc_typed::<i32>(&mut data.arena, ncand);
-    stack_alloc_typed::<Real>(&mut data.arena, npt);
-    stack_alloc_typed::<i32>(&mut data.arena, npt);
-    stack_alloc_typed::<i32>(&mut data.arena, npt);
+    with_slot::<IpcScratch, _>(data, SLOT_IPC, |data, sc| {
+        let mark = data.arena.mark_stack();
+        stack_alloc_typed::<i32>(&mut data.arena, ncand);
+        stack_alloc_typed::<Real>(&mut data.arena, npt);
+        stack_alloc_typed::<i32>(&mut data.arena, npt);
+        stack_alloc_typed::<i32>(&mut data.arena, npt);
 
-    let mut cadmit = vec![1_i32; ncand];
-    let pal = vec![0.0 as Real; npt];
-    let conage = vec![0_i32; npt];
-    let mut pt2vg = vec![0_i32; npt];
-    for (p, slot) in pt2vg.iter_mut().enumerate() {
-        *slot = to_i32(p);
-    }
-
-    let mut aset = Vec::with_capacity(nold);
-    if old.is_some() && nold > 0 {
-        stack_alloc_typed::<IpcCon>(&mut data.arena, nold);
-        for &old_pair in old_slice {
-            aset.push(IpcCon::from_pair(old_pair));
+        let cd = &mut sc.count_distinct;
+        reuse_fill(&mut cd.cadmit, ncand, 1_i32);
+        reuse_zero(&mut cd.pal, npt);
+        reuse_zero(&mut cd.conage, npt);
+        reuse_zero(&mut cd.pt2vg, npt);
+        for (p, slot) in cd.pt2vg.iter_mut().enumerate() {
+            *slot = to_i32(p);
         }
-    }
 
-    merge_active_set(
-        data,
-        &mut aset,
-        cand,
-        &mut cadmit,
-        &pal,
-        &conage,
-        &pt2vg,
-        npt,
-    );
-    let _ = data.arena.free_stack(mark);
-    aset.len()
+        reuse_cap(&mut sc.aset, nold);
+        if old.is_some() && nold > 0 {
+            stack_alloc_typed::<IpcCon>(&mut data.arena, nold);
+            for &old_pair in old_slice {
+                sc.aset.push(IpcCon::from_pair(old_pair));
+            }
+        }
+
+        merge_active_set(
+            data,
+            &mut sc.aset,
+            cand,
+            &mut cd.cadmit,
+            &cd.pal,
+            &cd.conage,
+            &cd.pt2vg,
+            npt,
+            &mut sc.merge,
+        );
+        let _ = data.arena.free_stack(mark);
+        sc.aset.len()
+    })
 }
 
 // ------------------------------ Merit terms & seam deduplication ------------------------------
 
 /// Gauss kinetic/metric cost `0.5 * h^2 * (a - a*)' * M_eff * (a - a*)` (`ipc_gaussCost`).
-fn gauss_cost(model: &MjModel, data: &mut MjData, qacc: &[Real], h: Real) -> Real {
+fn gauss_cost(
+    model: &MjModel,
+    data: &mut MjData,
+    qacc: &[Real],
+    h: Real,
+    da: &mut Vec<Real>,
+    mda: &mut Vec<Real>,
+) -> Real {
     let nv = mjsize_usize(model.nv);
     let mark = data.arena.mark_stack();
     stack_alloc_typed::<Real>(&mut data.arena, nv);
     stack_alloc_typed::<Real>(&mut data.arena, nv);
-    let mut da = vec![0.0 as Real; nv];
-    let mut mda = vec![0.0 as Real; nv];
-    sub(&mut da, &qacc[..nv], &data.qacc_smooth[..nv]);
-    mul_m(model, data, &mut mda, &da);
-    eff_mul_add(model, data, &mut mda, &da, true);
-    let e_val = h * h * dot(&da, &mda) / 2.0;
+    reuse_zero(da, nv);
+    reuse_zero(mda, nv);
+    sub(da, &qacc[..nv], &data.qacc_smooth[..nv]);
+    mul_m(model, data, mda, da);
+    eff_mul_add(model, data, mda, da, true);
+    let e_val = h * h * dot(da, mda) / 2.0;
     let _ = data.arena.free_stack(mark);
     e_val
 }
@@ -953,7 +1163,7 @@ fn sort_col_val(col_idx: &mut [i32], val: &mut [Real], n: usize) {
 }
 
 /// Suppress coincident-support same-type seam duplicates after gap linearization (`ipc_seamDedup`).
-fn seam_dedup(data: &mut MjData, aset: &mut [IpcCon]) {
+fn seam_dedup(data: &mut MjData, aset: &mut [IpcCon], sc: &mut SeamDedupScratch) {
     let naset = aset.len();
     let mut nnonvg = 0_usize;
     for con in aset.iter_mut() {
@@ -982,14 +1192,22 @@ fn seam_dedup(data: &mut MjData, aset: &mut [IpcCon]) {
     stack_alloc_typed::<i32>(&mut data.arena, cap);
     stack_alloc_typed::<i32>(&mut data.arena, naset);
 
-    let mut key_v = vec![0_i32; 4 * naset];
-    let mut key_w = vec![0.0 as Real; 4 * naset];
-    let mut key_n = vec![0_i32; naset];
-    let mut key_g = vec![0_i32; naset];
-    let mut key_f = vec![0_i32; naset];
-    let mut key_sgn = vec![0.0 as Real; naset];
-    let mut htab = vec![-1_i32; cap];
-    let mut next = vec![-1_i32; naset];
+    reuse_zero(&mut sc.key_v, 4 * naset);
+    reuse_zero(&mut sc.key_w, 4 * naset);
+    reuse_zero(&mut sc.key_n, naset);
+    reuse_zero(&mut sc.key_g, naset);
+    reuse_zero(&mut sc.key_f, naset);
+    reuse_zero(&mut sc.key_sgn, naset);
+    reuse_fill(&mut sc.htab, cap, -1_i32);
+    reuse_fill(&mut sc.next, naset, -1_i32);
+    let key_v = &mut sc.key_v;
+    let key_w = &mut sc.key_w;
+    let key_n = &mut sc.key_n;
+    let key_g = &mut sc.key_g;
+    let key_f = &mut sc.key_f;
+    let key_sgn = &mut sc.key_sgn;
+    let htab = &mut sc.htab;
+    let next = &mut sc.next;
 
     for c in 0..naset {
         if aset[c].pair.pair_type == FlexPairType::FlexVertGeom {
@@ -1130,6 +1348,7 @@ fn seam_dedup(data: &mut MjData, aset: &mut [IpcCon]) {
 // ------------------------------ Interpolated flex descriptors & elastic mass ------------------------------
 
 /// Per-step lattice-node descriptors for interpolated `IPC` flexes (`ipcInterp`).
+#[derive(Default)]
 struct IpcInterp {
     nfd: usize,
     maxw: usize,
@@ -1152,7 +1371,13 @@ struct IpcInterp {
 /// Timestep- and solver-independent elastic stiffness floor in mass units for every node of
 /// interpolated flex `fi` (`ipc_flexNodeElasticMass`).
 #[allow(clippy::float_cmp)]
-fn flex_node_elastic_mass(model: &MjModel, data: &mut MjData, fi: usize, emass: &mut [Real]) {
+fn flex_node_elastic_mass(
+    model: &MjModel,
+    data: &mut MjData,
+    fi: usize,
+    emass: &mut [Real],
+    sc: &mut ElasticMassScratch,
+) {
     let nn = idx(model.flex_nodenum[fi]);
     emass[..nn].fill(0.0);
     if model_disabled(model, DisableFlags::SPRING) {
@@ -1181,17 +1406,18 @@ fn flex_node_elastic_mass(model: &MjModel, data: &mut MjData, fi: usize, emass: 
                 stack_alloc_typed::<i32>(&mut data.arena, 17 * nn);
                 let _ = data.arena.free_stack(topo_mark);
             }
-            let topo = flex_cage_topo_model(model, fi, true);
+            flex_cage_topo_model_into(model, fi, true, &mut sc.cage_topo);
+            let topo = &sc.cage_topo.topo;
             let node0_off = 3 * adr_or_zero(model.flex_nodeadr[fi]);
 
             if has_stretch {
                 stack_alloc_typed::<Real>(&mut data.arena, ncg);
                 stack_alloc_typed::<Real>(&mut data.arena, 6 * nn);
                 stack_alloc_typed::<Real>(&mut data.arena, 9 * ncg);
-                let mut rest = vec![0.0 as Real; ncg];
-                let mut diag = vec![0.0 as Real; 6 * nn];
-                let mut off = vec![0.0 as Real; 9 * ncg];
-                flex_cage_edge_len0(model, fi, &topo.edge, ncg, &mut rest);
+                reuse_zero(&mut sc.rest, ncg);
+                reuse_zero(&mut sc.diag, 6 * nn);
+                reuse_zero(&mut sc.off, 9 * ncg);
+                flex_cage_edge_len0(model, fi, &topo.edge, ncg, &mut sc.rest);
                 // C passes d == NULL to ignore plastic strain at rest state; temporarily swap out
                 // data.plastic so flex_cage_hessian evaluates pure rest stiffness with zero copy.
                 let saved_plastic = core::mem::take(&mut data.plastic);
@@ -1200,14 +1426,14 @@ fn flex_node_elastic_mass(model: &MjModel, data: &mut MjData, fi: usize, emass: 
                     data,
                     fi,
                     &model.flex_node0[node0_off..],
-                    &topo,
-                    &rest,
-                    &mut diag,
-                    &mut off,
+                    topo,
+                    &sc.rest,
+                    &mut sc.diag,
+                    &mut sc.off,
                 );
                 data.plastic = saved_plastic;
                 for ln in 0..nn {
-                    let tr = diag[6 * ln] + diag[6 * ln + 3] + diag[6 * ln + 5];
+                    let tr = sc.diag[6 * ln] + sc.diag[6 * ln + 3] + sc.diag[6 * ln + 5];
                     if tr > 0.0 {
                         emass[ln] += scale * tr;
                     }
@@ -1219,8 +1445,10 @@ fn flex_node_elastic_mass(model: &MjModel, data: &mut MjData, fi: usize, emass: 
                 let xpos0 = &model.flex_node0[node0_off..];
                 stack_alloc_typed::<Real>(&mut data.arena, 12 * ncg);
                 stack_alloc_typed::<u8>(&mut data.arena, ncg);
-                let mut grads = vec![0.0 as Real; 12 * ncg];
-                let mut valid = vec![false; ncg];
+                reuse_zero(&mut sc.grads, 12 * ncg);
+                reuse_zero(&mut sc.valid, ncg);
+                let grads = &mut sc.grads;
+                let valid = &mut sc.valid;
                 for e in 0..ncg {
                     if topo.edgeflap[2 * e + 1] == -1 {
                         continue;
@@ -1497,6 +1725,7 @@ fn update_active_area_mass(
     npt: usize,
     nfn: usize,
     mass: &mut [Real],
+    sc: &mut AreaMassScratch,
 ) {
     let Some(inp) = inp else {
         return;
@@ -1510,9 +1739,12 @@ fn update_active_area_mass(
     stack_alloc_typed::<u8>(&mut data.arena, npt.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
 
-    let mut vact = vec![false; npt.max(1)];
-    let mut vseen = vec![false; npt.max(1)];
-    let mut seenlist = Vec::with_capacity(npt.max(1));
+    reuse_zero(&mut sc.vact, npt.max(1));
+    reuse_zero(&mut sc.vseen, npt.max(1));
+    reuse_cap(&mut sc.seenlist, npt.max(1));
+    let vact = &mut sc.vact;
+    let vseen = &mut sc.vseen;
+    let seenlist = &mut sc.seenlist;
     inp.narea[..nfn].fill(0.0);
 
     for con in aset.iter() {
@@ -1559,9 +1791,12 @@ fn update_active_area_mass(
     stack_alloc_typed::<i32>(&mut data.arena, nseen * maxw);
     stack_alloc_typed::<Real>(&mut data.arena, nseen * maxw);
 
-    let mut wnn = vec![0_usize; nseen];
-    let mut wnode = vec![0_i32; nseen * maxw];
-    let mut wval = vec![0.0 as Real; nseen * maxw];
+    reuse_zero(&mut sc.wnn, nseen);
+    reuse_zero(&mut sc.wnode, nseen * maxw);
+    reuse_zero(&mut sc.wval, nseen * maxw);
+    let wnn = &mut sc.wnn;
+    let wnode = &mut sc.wnode;
+    let wval = &mut sc.wval;
 
     for (i, &v) in seenlist.iter().enumerate() {
         let k = idx(pt2flex[v]);
@@ -1751,28 +1986,15 @@ fn points(
 
 // ------------------------------ Temporary efc row publishing ------------------------------
 
-/// Saved native `efc_*` buffers swapped out around each inner primal solve (`ipcEfcRows`).
-struct SavedEfcRows {
+/// Saved native `efc` counts swapped out around each inner primal solve (`ipcEfcRows`).
+#[derive(Clone, Copy)]
+struct SavedEfcMeta {
     nefc: i32,
     n_j: i32,
-    efc_type: Vec<i32>,
-    efc_id: Vec<i32>,
-    rownnz: Vec<i32>,
-    rowadr: Vec<i32>,
-    rowsuper: Vec<i32>,
-    colind: Vec<i32>,
-    state: Vec<i32>,
-    j_mat: Vec<Real>,
-    d_arr: Vec<Real>,
-    r_arr: Vec<Real>,
-    floss: Vec<Real>,
-    aref: Vec<Real>,
-    force: Vec<Real>,
-    b_arr: Vec<Real>,
 }
 
-/// Append `npair` active `IPC` rows as frictionless `efc` rows on `data`, returning the saved
-/// native buffers (`ipc_efcPublish`).
+/// Append `npair` active `IPC` rows as frictionless `efc` rows on `data`, swapping native buffers
+/// into `buf` and returning saved row counts (`ipc_efcPublish`).
 fn efc_publish(
     model: &MjModel,
     data: &mut MjData,
@@ -1786,7 +2008,8 @@ fn efc_publish(
     esxnum: &[i32],
     esxdof: &[i32],
     esxval: &[Real],
-) -> SavedEfcRows {
+    buf: &mut EfcPublishScratch,
+) -> SavedEfcMeta {
     let nv = mjsize_usize(model.nv);
     let sparse = is_sparse(model);
     let nefc0 = idx(data.nefc);
@@ -1840,20 +2063,33 @@ fn efc_publish(
     stack_alloc_typed::<Real>(&mut data.arena, n1);
     stack_alloc_typed::<Real>(&mut data.arena, n1);
 
-    let mut c_type = vec![0_i32; n1];
-    let mut c_id = vec![0_i32; n1];
-    let mut rownnz = vec![0_i32; n1];
-    let mut rowadr = vec![0_i32; n1];
-    let mut rowsuper = vec![0_i32; n1];
-    let mut colind = vec![0_i32; if sparse { n_ja } else { 1 }];
-    let mut state = vec![0_i32; n1];
-    let mut j_mat = vec![0.0 as Real; n_ja];
-    let mut d_arr = vec![0.0 as Real; n1];
-    let mut r_arr = vec![0.0 as Real; n1];
-    let mut floss = vec![0.0 as Real; n1];
-    let mut aref = vec![0.0 as Real; n1];
-    let mut force = vec![0.0 as Real; n1];
-    let b_arr = vec![0.0 as Real; n1];
+    reuse_zero(&mut buf.efc_type, n1);
+    reuse_zero(&mut buf.efc_id, n1);
+    reuse_zero(&mut buf.rownnz, n1);
+    reuse_zero(&mut buf.rowadr, n1);
+    reuse_zero(&mut buf.rowsuper, n1);
+    reuse_zero(&mut buf.colind, if sparse { n_ja } else { 1 });
+    reuse_zero(&mut buf.state, n1);
+    reuse_zero(&mut buf.j_mat, n_ja);
+    reuse_zero(&mut buf.d_arr, n1);
+    reuse_zero(&mut buf.r_arr, n1);
+    reuse_zero(&mut buf.floss, n1);
+    reuse_zero(&mut buf.aref, n1);
+    reuse_zero(&mut buf.force, n1);
+    reuse_zero(&mut buf.b_arr, n1);
+    let c_type = &mut buf.efc_type;
+    let c_id = &mut buf.efc_id;
+    let rownnz = &mut buf.rownnz;
+    let rowadr = &mut buf.rowadr;
+    let rowsuper = &mut buf.rowsuper;
+    let colind = &mut buf.colind;
+    let state = &mut buf.state;
+    let j_mat = &mut buf.j_mat;
+    let d_arr = &mut buf.d_arr;
+    let r_arr = &mut buf.r_arr;
+    let floss = &mut buf.floss;
+    let aref = &mut buf.aref;
+    let force = &mut buf.force;
 
     if nefc0 > 0 {
         c_type[..nefc0].copy_from_slice(&data.efc_type[..nefc0]);
@@ -1935,24 +2171,24 @@ fn efc_publish(
         }
     }
 
-    let saved = SavedEfcRows {
+    let saved = SavedEfcMeta {
         nefc: data.nefc,
         n_j: data.nJ,
-        efc_type: core::mem::replace(&mut data.efc_type, c_type),
-        efc_id: core::mem::replace(&mut data.efc_id, c_id),
-        rownnz: core::mem::replace(&mut data.efc_J_rownnz, rownnz),
-        rowadr: core::mem::replace(&mut data.efc_J_rowadr, rowadr),
-        rowsuper: core::mem::replace(&mut data.efc_J_rowsuper, rowsuper),
-        colind: core::mem::replace(&mut data.efc_J_colind, colind),
-        state: core::mem::replace(&mut data.efc_state, state),
-        j_mat: core::mem::replace(&mut data.efc_J, j_mat),
-        d_arr: core::mem::replace(&mut data.efc_D, d_arr),
-        r_arr: core::mem::replace(&mut data.efc_R, r_arr),
-        floss: core::mem::replace(&mut data.efc_frictionloss, floss),
-        aref: core::mem::replace(&mut data.efc_aref, aref),
-        force: core::mem::replace(&mut data.efc_force, force),
-        b_arr: core::mem::replace(&mut data.efc_b, b_arr),
     };
+    core::mem::swap(&mut data.efc_type, &mut buf.efc_type);
+    core::mem::swap(&mut data.efc_id, &mut buf.efc_id);
+    core::mem::swap(&mut data.efc_J_rownnz, &mut buf.rownnz);
+    core::mem::swap(&mut data.efc_J_rowadr, &mut buf.rowadr);
+    core::mem::swap(&mut data.efc_J_rowsuper, &mut buf.rowsuper);
+    core::mem::swap(&mut data.efc_J_colind, &mut buf.colind);
+    core::mem::swap(&mut data.efc_state, &mut buf.state);
+    core::mem::swap(&mut data.efc_J, &mut buf.j_mat);
+    core::mem::swap(&mut data.efc_D, &mut buf.d_arr);
+    core::mem::swap(&mut data.efc_R, &mut buf.r_arr);
+    core::mem::swap(&mut data.efc_frictionloss, &mut buf.floss);
+    core::mem::swap(&mut data.efc_aref, &mut buf.aref);
+    core::mem::swap(&mut data.efc_force, &mut buf.force);
+    core::mem::swap(&mut data.efc_b, &mut buf.b_arr);
     data.nefc = to_i32(nefc1);
     data.nJ = to_i32(if sparse { adr } else { n_j1 });
     saved
@@ -1986,40 +2222,47 @@ fn efc_row_force(model: &MjModel, data: &MjData, nefc0: usize, res: &mut [Real])
     }
 }
 
-/// Restore native `efc_*` arrays saved by [`efc_publish`] (`ipc_efcRestore`).
-fn efc_restore(data: &mut MjData, saved: SavedEfcRows) {
-    data.efc_type = saved.efc_type;
-    data.efc_id = saved.efc_id;
-    data.efc_J_rownnz = saved.rownnz;
-    data.efc_J_rowadr = saved.rowadr;
-    data.efc_J_rowsuper = saved.rowsuper;
-    data.efc_J_colind = saved.colind;
-    data.efc_state = saved.state;
-    data.efc_J = saved.j_mat;
-    data.efc_D = saved.d_arr;
-    data.efc_R = saved.r_arr;
-    data.efc_frictionloss = saved.floss;
-    data.efc_aref = saved.aref;
-    data.efc_force = saved.force;
-    data.efc_b = saved.b_arr;
+/// Restore native `efc_*` arrays swapped into `buf` by [`efc_publish`] (`ipc_efcRestore`).
+fn efc_restore(data: &mut MjData, saved: SavedEfcMeta, buf: &mut EfcPublishScratch) {
+    core::mem::swap(&mut data.efc_type, &mut buf.efc_type);
+    core::mem::swap(&mut data.efc_id, &mut buf.efc_id);
+    core::mem::swap(&mut data.efc_J_rownnz, &mut buf.rownnz);
+    core::mem::swap(&mut data.efc_J_rowadr, &mut buf.rowadr);
+    core::mem::swap(&mut data.efc_J_rowsuper, &mut buf.rowsuper);
+    core::mem::swap(&mut data.efc_J_colind, &mut buf.colind);
+    core::mem::swap(&mut data.efc_state, &mut buf.state);
+    core::mem::swap(&mut data.efc_J, &mut buf.j_mat);
+    core::mem::swap(&mut data.efc_D, &mut buf.d_arr);
+    core::mem::swap(&mut data.efc_R, &mut buf.r_arr);
+    core::mem::swap(&mut data.efc_frictionloss, &mut buf.floss);
+    core::mem::swap(&mut data.efc_aref, &mut buf.aref);
+    core::mem::swap(&mut data.efc_force, &mut buf.force);
+    core::mem::swap(&mut data.efc_b, &mut buf.b_arr);
     data.nefc = saved.nefc;
     data.nJ = saved.n_j;
 }
 
 /// Merit cost of native `efc` rows `0..nefc_qp` in position units (`ipc_efcCost`).
-fn efc_cost(model: &MjModel, data: &mut MjData, qacc: &[Real], h: Real, nefc_qp: usize) -> Real {
+fn efc_cost(
+    model: &MjModel,
+    data: &mut MjData,
+    qacc: &[Real],
+    h: Real,
+    nefc_qp: usize,
+    jar: &mut Vec<Real>,
+) -> Real {
     if nefc_qp == 0 {
         return 0.0;
     }
     let mark = data.arena.mark_stack();
     stack_alloc_typed::<Real>(&mut data.arena, nefc_qp);
-    let mut jar = vec![0.0 as Real; nefc_qp];
+    reuse_zero(jar, nefc_qp);
     let saved_nefc = data.nefc;
     data.nefc = to_i32(nefc_qp);
-    mul_jac_vec(model, data, &mut jar, qacc);
-    sub_from(&mut jar, &data.efc_aref[..nefc_qp]);
+    mul_jac_vec(model, data, jar, qacc);
+    sub_from(jar, &data.efc_aref[..nefc_qp]);
     let mut cost: Real = 0.0;
-    constraint_update(model, data, &jar, Some(&mut cost));
+    constraint_update(model, data, jar, Some(&mut cost));
     data.nefc = saved_nefc;
     let _ = data.arena.free_stack(mark);
     h * h * cost
@@ -2028,6 +2271,7 @@ fn efc_cost(model: &MjModel, data: &mut MjData, qacc: &[Real], h: Real, nefc_qp:
 // ------------------------------ Adhesion ------------------------------
 
 /// Per-step adhesion state (`ipcAdh`).
+#[derive(Default)]
 struct IpcAdh {
     nfd: usize,
     npt: usize,
@@ -2276,6 +2520,7 @@ fn build_adh_params(
     xfree: &[Real],
     adh_fmax: &mut [Real],
     adh_da: &mut [Real],
+    best_c_buf: &mut Vec<i32>,
 ) {
     let naset = aset.len();
     if naset == 0 {
@@ -2290,7 +2535,8 @@ fn build_adh_params(
     let nbest = if use_2d { adh.npt * adh.nfd } else { adh.npt };
     let mark = data.arena.mark_stack();
     stack_alloc_typed::<i32>(&mut data.arena, nbest.max(1));
-    let mut best_c = vec![-1_i32; nbest.max(1)];
+    reuse_fill(best_c_buf, nbest.max(1), -1_i32);
+    let best_c = best_c_buf.as_mut_slice();
     let ngeom = mjsize_usize(model.ngeom);
 
     for (c, con) in aset.iter().enumerate() {
@@ -2603,14 +2849,15 @@ fn merit(
     acon: &[IpcCon],
     adh_fmax: Option<&[Real]>,
     adh_da: Option<&[Real]>,
+    sc: &mut MeritScratch,
 ) -> Real {
     let nv = mjsize_usize(model.nv);
     let mark = data.arena.mark_stack();
     stack_alloc_typed::<Real>(&mut data.arena, nv);
-    let mut qacc = vec![0.0 as Real; nv];
-    tangent_qacc(model, data, wt, own, h, &mut qacc);
-    let g_cost = gauss_cost(model, data, &qacc, h);
-    let e_cost = efc_cost(model, data, &qacc, h, nefc_qp);
+    reuse_zero(&mut sc.qacc, nv);
+    tangent_qacc(model, data, wt, own, h, &mut sc.qacc);
+    let g_cost = gauss_cost(model, data, &sc.qacc, h, &mut sc.da, &mut sc.mda);
+    let e_cost = efc_cost(model, data, &sc.qacc, h, nefc_qp, &mut sc.jar);
     let c_cost = contact_cost(xt, xfree, acon);
     let a_cost = adhesion_cost(xt, xfree, acon, adh_fmax, adh_da);
     let total = g_cost + e_cost + c_cost + a_cost;
@@ -2901,7 +3148,13 @@ fn tangent_row(
 }
 
 /// Partition per-vertex normal load `data.flexvert_lambda` across resting pairs (`ipc_seedLambda`).
-fn seed_lambda(data: &mut MjData, aset: &mut [IpcCon], pt2vg: &[i32], npt: usize) {
+fn seed_lambda(
+    data: &mut MjData,
+    aset: &mut [IpcCon],
+    pt2vg: &[i32],
+    npt: usize,
+    sc: &mut SeedLambdaScratch,
+) {
     let naset = aset.len();
     if naset == 0 || npt == 0 {
         return;
@@ -2911,9 +3164,12 @@ fn seed_lambda(data: &mut MjData, aset: &mut [IpcCon], pt2vg: &[i32], npt: usize
     stack_alloc_typed::<Real>(&mut data.arena, npt);
     stack_alloc_typed::<Real>(&mut data.arena, npt);
 
-    let mut eng = vec![false; naset];
-    let mut rem = vec![0.0 as Real; npt];
-    let mut wsum = vec![0.0 as Real; npt];
+    reuse_zero(&mut sc.eng, naset);
+    reuse_zero(&mut sc.rem, npt);
+    reuse_zero(&mut sc.wsum, npt);
+    let eng = &mut sc.eng;
+    let rem = &mut sc.rem;
+    let wsum = &mut sc.wsum;
     for v in 0..npt {
         let lv = data.flexvert_lambda[idx(pt2vg[v])];
         rem[v] = if lv > 0.0 { lv } else { 0.0 };
@@ -3075,6 +3331,7 @@ fn friction(
     inp: Option<&IpcInterp>,
     adh_fmax: Option<&[Real]>,
     adh_da: Option<&[Real]>,
+    sc: &mut FrictionScratch,
 ) -> usize {
     let h = model.opt.timestep;
     let nv = mjsize_usize(model.nv);
@@ -3088,13 +3345,17 @@ fn friction(
 
     stack_alloc_typed::<u8>(&mut data.arena, naset);
     stack_alloc_typed::<Real>(&mut data.arena, naset);
-    if adh_fmax.is_some() {
+    let use_fn_eff = adh_fmax.is_some();
+    if use_fn_eff {
         stack_alloc_typed::<Real>(&mut data.arena, naset);
+        reuse_zero(&mut sc.fn_eff, naset);
     }
 
-    let mut rest = vec![false; naset];
-    let mut mu = vec![0.0 as Real; naset];
-    let mut fn_eff = adh_fmax.map(|_| vec![0.0 as Real; naset]);
+    reuse_zero(&mut sc.rest, naset);
+    reuse_zero(&mut sc.mu, naset);
+    let rest = &mut sc.rest;
+    let mu = &mut sc.mu;
+    let fn_eff = &mut sc.fn_eff;
     let mut len = 0_usize;
 
     for (c, con) in aset.iter().enumerate() {
@@ -3131,8 +3392,8 @@ fn friction(
             continue;
         }
         rest[c] = true;
-        if let Some(ref mut fe) = fn_eff {
-            fe[c] = fn_val;
+        if use_fn_eff {
+            fn_eff[c] = fn_val;
         }
         let mut n = 0_usize;
         let lniv = idx(con.lniv);
@@ -3164,8 +3425,10 @@ fn friction(
 
     stack_alloc_typed::<i32>(&mut data.arena, len);
     stack_alloc_typed::<Real>(&mut data.arena, len);
-    let mut ind = vec![0_i32; len];
-    let mut val = vec![0.0 as Real; len];
+    let mut ind = core::mem::take(&mut data.efm_con_ind);
+    let mut val = core::mem::take(&mut data.efm_con_val);
+    reuse_zero(&mut ind, len);
+    reuse_zero(&mut val, len);
 
     let mut adr = 0_usize;
     let mut nrow = 0_usize;
@@ -3173,7 +3436,7 @@ fn friction(
         if !rest[c] {
             continue;
         }
-        let fn_val = fn_eff.as_ref().map_or(con.lam, |fe| fe[c]);
+        let fn_val = if use_fn_eff { fn_eff[c] } else { con.lam };
         let mut frame: [Real; 9] = [
             con.ln[0], con.ln[1], con.ln[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         ];
@@ -3324,6 +3587,13 @@ fn gap_loop_cand(
 /// if `data.arena` cannot hold the initial active set (matching C `mjERROR`).
 #[allow(clippy::float_cmp)]
 pub fn ipc(model: &MjModel, data: &mut MjData) {
+    with_slot::<IpcScratch, _>(data, SLOT_IPC, |data, sc| {
+        ipc_inner(model, data, sc);
+    });
+}
+
+#[allow(clippy::float_cmp)]
+fn ipc_inner(model: &MjModel, data: &mut MjData, sc: &mut IpcScratch) {
     let con_num = data.timer[TimerType::Constraint as usize].number;
     let h = model.opt.timestep;
     let nflex = mjsize_usize(model.nflex);
@@ -3351,13 +3621,11 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         stack_alloc_typed::<i32>(&mut data.arena, nfd);
     }
 
-    let mut flist = vec![0_i32; nfd.max(1)];
-    let mut fxadr = vec![0_i32; nfd.max(1)];
-    let mut fnadr = if has_interp {
-        vec![-1_i32; nfd]
-    } else {
-        Vec::new()
-    };
+    reuse_zero(&mut sc.flist, nfd.max(1));
+    reuse_zero(&mut sc.fxadr, nfd.max(1));
+    if has_interp {
+        reuse_fill(&mut sc.interp.fnadr, nfd, -1_i32);
+    }
     let mut nfv = 0_usize;
     let mut nfn = 0_usize;
     let mut maxnode = 0_usize;
@@ -3366,48 +3634,48 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         let mut k = 0_usize;
         for i in 0..nflex {
             if ipc_owns_flex_flex(model, i, i) {
-                flist[k] = to_i32(i);
-                fxadr[k] = to_i32(nfv);
+                sc.flist[k] = to_i32(i);
+                sc.fxadr[k] = to_i32(nfv);
                 nfv += idx(model.flex_vertnum[i]);
                 if model.flex_dim[i] == 1 {
                     has1d = true;
                 }
                 if has_interp {
                     if model.flex_interp[i] != 0 {
-                        fnadr[k] = to_i32(nfn);
+                        sc.interp.fnadr[k] = to_i32(nfn);
                         let nn_i = idx(model.flex_nodenum[i]);
                         nfn += nn_i;
                         if nn_i > maxnode {
                             maxnode = nn_i;
                         }
                     } else {
-                        fnadr[k] = -1;
+                        sc.interp.fnadr[k] = -1;
                     }
                 }
                 k += 1;
             }
         }
     }
-    let flist1d: Option<&[i32]> = has1d.then_some(&flist[..nfd]);
+    let flist1d: Option<&[i32]> = has1d.then_some(&sc.flist[..nfd]);
     let ghat = IPC_GHAT;
 
     stack_alloc_typed::<i32>(&mut data.arena, nfv.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, nfv.max(1));
-    let mut pt2vg = vec![0_i32; nfv.max(1)];
-    let mut pt2flex = vec![0_i32; nfv.max(1)];
+    reuse_zero(&mut sc.pt2vg, nfv.max(1));
+    reuse_zero(&mut sc.pt2flex, nfv.max(1));
     for k in 0..nfd {
-        let fi = idx(flist[k]);
+        let fi = idx(sc.flist[k]);
         let va_k = model.flex_vertadr[fi];
         let nv_k = idx(model.flex_vertnum[fi]);
-        let off_k = idx(fxadr[k]);
+        let off_k = idx(sc.fxadr[k]);
         for lv in 0..nv_k {
-            pt2vg[off_k + lv] = va_k + to_i32(lv);
-            pt2flex[off_k + lv] = to_i32(k);
+            sc.pt2vg[off_k + lv] = va_k + to_i32(lv);
+            sc.pt2flex[off_k + lv] = to_i32(k);
         }
     }
 
     stack_alloc_typed::<u8>(&mut data.arena, nbody.max(1));
-    let mut isflexvert = vec![false; nbody.max(1)];
+    reuse_zero(&mut sc.isflexvert, nbody.max(1));
     let npt = nfv;
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
@@ -3416,12 +3684,12 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, nbody.max(1));
 
-    let mut dofadr = vec![-1_i32; npt.max(1)];
-    let mut fidx = vec![-1_i32; npt.max(1)];
-    let mut mass = vec![0.0 as Real; npt.max(1)];
-    let mut rad = vec![0.0 as Real; npt.max(1)];
-    let mut pbody = vec![-1_i32; npt.max(1)];
-    let mut nvertbody = vec![0_i32; nbody.max(1)];
+    reuse_fill(&mut sc.dofadr, npt.max(1), -1_i32);
+    reuse_fill(&mut sc.fidx, npt.max(1), -1_i32);
+    reuse_zero(&mut sc.mass, npt.max(1));
+    reuse_zero(&mut sc.rad, npt.max(1));
+    reuse_fill(&mut sc.pbody, npt.max(1), -1_i32);
+    reuse_zero(&mut sc.nvertbody, nbody.max(1));
     for f in 0..nflex {
         if model.flex_interp[f] != 0 {
             continue;
@@ -3431,21 +3699,14 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         for lv in 0..nv_f {
             let vb = model.flex_vertbodyid[va + lv];
             if vb >= 0 {
-                nvertbody[idx(model.body_weldid[idx(vb)])] += 1;
+                sc.nvertbody[idx(model.body_weldid[idx(vb)])] += 1;
             }
         }
     }
 
-    let mut nnodebody = Vec::new();
-    let mut nxold = Vec::new();
-    let mut nbody_node = Vec::new();
-    let mut ndofadr = Vec::new();
-    let mut nmass = Vec::new();
-    let mut nemass = Vec::new();
-    let mut vxdof = Vec::new();
     if has_interp {
         stack_alloc_typed::<i32>(&mut data.arena, nbody.max(1));
-        nnodebody.resize(nbody.max(1), 0_i32);
+        reuse_zero(&mut sc.nnodebody, nbody.max(1));
         if !model.flex_nodebodyid.is_empty() {
             for f in 0..nflex {
                 if model.flex_interp[f] == 0 {
@@ -3456,7 +3717,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 for ln in 0..nn {
                     let nb = model.flex_nodebodyid[na + ln];
                     if nb >= 0 {
-                        nnodebody[idx(model.body_weldid[idx(nb)])] += 1;
+                        sc.nnodebody[idx(model.body_weldid[idx(nb)])] += 1;
                     }
                 }
             }
@@ -3469,61 +3730,67 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         stack_alloc_typed::<Real>(&mut data.arena, nfn_a);
         stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
 
-        nxold.resize(3 * nfn_a, 0.0);
-        nbody_node.resize(nfn_a, 0_i32);
-        ndofadr.resize(nfn_a, -1_i32);
-        nmass.resize(nfn_a, 0.0);
-        nemass.resize(nfn_a, 0.0);
-        vxdof.resize(npt.max(1), 0_i32);
+        reuse_zero(&mut sc.interp.nxold, 3 * nfn_a);
+        reuse_zero(&mut sc.interp.nbody, nfn_a);
+        reuse_fill(&mut sc.interp.ndofadr, nfn_a, -1_i32);
+        reuse_zero(&mut sc.interp.nmass, nfn_a);
+        reuse_zero(&mut sc.nemass, nfn_a);
+        reuse_zero(&mut sc.interp.vxdof, npt.max(1));
     }
 
     let mut nfree = 0_i32;
     for k in 0..nfd {
-        let fi = idx(flist[k]);
+        let fi = idx(sc.flist[k]);
         let rk = model.flex_radius[fi];
         let va_k = adr_or_zero(model.flex_vertadr[fi]);
         let nv_k = idx(model.flex_vertnum[fi]);
-        let off_k = idx(fxadr[k]);
+        let off_k = idx(sc.fxadr[k]);
         if model.flex_interp[fi] != 0 {
             for lv in 0..nv_k {
                 let v = off_k + lv;
-                dofadr[v] = -1;
-                fidx[v] = -1;
-                mass[v] = 0.0;
-                rad[v] = rk;
-                pbody[v] = -1;
+                sc.dofadr[v] = -1;
+                sc.fidx[v] = -1;
+                sc.mass[v] = 0.0;
+                sc.rad[v] = rk;
+                sc.pbody[v] = -1;
             }
             let na_k = adr_or_zero(model.flex_nodeadr[fi]);
             let nn_k = idx(model.flex_nodenum[fi]);
-            let n0 = idx(fnadr[k]);
-            flex_node_elastic_mass(model, data, fi, &mut nemass[n0..n0 + nn_k]);
+            let n0 = idx(sc.interp.fnadr[k]);
+            flex_node_elastic_mass(
+                model,
+                data,
+                fi,
+                &mut sc.nemass[n0..n0 + nn_k],
+                &mut sc.elastic_mass,
+            );
             for ln in 0..nn_k {
                 let ni = n0 + ln;
                 let ng = na_k + ln;
                 let nbid_i = model.flex_nodebodyid[ng];
                 let nbid = idx(nbid_i);
-                nbody_node[ni] = nbid_i;
-                ndofadr[ni] = -1;
-                nmass[ni] = 0.0;
+                sc.interp.nbody[ni] = nbid_i;
+                sc.interp.ndofadr[ni] = -1;
+                sc.interp.nmass[ni] = 0.0;
                 let npos = flex_node_pos(model, data, fi, ng);
-                nxold[3 * ni..3 * ni + 3].copy_from_slice(&npos);
+                sc.interp.nxold[3 * ni..3 * ni + 3].copy_from_slice(&npos);
                 let off_node = slice3(&model.flex_node, 3 * ng);
                 let t = model.body_treeid[nbid];
                 let slides = flex_body_simple(model, nbid)
                     && model.body_weldid[nbid] == nbid_i
                     && t >= 0
                     && model.tree_dofnum[idx(t)] == 3
-                    && nnodebody[nbid] == 1
-                    && nvertbody[nbid] == 0
+                    && sc.nnodebody[nbid] == 1
+                    && sc.nvertbody[nbid] == 0
                     && (model.flex_centered[fi]
                         || (off_node[0] == 0.0 && off_node[1] == 0.0 && off_node[2] == 0.0));
                 if slides {
                     let da = model.body_dofadr[nbid];
                     let dau = idx(da);
-                    ndofadr[ni] = da;
+                    sc.interp.ndofadr[ni] = da;
                     let m_diag_idx = idx(model.M_rowadr[dau]) + idx(model.M_rownnz[dau]) - 1;
-                    nmass[ni] = data.M[m_diag_idx] + nemass[ni];
-                    isflexvert[nbid] = true;
+                    sc.interp.nmass[ni] = data.M[m_diag_idx] + sc.nemass[ni];
+                    sc.isflexvert[nbid] = true;
                 }
             }
             continue;
@@ -3532,11 +3799,11 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             let v = off_k + lv;
             let bid_i = model.flex_vertbodyid[va_k + lv];
             let bid = idx(bid_i);
-            dofadr[v] = -1;
-            fidx[v] = -1;
-            mass[v] = 0.0;
-            rad[v] = rk;
-            pbody[v] = bid_i;
+            sc.dofadr[v] = -1;
+            sc.fidx[v] = -1;
+            sc.mass[v] = 0.0;
+            sc.rad[v] = rk;
+            sc.pbody[v] = bid_i;
             let ja_i = model.body_jntadr[bid];
             let lp = slice3(&model.flex_vert, 3 * (va_k + lv));
             let slides = model.body_jntnum[bid] == 3
@@ -3544,72 +3811,72 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 && model.jnt_type[idx(ja_i)] == (JointType::Slide as i32)
                 && model.jnt_type[idx(ja_i) + 1] == (JointType::Slide as i32)
                 && model.jnt_type[idx(ja_i) + 2] == (JointType::Slide as i32)
-                && nvertbody[bid] == 1
-                && (!has_interp || nnodebody[bid] == 0)
+                && sc.nvertbody[bid] == 1
+                && (!has_interp || sc.nnodebody[bid] == 0)
                 && lp[0] == 0.0
                 && lp[1] == 0.0
                 && lp[2] == 0.0;
             if slides {
-                dofadr[v] = model.body_dofadr[bid];
-                fidx[v] = nfree;
+                sc.dofadr[v] = model.body_dofadr[bid];
+                sc.fidx[v] = nfree;
                 nfree += 1;
-                mass[v] = flex_vert_mass(model, data, va_k + lv);
-                isflexvert[bid] = true;
+                sc.mass[v] = flex_vert_mass(model, data, va_k + lv);
+                sc.isflexvert[bid] = true;
             }
         }
     }
 
     stack_alloc_typed::<u8>(&mut data.arena, ntree.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, ntree.max(1));
-    let mut isartictree = vec![false; ntree.max(1)];
+    reuse_zero(&mut sc.isartictree, ntree.max(1));
     for b in 1..nbody {
-        if model.body_dofnum[b] == 0 || isflexvert[b] {
+        if model.body_dofnum[b] == 0 || sc.isflexvert[b] {
             continue;
         }
         let tid = idx(model.dof_treeid[idx(model.body_dofadr[b])]);
-        isartictree[tid] = true;
+        sc.isartictree[tid] = true;
     }
-    let mut atid = Vec::with_capacity(ntree.max(1));
+    reuse_cap(&mut sc.atid, ntree.max(1));
     for t in 0..ntree {
-        if isartictree[t] {
-            atid.push(t);
+        if sc.isartictree[t] {
+            sc.atid.push(t);
         }
     }
-    let na_artic = atid.len();
+    let na_artic = sc.atid.len();
 
     let nvv = nv.max(1);
     stack_alloc_typed::<u8>(&mut data.arena, nvv);
     stack_alloc_typed::<u8>(&mut data.arena, nvv);
-    let mut own = vec![false; nvv];
-    let mut isflexdof = vec![false; nvv];
+    reuse_zero(&mut sc.own, nvv);
+    reuse_zero(&mut sc.isflexdof, nvv);
     for v in 0..npt {
-        if dofadr[v] >= 0 {
-            let da = idx(dofadr[v]);
+        if sc.dofadr[v] >= 0 {
+            let da = idx(sc.dofadr[v]);
             for c in 0..3 {
-                own[da + c] = true;
-                isflexdof[da + c] = true;
+                sc.own[da + c] = true;
+                sc.isflexdof[da + c] = true;
             }
         }
     }
     if has_interp {
         for ni in 0..nfn {
-            if ndofadr[ni] >= 0 {
-                let da = idx(ndofadr[ni]);
+            if sc.interp.ndofadr[ni] >= 0 {
+                let da = idx(sc.interp.ndofadr[ni]);
                 for c in 0..3 {
-                    own[da + c] = true;
-                    isflexdof[da + c] = true;
+                    sc.own[da + c] = true;
+                    sc.isflexdof[da + c] = true;
                 }
             }
         }
     }
-    for &t in &atid {
+    for &t in &sc.atid {
         let t_adr = idx(model.tree_dofadr[t]);
         let t_num = idx(model.tree_dofnum[t]);
         for i in 0..t_num {
-            own[t_adr + i] = true;
+            sc.own[t_adr + i] = true;
         }
     }
-    let nown = own[..nv].iter().filter(|&&flag| flag).count();
+    let nown = sc.own[..nv].iter().filter(|&&flag| flag).count();
     let nstate = nfv;
 
     stack_alloc_typed::<i32>(&mut data.arena, npt.max(1));
@@ -3617,22 +3884,22 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<u8>(&mut data.arena, ntree.max(1));
     stack_alloc_typed::<i32>(&mut data.arena, nvv);
 
-    let mut pjnv = vec![0_i32; npt.max(1)];
-    let mut pjadr = vec![-1_i32; npt.max(1)];
-    let mut apinned = vec![false; ntree.max(1)];
-    let mut chain = vec![0_i32; nvv];
+    reuse_zero(&mut sc.pjnv, npt.max(1));
+    reuse_fill(&mut sc.pjadr, npt.max(1), -1_i32);
+    reuse_zero(&mut sc.apinned, ntree.max(1));
+    reuse_zero(&mut sc.chain, nvv);
     let mut npj = 0_usize;
     let mut npa = 0_usize;
     let mut pjmax = 0_usize;
     for v in 0..npt {
-        if has_interp && fnadr[idx(pt2flex[v])] >= 0 {
+        if has_interp && sc.interp.fnadr[idx(sc.pt2flex[v])] >= 0 {
             continue;
         }
-        let pb = idx(pbody[v]);
+        let pb = idx(sc.pbody[v]);
         let t_i = model.body_treeid[pb];
-        if dofadr[v] >= 0 {
-            if t_i >= 0 && isartictree[idx(t_i)] {
-                let flex_id = idx(flist[idx(pt2flex[v])]);
+        if sc.dofadr[v] >= 0 {
+            if t_i >= 0 && sc.isartictree[idx(t_i)] {
+                let flex_id = idx(sc.flist[idx(sc.pt2flex[v])]);
                 let fn_name = model.id2name(ObjType::Flex, flex_id).unwrap_or("");
                 let _ = data.arena.free_stack(outer_mark);
                 panic!(
@@ -3641,18 +3908,18 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             }
             continue;
         }
-        if t_i < 0 || !isartictree[idx(t_i)] {
+        if t_i < 0 || !sc.isartictree[idx(t_i)] {
             continue;
         }
-        let chain_len = body_chain(model, pb, &mut chain);
-        pjnv[v] = to_i32(chain_len);
+        let chain_len = body_chain(model, pb, &mut sc.chain);
+        sc.pjnv[v] = to_i32(chain_len);
         if chain_len == 0 {
             continue;
         }
-        for &dof_j in &chain[..chain_len] {
+        for &dof_j in &sc.chain[..chain_len] {
             let jid = idx(model.dof_jntid[idx(dof_j)]);
             if model.jnt_type[jid] != (JointType::Slide as i32) {
-                let flex_id = idx(flist[idx(pt2flex[v])]);
+                let flex_id = idx(sc.flist[idx(sc.pt2flex[v])]);
                 let jn = model.id2name(ObjType::Joint, jid).unwrap_or("");
                 let fn_name = model.id2name(ObjType::Flex, flex_id).unwrap_or("");
                 let bn = model.id2name(ObjType::Body, pb).unwrap_or("");
@@ -3662,7 +3929,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 );
             }
         }
-        apinned[idx(t_i)] = true;
+        sc.apinned[idx(t_i)] = true;
         npj += chain_len;
         npa += 1;
         if chain_len > pjmax {
@@ -3670,39 +3937,37 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         }
     }
 
-    let mut npjnv = Vec::new();
-    let mut npjadr = Vec::new();
     let mut nnpj = 0_usize;
     let mut nnpa = 0_usize;
     if has_interp {
         let nfn_a = nfn.max(1);
         stack_alloc_typed::<i32>(&mut data.arena, nfn_a);
         stack_alloc_typed::<i32>(&mut data.arena, nfn_a);
-        npjnv.resize(nfn_a, 0_i32);
-        npjadr.resize(nfn_a, -1_i32);
+        reuse_zero(&mut sc.interp.npjnv, nfn_a);
+        reuse_fill(&mut sc.interp.npjadr, nfn_a, -1_i32);
         for k in 0..nfd {
-            if fnadr[k] < 0 {
+            if sc.interp.fnadr[k] < 0 {
                 continue;
             }
-            let fi = idx(flist[k]);
+            let fi = idx(sc.flist[k]);
             let nn_k = idx(model.flex_nodenum[fi]);
-            let n0 = idx(fnadr[k]);
+            let n0 = idx(sc.interp.fnadr[k]);
             for ln in 0..nn_k {
                 let ni = n0 + ln;
-                if ndofadr[ni] >= 0 {
+                if sc.interp.ndofadr[ni] >= 0 {
                     continue;
                 }
-                let nbid = idx(nbody_node[ni]);
+                let nbid = idx(sc.interp.nbody[ni]);
                 let t_i = model.body_treeid[nbid];
-                if t_i < 0 || !isartictree[idx(t_i)] {
+                if t_i < 0 || !sc.isartictree[idx(t_i)] {
                     continue;
                 }
-                let chain_len = body_chain(model, nbid, &mut chain);
-                npjnv[ni] = to_i32(chain_len);
+                let chain_len = body_chain(model, nbid, &mut sc.chain);
+                sc.interp.npjnv[ni] = to_i32(chain_len);
                 if chain_len == 0 {
                     continue;
                 }
-                for &dof_j in &chain[..chain_len] {
+                for &dof_j in &sc.chain[..chain_len] {
                     let jid = idx(model.dof_jntid[idx(dof_j)]);
                     if model.jnt_type[jid] != (JointType::Slide as i32) {
                         let jn = model.id2name(ObjType::Joint, jid).unwrap_or("");
@@ -3714,7 +3979,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                         );
                     }
                 }
-                apinned[idx(t_i)] = true;
+                sc.apinned[idx(t_i)] = true;
                 nnpj += chain_len;
                 nnpa += 1;
             }
@@ -3723,33 +3988,33 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
     if npa > 0 || nnpa > 0 {
         stack_alloc_typed::<i32>(&mut data.arena, nbody);
-        let mut npin = vec![0_i32; nbody.max(1)];
+        reuse_zero(&mut sc.npin, nbody.max(1));
         for v in 0..npt {
-            if pjnv[v] > 0 {
-                npin[idx(model.body_weldid[idx(pbody[v])])] += 1;
+            if sc.pjnv[v] > 0 {
+                sc.npin[idx(model.body_weldid[idx(sc.pbody[v])])] += 1;
             }
         }
         if has_interp {
             for ni in 0..nfn {
-                if npjnv[ni] > 0 {
-                    npin[idx(model.body_weldid[idx(nbody_node[ni])])] += 1;
+                if sc.interp.npjnv[ni] > 0 {
+                    sc.npin[idx(model.body_weldid[idx(sc.interp.nbody[ni])])] += 1;
                 }
             }
         }
         for v in 0..npt {
-            if pjnv[v] > 0 {
-                let wb = idx(model.body_weldid[idx(pbody[v])]);
-                mass[v] = model.body_subtreemass[wb] / i32_to_real(npin[wb]);
+            if sc.pjnv[v] > 0 {
+                let wb = idx(model.body_weldid[idx(sc.pbody[v])]);
+                sc.mass[v] = model.body_subtreemass[wb] / i32_to_real(sc.npin[wb]);
             }
         }
         if has_interp {
             for ni in 0..nfn {
-                if npjnv[ni] > 0 {
-                    let nbid_i = nbody_node[ni];
+                if sc.interp.npjnv[ni] > 0 {
+                    let nbid_i = sc.interp.nbody[ni];
                     let nbid = idx(nbid_i);
                     let wb_i = model.body_weldid[nbid];
                     let wb = idx(wb_i);
-                    nmass[ni] = model.body_subtreemass[wb] / i32_to_real(npin[wb]);
+                    sc.interp.nmass[ni] = model.body_subtreemass[wb] / i32_to_real(sc.npin[wb]);
                     let ja_i = model.body_jntadr[nbid];
                     if wb_i == nbid_i
                         && model.body_dofnum[nbid] == 3
@@ -3758,9 +4023,9 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                         && model.jnt_type[idx(ja_i)] == (JointType::Slide as i32)
                         && model.jnt_type[idx(ja_i) + 1] == (JointType::Slide as i32)
                         && model.jnt_type[idx(ja_i) + 2] == (JointType::Slide as i32)
-                        && npin[wb] == 1
+                        && sc.npin[wb] == 1
                     {
-                        nmass[ni] += nemass[ni];
+                        sc.interp.nmass[ni] += sc.nemass[ni];
                     }
                 }
             }
@@ -3771,43 +4036,43 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<Real>(&mut data.arena, if npj > 0 { 3 * npj } else { 1 });
     stack_alloc_typed::<Real>(&mut data.arena, if npt > 0 { 3 * npt } else { 1 });
 
-    let mut pjdof = vec![0_i32; npj.max(1)];
-    let mut pjac = vec![0.0 as Real; if npj > 0 { 3 * npj } else { 1 }];
-    let mut pvel = vec![0.0 as Real; if npt > 0 { 3 * npt } else { 1 }];
+    reuse_zero(&mut sc.pjdof, npj.max(1));
+    reuse_zero(&mut sc.pjac, if npj > 0 { 3 * npj } else { 1 });
+    reuse_zero(&mut sc.pvel, if npt > 0 { 3 * npt } else { 1 });
     {
         let mut adr = 0_usize;
         for v in 0..npt {
-            if pjnv[v] <= 0 {
+            if sc.pjnv[v] <= 0 {
                 continue;
             }
-            let pb = idx(pbody[v]);
-            let nv_c = body_chain(model, pb, &mut chain);
-            pjadr[v] = to_i32(adr);
-            pjdof[adr..adr + nv_c].copy_from_slice(&chain[..nv_c]);
-            let pt = slice3(&data.flexvert_xpos, 3 * idx(pt2vg[v]));
+            let pb = idx(sc.pbody[v]);
+            let nv_c = body_chain(model, pb, &mut sc.chain);
+            sc.pjadr[v] = to_i32(adr);
+            sc.pjdof[adr..adr + nv_c].copy_from_slice(&sc.chain[..nv_c]);
+            let pt = slice3(&data.flexvert_xpos, 3 * idx(sc.pt2vg[v]));
             jac_sparse(
                 model,
                 data,
-                Some(&mut pjac[3 * adr..3 * (adr + nv_c)]),
+                Some(&mut sc.pjac[3 * adr..3 * (adr + nv_c)]),
                 None,
                 &pt,
                 pb,
                 nv_c,
-                &chain[..nv_c],
+                &sc.chain[..nv_c],
                 false,
             );
             for k in 0..3 {
                 let mut s: Real = 0.0;
                 for j in 0..nv_c {
-                    s += pjac[3 * adr + k * nv_c + j] * data.qvel[idx(chain[j])];
+                    s += sc.pjac[3 * adr + k * nv_c + j] * data.qvel[idx(sc.chain[j])];
                 }
-                pvel[3 * v + k] = s;
+                sc.pvel[3 * v + k] = s;
             }
             adr += nv_c;
         }
     }
 
-    let mut inp: Option<IpcInterp> = if has_interp {
+    if has_interp {
         stack_alloc_typed::<i32>(&mut data.arena, nnpj.max(1));
         stack_alloc_typed::<Real>(&mut data.arena, if nnpj > 0 { 3 * nnpj } else { 1 });
         stack_alloc_typed::<Real>(&mut data.arena, if maxnode > 0 { 3 * maxnode } else { 1 });
@@ -3815,89 +4080,93 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         stack_alloc_typed::<Real>(&mut data.arena, npt.max(1));
         stack_alloc_typed::<u8>(&mut data.arena, nfd.max(1));
 
-        let mut npjdof = vec![0_i32; nnpj.max(1)];
-        let mut npjac = vec![0.0 as Real; if nnpj > 0 { 3 * nnpj } else { 1 }];
-        let mut nxbuf = vec![0.0 as Real; if maxnode > 0 { 3 * maxnode } else { 1 }];
-        let narea = vec![0.0 as Real; nfn.max(1)];
-        let varea = vec![0.0 as Real; npt.max(1)];
-        let fareadone = vec![false; nfd.max(1)];
+        reuse_zero(&mut sc.interp.npjdof, nnpj.max(1));
+        reuse_zero(&mut sc.interp.npjac, if nnpj > 0 { 3 * nnpj } else { 1 });
+        reuse_zero(
+            &mut sc.interp.nxbuf,
+            if maxnode > 0 { 3 * maxnode } else { 1 },
+        );
+        reuse_zero(&mut sc.interp.narea, nfn.max(1));
+        reuse_zero(&mut sc.interp.varea, npt.max(1));
+        reuse_zero(&mut sc.interp.fareadone, nfd.max(1));
 
         let mut adr = 0_usize;
         for ni in 0..nfn {
-            if npjnv[ni] <= 0 {
+            if sc.interp.npjnv[ni] <= 0 {
                 continue;
             }
-            let nbid = idx(nbody_node[ni]);
-            let nv_c = body_chain(model, nbid, &mut chain);
-            npjadr[ni] = to_i32(adr);
-            npjdof[adr..adr + nv_c].copy_from_slice(&chain[..nv_c]);
-            let pt = slice3(&nxold, 3 * ni);
+            let nbid = idx(sc.interp.nbody[ni]);
+            let nv_c = body_chain(model, nbid, &mut sc.chain);
+            sc.interp.npjadr[ni] = to_i32(adr);
+            sc.interp.npjdof[adr..adr + nv_c].copy_from_slice(&sc.chain[..nv_c]);
+            let pt = slice3(&sc.interp.nxold, 3 * ni);
             jac_sparse(
                 model,
                 data,
-                Some(&mut npjac[3 * adr..3 * (adr + nv_c)]),
+                Some(&mut sc.interp.npjac[3 * adr..3 * (adr + nv_c)]),
                 None,
                 &pt,
                 nbid,
                 nv_c,
-                &chain[..nv_c],
+                &sc.chain[..nv_c],
                 false,
             );
             adr += nv_c;
         }
 
         for k in 0..nfd {
-            let n0_i = fnadr[k];
+            let n0_i = sc.interp.fnadr[k];
             if n0_i < 0 {
                 continue;
             }
             let n0 = idx(n0_i);
-            let fk = idx(flist[k]);
+            let fk = idx(sc.flist[k]);
             let nn_k = idx(model.flex_nodenum[fk]);
             for ln in 0..nn_k {
                 let ni = n0 + ln;
-                if ndofadr[ni] >= 0 {
-                    let rot = slice9(&data.xmat, 9 * idx(nbody_node[ni]));
-                    let qv = slice3(&data.qvel, idx(ndofadr[ni]));
+                if sc.interp.ndofadr[ni] >= 0 {
+                    let rot = slice9(&data.xmat, 9 * idx(sc.interp.nbody[ni]));
+                    let qv = slice3(&data.qvel, idx(sc.interp.ndofadr[ni]));
                     let vel = mul_mat_vec3(&rot, &qv);
-                    nxbuf[3 * ln..3 * ln + 3].copy_from_slice(&vel);
-                } else if npjnv[ni] > 0 {
-                    let nv_c = idx(npjnv[ni]);
-                    let a0 = idx(npjadr[ni]);
+                    sc.interp.nxbuf[3 * ln..3 * ln + 3].copy_from_slice(&vel);
+                } else if sc.interp.npjnv[ni] > 0 {
+                    let nv_c = idx(sc.interp.npjnv[ni]);
+                    let a0 = idx(sc.interp.npjadr[ni]);
                     for c in 0..3 {
                         let mut s: Real = 0.0;
                         for j in 0..nv_c {
-                            s += npjac[3 * a0 + c * nv_c + j] * data.qvel[idx(npjdof[a0 + j])];
+                            s += sc.interp.npjac[3 * a0 + c * nv_c + j]
+                                * data.qvel[idx(sc.interp.npjdof[a0 + j])];
                         }
-                        nxbuf[3 * ln + c] = s;
+                        sc.interp.nxbuf[3 * ln + c] = s;
                     }
                 } else {
                     let mut z = [0.0 as Real; 3];
                     zero3(&mut z);
-                    nxbuf[3 * ln..3 * ln + 3].copy_from_slice(&z);
+                    sc.interp.nxbuf[3 * ln..3 * ln + 3].copy_from_slice(&z);
                 }
             }
-            flex_interp_nodes(model, fk, &mut nxbuf[..3 * nn_k]);
-            let off_k = 3 * idx(fxadr[k]);
+            flex_interp_nodes(model, fk, &mut sc.interp.nxbuf[..3 * nn_k]);
+            let off_k = 3 * idx(sc.fxadr[k]);
             let nv_k3 = 3 * idx(model.flex_vertnum[fk]);
             let _ = flex_interp_vert(
                 model,
                 fk,
-                &nxbuf[..3 * nn_k],
-                &mut pvel[off_k..off_k + nv_k3],
+                &sc.interp.nxbuf[..3 * nn_k],
+                &mut sc.pvel[off_k..off_k + nv_k3],
             );
 
             let flex_dyn = (0..nn_k).any(|ln| {
                 let ni = n0 + ln;
-                ndofadr[ni] >= 0 || npjnv[ni] > 0
+                sc.interp.ndofadr[ni] >= 0 || sc.interp.npjnv[ni] > 0
             });
             let nv_k = idx(model.flex_vertnum[fk]);
-            let v_off = idx(fxadr[k]);
+            let v_off = idx(sc.fxadr[k]);
             for lv in 0..nv_k {
                 let v = v_off + lv;
-                vxdof[v] = -1;
+                sc.interp.vxdof[v] = -1;
                 if flex_dyn {
-                    fidx[v] = nfree;
+                    sc.fidx[v] = nfree;
                     nfree += 1;
                 }
             }
@@ -3905,10 +4174,10 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
         let mut maxw = 8_usize;
         for k in 0..nfd {
-            if fnadr[k] < 0 {
+            if sc.interp.fnadr[k] < 0 {
                 continue;
             }
-            let o = model.flex_interp[idx(flist[k])];
+            let o = model.flex_interp[idx(sc.flist[k])];
             let w = if o < 0 {
                 4
             } else {
@@ -3921,27 +4190,9 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             }
         }
 
-        Some(IpcInterp {
-            nfd,
-            maxw,
-            fnadr,
-            nxold,
-            nbody: nbody_node,
-            ndofadr,
-            npjnv,
-            npjadr,
-            npjdof,
-            npjac,
-            nmass,
-            narea,
-            varea,
-            fareadone,
-            vxdof,
-            nxbuf,
-        })
-    } else {
-        None
-    };
+        sc.interp.nfd = nfd;
+        sc.interp.maxw = maxw;
+    }
 
     // Static-geom corner and edge sharp features.
     let mut gvcap = 1_usize;
@@ -3985,10 +4236,10 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
     let mut ngv = 0_usize;
     let mut nge = 0_usize;
-    let mut gv = vec![0.0 as Real; 3 * gvcap];
-    let mut ge = vec![0.0 as Real; 6 * gecap];
-    let mut gvgeom = vec![0_i32; gvcap];
-    let mut gegeom = vec![0_i32; gecap];
+    reuse_zero(&mut sc.gv, 3 * gvcap);
+    reuse_zero(&mut sc.ge, 6 * gecap);
+    reuse_zero(&mut sc.gvgeom, gvcap);
+    reuse_zero(&mut sc.gegeom, gecap);
     for gi in 0..ngeom {
         if model.geom_contype[gi] == 0 && model.geom_conaffinity[gi] == 0 {
             continue;
@@ -4000,10 +4251,10 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         let ne0 = nge;
         let gpos = slice3(&data.geom_xpos, 3 * gi);
         let gmat = slice9(&data.geom_xmat, 9 * gi);
-        ngv += geom_verts(model, gi, &gpos, &gmat, &mut gv[3 * ngv..]);
-        nge += geom_edges(model, gi, &gpos, &gmat, &mut ge[6 * nge..]);
-        gvgeom[nv0..ngv].fill(to_i32(gi));
-        gegeom[ne0..nge].fill(to_i32(gi));
+        ngv += geom_verts(model, gi, &gpos, &gmat, &mut sc.gv[3 * ngv..]);
+        nge += geom_edges(model, gi, &gpos, &gmat, &mut sc.ge[6 * nge..]);
+        sc.gvgeom[nv0..ngv].fill(to_i32(gi));
+        sc.gegeom[ne0..nge].fill(to_i32(gi));
     }
 
     // End-velocity tangents over model DoFs and world point buffers.
@@ -4016,17 +4267,17 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<Real>(&mut data.arena, nvv);
     stack_alloc_typed::<Real>(&mut data.arena, nq.max(1));
 
-    let mut w = vec![0.0 as Real; nvv];
-    let mut wfree = vec![0.0 as Real; nvv];
-    let mut wtil = vec![0.0 as Real; nvv];
-    let mut wn = vec![0.0 as Real; nvv];
-    let mut wprop = vec![0.0 as Real; nvv];
-    let mut ddw = vec![0.0 as Real; nvv];
-    let mut wtmp = vec![0.0 as Real; nvv];
-    let mut qn_a = vec![0.0 as Real; nq.max(1)];
-    copy(&mut qn_a[..nq], &data.qpos[..nq]);
+    reuse_zero(&mut sc.w, nvv);
+    reuse_zero(&mut sc.wfree, nvv);
+    reuse_zero(&mut sc.wtil, nvv);
+    reuse_zero(&mut sc.wn, nvv);
+    reuse_zero(&mut sc.wprop, nvv);
+    reuse_zero(&mut sc.ddw, nvv);
+    reuse_zero(&mut sc.wtmp, nvv);
+    reuse_zero(&mut sc.qn_a, nq.max(1));
+    copy(&mut sc.qn_a[..nq], &data.qpos[..nq]);
     for i in 0..nv {
-        wtil[i] = if own[i] {
+        sc.wtil[i] = if sc.own[i] {
             data.qvel[i] + h * data.qacc_smooth[i]
         } else {
             0.0
@@ -4042,74 +4293,74 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<Real>(&mut data.arena, 3 * nstate);
     stack_alloc_typed::<Real>(&mut data.arena, nv);
 
-    let mut x = vec![0.0 as Real; 3 * nstate];
-    let mut xfree = vec![0.0 as Real; 3 * nstate];
-    let mut xtil = vec![0.0 as Real; 3 * nstate];
-    let mut xold = vec![0.0 as Real; 3 * nstate];
-    let mut xn = vec![0.0 as Real; 3 * nstate];
-    let mut xprop = vec![0.0 as Real; 3 * nstate];
-    let mut dxp = vec![0.0 as Real; 3 * nstate];
-    let mut qfrc_rows = vec![0.0 as Real; nv];
+    reuse_zero(&mut sc.x, 3 * nstate);
+    reuse_zero(&mut sc.xfree, 3 * nstate);
+    reuse_zero(&mut sc.xtil, 3 * nstate);
+    reuse_zero(&mut sc.xold, 3 * nstate);
+    reuse_zero(&mut sc.xn, 3 * nstate);
+    reuse_zero(&mut sc.xprop, 3 * nstate);
+    reuse_zero(&mut sc.dxp, 3 * nstate);
+    reuse_zero(&mut sc.qfrc_rows, nv);
 
     for v in 0..npt {
-        let vg = idx(pt2vg[v]);
-        xold[3 * v..3 * v + 3].copy_from_slice(&data.flexvert_xpos[3 * vg..3 * vg + 3]);
+        let vg = idx(sc.pt2vg[v]);
+        sc.xold[3 * v..3 * v + 3].copy_from_slice(&data.flexvert_xpos[3 * vg..3 * vg + 3]);
     }
     points(
         model,
         data,
-        &wtil,
-        &xold,
-        &qn_a,
+        &sc.wtil,
+        &sc.xold,
+        &sc.qn_a,
         h,
         npt,
-        &dofadr,
-        &pbody,
-        &pjnv,
-        &pt2vg,
+        &sc.dofadr,
+        &sc.pbody,
+        &sc.pjnv,
+        &sc.pt2vg,
         npa,
-        &own,
-        &isflexdof,
-        &mut wtmp,
-        &flist,
-        &fxadr,
-        inp.as_mut(),
-        &mut xtil,
+        &sc.own,
+        &sc.isflexdof,
+        &mut sc.wtmp,
+        &sc.flist,
+        &sc.fxadr,
+        has_interp.then_some(&mut sc.interp),
+        &mut sc.xtil,
     );
     if npa == 0 {
-        x.copy_from_slice(&xold);
+        sc.x.copy_from_slice(&sc.xold);
     } else {
         points(
             model,
             data,
-            &w,
-            &xold,
-            &qn_a,
+            &sc.w,
+            &sc.xold,
+            &sc.qn_a,
             h,
             npt,
-            &dofadr,
-            &pbody,
-            &pjnv,
-            &pt2vg,
+            &sc.dofadr,
+            &sc.pbody,
+            &sc.pjnv,
+            &sc.pt2vg,
             npa,
-            &own,
-            &isflexdof,
-            &mut wtmp,
-            &flist,
-            &fxadr,
-            inp.as_mut(),
-            &mut x,
+            &sc.own,
+            &sc.isflexdof,
+            &mut sc.wtmp,
+            &sc.flist,
+            &sc.fxadr,
+            has_interp.then_some(&mut sc.interp),
+            &mut sc.x,
         );
     }
 
     let ih2 = 1.0 / (h * h);
     stack_alloc_typed::<u8>(&mut data.arena, npt.max(1));
-    let mut ageload = vec![false; npt.max(1)];
+    reuse_zero(&mut sc.ageload, npt.max(1));
 
     // Per-step adhesion initialization.
     let mut has_adh = false;
     for k in 0..nfd {
-        let sigma = model.flex_adhesion[idx(flist[k])];
+        let sigma = model.flex_adhesion[idx(sc.flist[k])];
         if sigma.is_finite() && sigma > 0.0 {
             has_adh = true;
             break;
@@ -4141,29 +4392,28 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         }
     }
 
-    let mut crad_adh = Vec::new();
     let mut cand_ghat = ghat;
     let mut thresh = 3.0 * ghat;
     let mut thresh_geom = ghat;
-    let mut adh: Option<IpcAdh> = if has_adh {
+    if has_adh {
         stack_alloc_typed::<Real>(&mut data.arena, nfd.max(1));
         stack_alloc_typed::<Real>(&mut data.arena, npt.max(1));
         stack_alloc_typed::<Real>(&mut data.arena, if npt > 0 { 3 * npt } else { 1 });
         stack_alloc_typed::<Real>(&mut data.arena, npt.max(1));
 
-        let mut da_flex = vec![0.0 as Real; nfd.max(1)];
-        let mut varea_adh = vec![0.0 as Real; npt.max(1)];
-        let vnrm_adh = vec![0.0 as Real; if npt > 0 { 3 * npt } else { 1 }];
-        crad_adh.resize(npt.max(1), 0.0);
+        reuse_zero(&mut sc.adh.da_flex, nfd.max(1));
+        reuse_zero(&mut sc.adh.varea, npt.max(1));
+        reuse_zero(&mut sc.adh.vnrm, if npt > 0 { 3 * npt } else { 1 });
+        reuse_zero(&mut sc.crad_adh, npt.max(1));
 
         for k in 0..nfd {
-            let fi = idx(flist[k]);
+            let fi = idx(sc.flist[k]);
             let nv_k = idx(model.flex_vertnum[fi]);
-            let off = idx(fxadr[k]);
+            let off = idx(sc.fxadr[k]);
             if model.flex_dim[fi] >= 2 {
-                flex_vert_area(model, fi, &mut varea_adh[off..off + nv_k], true);
+                flex_vert_area(model, fi, &mut sc.adh.varea[off..off + nv_k], true);
             } else {
-                varea_adh[off..off + nv_k].fill(0.0);
+                sc.adh.varea[off..off + nv_k].fill(0.0);
             }
             let mut da: Real = 0.0;
             let sigma = model.flex_adhesion[fi];
@@ -4173,99 +4423,101 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     min_adh_da = da;
                 }
             }
-            da_flex[k] = da;
+            sc.adh.da_flex[k] = da;
         }
 
-        let adh_state = IpcAdh {
-            nfd,
-            npt,
-            has1d,
-            ghat,
-            da_flex,
-            da_geom_max,
-            varea: varea_adh,
-            vnrm: vnrm_adh,
-        };
+        sc.adh.nfd = nfd;
+        sc.adh.npt = npt;
+        sc.adh.has1d = has1d;
+        sc.adh.ghat = ghat;
+        sc.adh.da_geom_max = da_geom_max;
         adh_update_reach(
             model,
-            &adh_state,
-            &flist,
-            &fxadr,
-            &rad,
+            &sc.adh,
+            &sc.flist,
+            &sc.fxadr,
+            &sc.rad,
             &data.flexvert_lambda,
-            &mut crad_adh,
+            &mut sc.crad_adh,
             &mut cand_ghat,
             &mut thresh,
             &mut thresh_geom,
         );
-        Some(adh_state)
-    } else {
-        None
-    };
+    }
 
     // Initial broadphase query and persistent active-set arena reservation.
-    let mut ctopo = cand_topo_init(model, data, nfv, &fidx, Some(&pjnv), &flist, &fxadr, nfd);
-    let cand0 = candidates_topo(
+    let mut ctopo = cand_topo_init(
         model,
         data,
-        &x,
-        &gv,
-        &ge,
-        &gvgeom,
-        &gegeom,
+        nfv,
+        &sc.fidx,
+        Some(&sc.pjnv),
+        &sc.flist,
+        &sc.fxadr,
+        nfd,
+    );
+    candidates_topo_into(
+        model,
+        data,
+        &sc.x,
+        &sc.gv,
+        &sc.ge,
+        &sc.gvgeom,
+        &sc.gegeom,
         ngv,
         nge,
-        if has_adh { &crad_adh } else { &rad },
+        if has_adh { &sc.crad_adh } else { &sc.rad },
         thresh,
         thresh_geom,
-        &xold,
-        &xtil,
+        &sc.xold,
+        &sc.xtil,
         cand_ghat,
         nfv,
         npt,
-        &fidx,
-        Some(&pjnv),
-        &flist,
-        &fxadr,
+        &sc.fidx,
+        Some(&sc.pjnv),
+        &sc.flist,
+        &sc.fxadr,
         nfd,
-        &pt2flex,
+        &sc.pt2flex,
         &mut ctopo,
+        &mut sc.cand_pairs,
     );
 
-    if cand0.is_empty() {
+    if sc.cand_pairs.is_empty() {
         for i in 0..nv {
-            if isflexdof[i] {
-                w[i] = wtil[i];
+            if sc.isflexdof[i] {
+                sc.w[i] = sc.wtil[i];
             }
         }
         if na_artic == 0 {
-            x.copy_from_slice(&xtil);
+            sc.x.copy_from_slice(&sc.xtil);
         } else {
             points(
                 model,
                 data,
-                &w,
-                &xold,
-                &qn_a,
+                &sc.w,
+                &sc.xold,
+                &sc.qn_a,
                 h,
                 npt,
-                &dofadr,
-                &pbody,
-                &pjnv,
-                &pt2vg,
+                &sc.dofadr,
+                &sc.pbody,
+                &sc.pjnv,
+                &sc.pt2vg,
                 npa,
-                &own,
-                &isflexdof,
-                &mut wtmp,
-                &flist,
-                &fxadr,
-                inp.as_mut(),
-                &mut x,
+                &sc.own,
+                &sc.isflexdof,
+                &mut sc.wtmp,
+                &sc.flist,
+                &sc.fxadr,
+                has_interp.then_some(&mut sc.interp),
+                &mut sc.x,
             );
         }
     }
 
-    let init_naset = cand0.len();
+    let init_naset = sc.cand_pairs.len();
     let Ok(aset_span) = data.arena.alloc_arena(
         init_naset.max(1) * size_of::<IpcCon>(),
         align_of::<IpcCon>(),
@@ -4276,109 +4528,126 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         );
     };
     let aset_off = aset_span.offset();
-    let mut aset = Vec::with_capacity(init_naset);
-    for &pair in &cand0 {
+    reuse_cap(&mut sc.aset, init_naset);
+    for &pair in &sc.cand_pairs {
         let mut a0 = IpcCon::from_pair(pair);
-        a0.cnt = con_age(&a0, &data.flexvert_conage, &pt2vg);
-        aset.push(a0);
+        a0.cnt = con_age(&a0, &data.flexvert_conage, &sc.pt2vg);
+        sc.aset.push(a0);
     }
-    xfree.copy_from_slice(&xold);
+    sc.xfree.copy_from_slice(&sc.xold);
 
-    let mut efm_c_saved: Option<Vec<Real>> = None;
-    let mut qacc_smooth_saved: Option<Vec<Real>> = None;
-    let mut adh_fmax0: Option<Vec<Real>> = None;
-    let mut adh_da0: Option<Vec<Real>> = None;
+    let mut has_saved_smooth = false;
+    let mut has_adh0 = false;
 
-    if !aset.is_empty() {
-        let naset0 = aset.len();
+    if !sc.aset.is_empty() {
+        let naset0 = sc.aset.len();
         ensure_interp_verts(
             model,
-            inp.as_mut(),
-            &aset,
-            &flist,
-            &fxadr,
-            &pt2flex,
-            &pt2vg,
-            &mut mass,
+            has_interp.then_some(&mut sc.interp),
+            &sc.aset,
+            &sc.flist,
+            &sc.fxadr,
+            &sc.pt2flex,
+            &sc.pt2vg,
+            &mut sc.mass,
         );
-        init_pair_params(model, &mut aset, &mass, &rad, ghat, &pt2flex, flist1d);
-        gap_loop_active(model, data, &mut aset, &xfree, &gv, &ge, &rad);
-        seam_dedup(data, &mut aset);
+        init_pair_params(
+            model,
+            &mut sc.aset,
+            &sc.mass,
+            &sc.rad,
+            ghat,
+            &sc.pt2flex,
+            flist1d,
+        );
+        gap_loop_active(
+            model,
+            data,
+            &mut sc.aset,
+            &sc.xfree,
+            &sc.gv,
+            &sc.ge,
+            &sc.rad,
+        );
+        seam_dedup(data, &mut sc.aset, &mut sc.seam);
         update_active_area_mass(
             model,
             data,
-            inp.as_mut(),
-            &mut aset,
-            &flist,
-            &pt2flex,
-            &pt2vg,
+            has_interp.then_some(&mut sc.interp),
+            &mut sc.aset,
+            &sc.flist,
+            &sc.pt2flex,
+            &sc.pt2vg,
             npt,
             nfn,
-            &mut mass,
+            &mut sc.mass,
+            &mut sc.area_mass,
         );
-        seed_lambda(data, &mut aset, &pt2vg, npt);
+        seed_lambda(data, &mut sc.aset, &sc.pt2vg, npt, &mut sc.seed_lam);
         if data.efm_active != 0 && nv > 0 {
             stack_alloc_typed::<Real>(&mut data.arena, nv);
             stack_alloc_typed::<Real>(&mut data.arena, nv);
-            efm_c_saved = Some(data.efm_c[..nv].to_vec());
-            qacc_smooth_saved = Some(data.qacc_smooth[..nv].to_vec());
+            reuse_slice(&mut sc.efm_c_saved, &data.efm_c[..nv]);
+            reuse_slice(&mut sc.qacc_smooth_saved, &data.qacc_smooth[..nv]);
+            has_saved_smooth = true;
         }
-        if let Some(ref mut adh_st) = adh {
+        if has_adh {
             stack_alloc_typed::<Real>(&mut data.arena, naset0);
             stack_alloc_typed::<Real>(&mut data.arena, naset0);
-            let mut fmax_init = vec![0.0 as Real; naset0];
-            let mut da_init = vec![0.0 as Real; naset0];
+            reuse_zero(&mut sc.adh_fmax, naset0);
+            reuse_zero(&mut sc.adh_da, naset0);
             build_adh_params(
                 model,
                 data,
-                adh_st,
-                &flist,
-                &fxadr,
-                &pt2flex,
-                &pt2vg,
-                &rad,
-                &aset,
-                &xfree,
-                &mut fmax_init,
-                &mut da_init,
+                &mut sc.adh,
+                &sc.flist,
+                &sc.fxadr,
+                &sc.pt2flex,
+                &sc.pt2vg,
+                &sc.rad,
+                &sc.aset,
+                &sc.xfree,
+                &mut sc.adh_fmax,
+                &mut sc.adh_da,
+                &mut sc.adh_best_c,
             );
-            adh_fmax0 = Some(fmax_init);
-            adh_da0 = Some(da_init);
+            has_adh0 = true;
         }
         let nrow_fric = friction(
             model,
             data,
-            &aset,
-            &dofadr,
-            &pbody,
-            &pjnv,
-            &pjadr,
-            &pjdof,
-            &pjac,
-            &pt2flex,
-            &flist,
+            &sc.aset,
+            &sc.dofadr,
+            &sc.pbody,
+            &sc.pjnv,
+            &sc.pjadr,
+            &sc.pjdof,
+            &sc.pjac,
+            &sc.pt2flex,
+            &sc.flist,
             flist1d,
-            &pt2vg,
-            inp.as_ref(),
-            adh_fmax0.as_deref(),
-            adh_da0.as_deref(),
+            &sc.pt2vg,
+            has_interp.then_some(&sc.interp),
+            has_adh0.then_some(sc.adh_fmax.as_slice()),
+            has_adh0.then_some(sc.adh_da.as_slice()),
+            &mut sc.fric,
         );
         if nrow_fric > 0 {
             {
                 let fric_mark = data.arena.mark_stack();
                 stack_alloc_typed::<Real>(&mut data.arena, nv);
-                let mut qfrc_eff = vec![0.0 as Real; nv];
-                add(&mut qfrc_eff, &data.qfrc_smooth[..nv], &data.efm_c[..nv]);
+                reuse_zero(&mut sc.qfrc_eff, nv);
+                add(&mut sc.qfrc_eff, &data.qfrc_smooth[..nv], &data.efm_c[..nv]);
                 if data.efm_ca.len() >= nv {
-                    add_to(&mut qfrc_eff, &data.efm_ca[..nv]);
+                    add_to(&mut sc.qfrc_eff, &data.efm_ca[..nv]);
                 }
                 let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
-                eff_solve(model, data, &mut qacc_smooth[..nv], &qfrc_eff);
+                eff_solve(model, data, &mut qacc_smooth[..nv], &sc.qfrc_eff);
                 data.qacc_smooth = qacc_smooth;
                 let _ = data.arena.free_stack(fric_mark);
             }
             for i in 0..nv {
-                wtil[i] = if own[i] {
+                sc.wtil[i] = if sc.own[i] {
                     data.qvel[i] + h * data.qacc_smooth[i]
                 } else {
                     0.0
@@ -4387,67 +4656,63 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             points(
                 model,
                 data,
-                &wtil,
-                &xold,
-                &qn_a,
+                &sc.wtil,
+                &sc.xold,
+                &sc.qn_a,
                 h,
                 npt,
-                &dofadr,
-                &pbody,
-                &pjnv,
-                &pt2vg,
+                &sc.dofadr,
+                &sc.pbody,
+                &sc.pjnv,
+                &sc.pt2vg,
                 npa,
-                &own,
-                &isflexdof,
-                &mut wtmp,
-                &flist,
-                &fxadr,
-                inp.as_mut(),
-                &mut xtil,
+                &sc.own,
+                &sc.isflexdof,
+                &mut sc.wtmp,
+                &sc.flist,
+                &sc.fxadr,
+                has_interp.then_some(&mut sc.interp),
+                &mut sc.xtil,
             );
             if npa == 0 {
-                x.copy_from_slice(&xold);
+                sc.x.copy_from_slice(&sc.xold);
             } else {
                 points(
                     model,
                     data,
-                    &w,
-                    &xold,
-                    &qn_a,
+                    &sc.w,
+                    &sc.xold,
+                    &sc.qn_a,
                     h,
                     npt,
-                    &dofadr,
-                    &pbody,
-                    &pjnv,
-                    &pt2vg,
+                    &sc.dofadr,
+                    &sc.pbody,
+                    &sc.pjnv,
+                    &sc.pt2vg,
                     npa,
-                    &own,
-                    &isflexdof,
-                    &mut wtmp,
-                    &flist,
-                    &fxadr,
-                    inp.as_mut(),
-                    &mut x,
+                    &sc.own,
+                    &sc.isflexdof,
+                    &mut sc.wtmp,
+                    &sc.flist,
+                    &sc.fxadr,
+                    has_interp.then_some(&mut sc.interp),
+                    &mut sc.x,
                 );
             }
         } else {
-            efm_c_saved = None;
-            qacc_smooth_saved = None;
+            has_saved_smooth = false;
         }
     }
 
-    let mut efm_c_base = Vec::new();
-    let mut qfrc_smooth_base = Vec::new();
-    let mut qacc_smooth_base = Vec::new();
-    if adh.is_some() && nv > 0 {
+    if has_adh && nv > 0 {
         stack_alloc_typed::<Real>(&mut data.arena, nv);
-        qacc_smooth_base.extend_from_slice(&data.qacc_smooth[..nv]);
+        reuse_slice(&mut sc.qacc_smooth_base, &data.qacc_smooth[..nv]);
         if data.efm_active != 0 {
             stack_alloc_typed::<Real>(&mut data.arena, nv);
-            efm_c_base.extend_from_slice(&data.efm_c[..nv]);
+            reuse_slice(&mut sc.efm_c_base, &data.efm_c[..nv]);
         } else {
             stack_alloc_typed::<Real>(&mut data.arena, nv);
-            qfrc_smooth_base.extend_from_slice(&data.qfrc_smooth[..nv]);
+            reuse_slice(&mut sc.qfrc_smooth_base, &data.qfrc_smooth[..nv]);
         }
     }
 
@@ -4465,102 +4730,113 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             break;
         }
         if outer > 0 {
-            gap_loop_active(model, data, &mut aset, &xfree, &gv, &ge, &rad);
-            seam_dedup(data, &mut aset);
+            gap_loop_active(
+                model,
+                data,
+                &mut sc.aset,
+                &sc.xfree,
+                &sc.gv,
+                &sc.ge,
+                &sc.rad,
+            );
+            seam_dedup(data, &mut sc.aset, &mut sc.seam);
             update_active_area_mass(
                 model,
                 data,
-                inp.as_mut(),
-                &mut aset,
-                &flist,
-                &pt2flex,
-                &pt2vg,
+                has_interp.then_some(&mut sc.interp),
+                &mut sc.aset,
+                &sc.flist,
+                &sc.pt2flex,
+                &sc.pt2vg,
                 npt,
                 nfn,
-                &mut mass,
+                &mut sc.mass,
+                &mut sc.area_mass,
             );
         }
 
-        let wncon = aset.len();
+        let wncon = sc.aset.len();
         let mut has_active_adh = false;
-        let adh_outer_mark = adh.is_some().then(|| data.arena.mark_stack());
-        let mut adh_fmax_cur: Option<Vec<Real>> = None;
-        let mut adh_da_cur: Option<Vec<Real>> = None;
-        let mut qfrc_soft: Option<Vec<Real>> = None;
+        let adh_outer_mark = has_adh.then(|| data.arena.mark_stack());
+        let mut has_adh_cur = false;
+        let mut has_qfrc_soft = false;
         let mut nsoft = 0_usize;
 
-        if let Some(ref mut adh_st) = adh
-            && wncon > 0
-        {
-            if outer == 0
-                && let (Some(f0), Some(d0)) = (adh_fmax0.take(), adh_da0.take())
-            {
-                adh_fmax_cur = Some(f0);
-                adh_da_cur = Some(d0);
+        if has_adh && wncon > 0 {
+            if outer == 0 && has_adh0 {
+                has_adh0 = false;
+                has_adh_cur = true;
             } else {
                 stack_alloc_typed::<Real>(&mut data.arena, wncon);
                 stack_alloc_typed::<Real>(&mut data.arena, wncon);
-                let mut f_vec = vec![0.0 as Real; wncon];
-                let mut d_vec = vec![0.0 as Real; wncon];
+                reuse_zero(&mut sc.adh_fmax, wncon);
+                reuse_zero(&mut sc.adh_da, wncon);
                 build_adh_params(
-                    model, data, adh_st, &flist, &fxadr, &pt2flex, &pt2vg, &rad, &aset, &xfree,
-                    &mut f_vec, &mut d_vec,
+                    model,
+                    data,
+                    &mut sc.adh,
+                    &sc.flist,
+                    &sc.fxadr,
+                    &sc.pt2flex,
+                    &sc.pt2vg,
+                    &sc.rad,
+                    &sc.aset,
+                    &sc.xfree,
+                    &mut sc.adh_fmax,
+                    &mut sc.adh_da,
+                    &mut sc.adh_best_c,
                 );
-                adh_fmax_cur = Some(f_vec);
-                adh_da_cur = Some(d_vec);
+                has_adh_cur = true;
             }
 
-            let fmax_slice = adh_fmax_cur.as_deref().unwrap_or(&[]);
-            let da_slice = adh_da_cur.as_deref().unwrap_or(&[]);
             let mut soft_mark = data.arena.mark_stack();
             stack_alloc_typed::<i32>(&mut data.arena, nvv);
             stack_alloc_typed::<Real>(&mut data.arena, nvv);
-            let mut tcol = vec![0_i32; nvv];
-            let mut tval = vec![0.0 as Real; nvv];
+            reuse_zero(&mut sc.tcol, nvv);
+            reuse_zero(&mut sc.tval, nvv);
 
-            for (c, con) in aset.iter().enumerate() {
-                if fmax_slice[c] <= 0.0 || da_slice[c] <= MJ_MINVAL {
+            for (c, con) in sc.aset.iter().enumerate() {
+                if sc.adh_fmax[c] <= 0.0 || sc.adh_da[c] <= MJ_MINVAL {
                     continue;
                 }
-                let delta = pair_standoff(model, &pt2flex, flist1d, &con.pair, &rad, ghat);
+                let delta = pair_standoff(model, &sc.pt2flex, flist1d, &con.pair, &sc.rad, ghat);
                 let s0 = con.ld0 - delta;
-                if s0 < da_slice[c] {
+                if s0 < sc.adh_da[c] {
                     has_active_adh = true;
                 }
-                let dp = IPC_ADH_PEAK * da_slice[c];
-                if dp > MJ_MINVAL && da_slice[c] - dp > MJ_MINVAL && s0 > dp && s0 < da_slice[c] {
-                    if qfrc_soft.is_none() {
+                let dp = IPC_ADH_PEAK * sc.adh_da[c];
+                if dp > MJ_MINVAL && sc.adh_da[c] - dp > MJ_MINVAL && s0 > dp && s0 < sc.adh_da[c] {
+                    if !has_qfrc_soft {
                         let _ = data.arena.free_stack(soft_mark);
                         stack_alloc_typed::<Real>(&mut data.arena, nvv);
-                        qfrc_soft = Some(vec![0.0 as Real; nvv]);
+                        reuse_zero(&mut sc.qfrc_soft, nvv);
+                        has_qfrc_soft = true;
                         soft_mark = data.arena.mark_stack();
                         stack_alloc_typed::<i32>(&mut data.arena, nvv);
                         stack_alloc_typed::<Real>(&mut data.arena, nvv);
                     }
-                    let f0 = fmax_slice[c] * (da_slice[c] - s0) / (da_slice[c] - dp);
+                    let f0 = sc.adh_fmax[c] * (sc.adh_da[c] - s0) / (sc.adh_da[c] - dp);
                     let rn = tangent_row(
                         model,
                         data,
                         con,
                         &con.ln,
-                        &dofadr,
-                        &pbody,
-                        &pjnv,
-                        &pjadr,
-                        &pjdof,
-                        &pjac,
-                        &flist,
-                        &pt2flex,
+                        &sc.dofadr,
+                        &sc.pbody,
+                        &sc.pjnv,
+                        &sc.pjadr,
+                        &sc.pjdof,
+                        &sc.pjac,
+                        &sc.flist,
+                        &sc.pt2flex,
                         None,
-                        &pt2vg,
-                        inp.as_ref(),
-                        &mut tcol,
-                        &mut tval,
+                        &sc.pt2vg,
+                        has_interp.then_some(&sc.interp),
+                        &mut sc.tcol,
+                        &mut sc.tval,
                     );
-                    if let Some(ref mut qs) = qfrc_soft {
-                        for a in 0..rn {
-                            qs[idx(tcol[a])] -= f0 * tval[a];
-                        }
+                    for a in 0..rn {
+                        sc.qfrc_soft[idx(sc.tcol[a])] -= f0 * sc.tval[a];
                     }
                     nsoft += 1;
                 }
@@ -4575,7 +4851,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             }
             let nacon = wncon;
             {
-                let row_mult: usize = if adh.is_some() { 2 } else { 1 };
+                let row_mult: usize = if has_adh { 2 } else { 1 };
                 let max_num = max_num_elems();
                 let max_cap = max_num / (3 * IPC_NPT as u64);
                 assert!(
@@ -4585,17 +4861,18 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 let cap = row_mult * nacon + 1;
                 let mut xcap_u64 = 1_u64;
                 if pjmax > 0 || has_interp {
-                    for con in &aset[..nacon] {
+                    for con in &sc.aset[..nacon] {
                         let mut pn = 0_usize;
                         let lniv = idx(con.lniv);
                         let liv = con_verts(con);
                         for p in 0..lniv {
                             let v = idx(liv[p]);
-                            let vx = inp
-                                .as_ref()
-                                .and_then(|ip| usize::try_from(ip.vxdof[v]).ok())
-                                .unwrap_or(0);
-                            pn += idx(pjnv[v]) + vx;
+                            let vx = if has_interp {
+                                usize::try_from(sc.interp.vxdof[v]).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            pn += idx(sc.pjnv[v]) + vx;
                         }
                         if pn > nv {
                             pn = nv;
@@ -4621,36 +4898,33 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 stack_alloc_typed::<i32>(&mut data.arena, xcap);
                 stack_alloc_typed::<Real>(&mut data.arena, xcap);
 
-                let mut esnpt = vec![0_i32; cap];
-                let mut esbase = vec![0_i32; IPC_NPT * cap];
-                let mut esw = vec![0.0 as Real; 3 * IPC_NPT * cap];
-                let mut es_d = vec![0.0 as Real; cap];
-                let mut esref = vec![0.0 as Real; cap];
-                let mut esxadr = vec![0_i32; cap];
-                let mut esxnum = vec![0_i32; cap];
-                let mut esxdof = vec![0_i32; xcap];
-                let mut esxval = vec![0.0 as Real; xcap];
+                reuse_zero(&mut sc.esnpt, cap);
+                reuse_zero(&mut sc.esbase, IPC_NPT * cap);
+                reuse_zero(&mut sc.esw, 3 * IPC_NPT * cap);
+                reuse_zero(&mut sc.es_d, cap);
+                reuse_zero(&mut sc.esref, cap);
+                reuse_zero(&mut sc.esxadr, cap);
+                reuse_zero(&mut sc.esxnum, cap);
+                reuse_zero(&mut sc.esxdof, xcap);
+                reuse_zero(&mut sc.esxval, xcap);
                 let h2 = 1.0 / ih2;
 
-                if nsoft > 0
-                    && nv > 0
-                    && let Some(ref qs) = qfrc_soft
-                {
+                if nsoft > 0 && nv > 0 && has_qfrc_soft {
                     if data.efm_active != 0 {
-                        add_to(&mut data.efm_c[..nv], &qs[..nv]);
+                        add_to(&mut data.efm_c[..nv], &sc.qfrc_soft[..nv]);
                         let eff_mark = data.arena.mark_stack();
                         stack_alloc_typed::<Real>(&mut data.arena, nv);
-                        let mut qfrc_eff = vec![0.0 as Real; nv];
-                        add(&mut qfrc_eff, &data.qfrc_smooth[..nv], &data.efm_c[..nv]);
+                        reuse_zero(&mut sc.qfrc_eff, nv);
+                        add(&mut sc.qfrc_eff, &data.qfrc_smooth[..nv], &data.efm_c[..nv]);
                         if data.efm_ca.len() >= nv {
-                            add_to(&mut qfrc_eff, &data.efm_ca[..nv]);
+                            add_to(&mut sc.qfrc_eff, &data.efm_ca[..nv]);
                         }
                         let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
-                        eff_solve(model, data, &mut qacc_smooth[..nv], &qfrc_eff);
+                        eff_solve(model, data, &mut qacc_smooth[..nv], &sc.qfrc_eff);
                         data.qacc_smooth = qacc_smooth;
                         let _ = data.arena.free_stack(eff_mark);
                     } else {
-                        add_to(&mut data.qfrc_smooth[..nv], &qs[..nv]);
+                        add_to(&mut data.qfrc_smooth[..nv], &sc.qfrc_soft[..nv]);
                         let mut qacc_smooth = core::mem::take(&mut data.qacc_smooth);
                         solve_m(
                             model,
@@ -4663,15 +4937,17 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     }
                 }
 
-                let x_at_xfree = outer == 0 && !aset.is_empty() && npa == 0;
+                let x_at_xfree = outer == 0 && !sc.aset.is_empty() && npa == 0;
                 stack_alloc_typed::<u8>(&mut data.arena, nacon + 1);
-                if adh.is_some() {
+                if has_adh {
                     stack_alloc_typed::<u8>(&mut data.arena, nacon + 1);
                 }
-                let mut inws = vec![false; nacon + 1];
-                let mut inws_adh = adh.as_ref().map(|_| vec![false; nacon + 1]);
+                reuse_zero(&mut sc.inws, nacon + 1);
+                if has_adh {
+                    reuse_zero(&mut sc.inws_adh, nacon + 1);
+                }
 
-                for (c, con) in aset[..nacon].iter().enumerate() {
+                for (c, con) in sc.aset[..nacon].iter().enumerate() {
                     if con.dup_rep >= 0 {
                         continue;
                     }
@@ -4686,7 +4962,8 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     for p in 0..lniv {
                         let v = idx(liv[p]);
                         for k in 0..3 {
-                            dtil += con.lcw[p] * con.ln[k] * (xtil[3 * v + k] - xfree[3 * v + k]);
+                            dtil +=
+                                con.lcw[p] * con.ln[k] * (sc.xtil[3 * v + k] - sc.xfree[3 * v + k]);
                         }
                     }
                     let mut dx_cur: Real = 0.0;
@@ -4694,41 +4971,36 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                         for p in 0..lniv {
                             let v = idx(liv[p]);
                             for k in 0..3 {
-                                dx_cur +=
-                                    con.lcw[p] * con.ln[k] * (x[3 * v + k] - xfree[3 * v + k]);
+                                dx_cur += con.lcw[p]
+                                    * con.ln[k]
+                                    * (sc.x[3 * v + k] - sc.xfree[3 * v + k]);
                             }
                         }
                     }
-                    inws[c] = rbase + dtil < 0.0 || rbase + dx_cur < 0.0;
-                    if let (Some(inws_a), Some(fmax_s), Some(da_s)) = (
-                        inws_adh.as_mut(),
-                        adh_fmax_cur.as_deref(),
-                        adh_da_cur.as_deref(),
-                    ) && fmax_s[c] > 0.0
-                        && da_s[c] > 0.0
-                    {
-                        let dp = IPC_ADH_PEAK * da_s[c];
+                    sc.inws[c] = rbase + dtil < 0.0 || rbase + dx_cur < 0.0;
+                    if has_adh && has_adh_cur && sc.adh_fmax[c] > 0.0 && sc.adh_da[c] > 0.0 {
+                        let dp = IPC_ADH_PEAK * sc.adh_da[c];
                         if s0 <= dp && (s0 > 0.0 || s0 + dtil > 0.0 || s0 + dx_cur > 0.0) {
-                            inws_a[c] = true;
+                            sc.inws_adh[c] = true;
                             has_active_adh = true;
                         }
                     }
                 }
 
                 stack_alloc_typed::<Real>(&mut data.arena, nv);
-                let ws_entry = data.qacc_warmstart[..nv].to_vec();
-                let npass = if adh.is_some() { 2 } else { 1 };
+                reuse_slice(&mut sc.ws_entry, &data.qacc_warmstart[..nv]);
+                let npass = if has_adh { 2 } else { 1 };
 
                 loop {
                     let mut npair = 0_usize;
                     let mut nx = 0_usize;
                     for pass in 0..npass {
                         let sgn: Real = if pass == 0 { 1.0 } else { -1.0 };
-                        for (c, con) in aset[..nacon].iter().enumerate() {
+                        for (c, con) in sc.aset[..nacon].iter().enumerate() {
                             let active_in_ws = if pass == 0 {
-                                inws[c]
+                                sc.inws[c]
                             } else {
-                                inws_adh.as_ref().is_some_and(|ia| ia[c])
+                                sc.inws_adh[c]
                             };
                             if !active_in_ws {
                                 continue;
@@ -4746,8 +5018,8 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                                     -flex_contact_residual(mu, con.ld0 - delta, 0.0, con.lam),
                                 )
                             } else {
-                                let fmax_c = adh_fmax_cur.as_ref().map_or(0.0, |v| v[c]);
-                                let da_c = adh_da_cur.as_ref().map_or(0.0, |v| v[c]);
+                                let fmax_c = if has_adh_cur { sc.adh_fmax[c] } else { 0.0 };
+                                let da_c = if has_adh_cur { sc.adh_da[c] } else { 0.0 };
                                 let dp = IPC_ADH_PEAK * da_c;
                                 if dp <= MJ_MINVAL {
                                     continue;
@@ -4763,25 +5035,25 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                             let mut np = 0_usize;
                             let mut nx_pair = 0_usize;
                             let mut has_interp_pair = false;
-                            esxadr[npair] = to_i32(nx);
+                            sc.esxadr[npair] = to_i32(nx);
                             let lniv = idx(con.lniv);
                             let liv = con_verts(con);
                             for p in 0..lniv {
                                 let v = idx(liv[p]);
-                                if dofadr[v] < 0 {
-                                    if pjnv[v] > 0 {
-                                        let nv_c = idx(pjnv[v]);
-                                        let a0 = idx(pjadr[v]);
+                                if sc.dofadr[v] < 0 {
+                                    if sc.pjnv[v] > 0 {
+                                        let nv_c = idx(sc.pjnv[v]);
+                                        let a0 = idx(sc.pjadr[v]);
                                         for j in 0..nv_c {
                                             let mut nj: Real = 0.0;
                                             for k in 0..3 {
-                                                nj += con.ln[k] * pjac[3 * a0 + k * nv_c + j];
+                                                nj += con.ln[k] * sc.pjac[3 * a0 + k * nv_c + j];
                                             }
                                             nx_pair = row_add(
-                                                &mut esxdof[nx..],
-                                                &mut esxval[nx..],
+                                                &mut sc.esxdof[nx..],
+                                                &mut sc.esxval[nx..],
                                                 nx_pair,
-                                                pjdof[a0 + j],
+                                                sc.pjdof[a0 + j],
                                                 sgn * con.lcw[p] * nj * h2,
                                             );
                                         }
@@ -4789,63 +5061,62 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                                             refc -= sgn
                                                 * con.lcw[p]
                                                 * con.ln[k]
-                                                * (xold[3 * v + k] + h * pvel[3 * v + k]
-                                                    - xfree[3 * v + k]);
+                                                * (sc.xold[3 * v + k] + h * sc.pvel[3 * v + k]
+                                                    - sc.xfree[3 * v + k]);
                                         }
-                                    } else if let Some(ref ip) = inp
-                                        && ip.fnadr[idx(pt2flex[v])] >= 0
+                                    } else if has_interp && sc.interp.fnadr[idx(sc.pt2flex[v])] >= 0
                                     {
                                         has_interp_pair = true;
-                                        if fidx[v] >= 0 {
+                                        if sc.fidx[v] >= 0 {
                                             for k in 0..3 {
                                                 refc -= sgn
                                                     * con.lcw[p]
                                                     * con.ln[k]
-                                                    * (xold[3 * v + k] + h * pvel[3 * v + k]
-                                                        - xfree[3 * v + k]);
+                                                    * (sc.xold[3 * v + k] + h * sc.pvel[3 * v + k]
+                                                        - sc.xfree[3 * v + k]);
                                             }
                                         }
                                     }
                                     continue;
                                 }
-                                let rot = slice9(&data.xmat, 9 * idx(pbody[v]));
-                                let qv = slice3(&data.qvel, idx(dofadr[v]));
+                                let rot = slice9(&data.xmat, 9 * idx(sc.pbody[v]));
+                                let qv = slice3(&data.qvel, idx(sc.dofadr[v]));
                                 let rtn = mul_mat_t_vec3(&rot, &con.ln);
                                 let rqv = mul_mat_vec3(&rot, &qv);
-                                esbase[IPC_NPT * npair + np] = dofadr[v];
+                                sc.esbase[IPC_NPT * npair + np] = sc.dofadr[v];
                                 for k in 0..3 {
-                                    esw[3 * IPC_NPT * npair + 3 * np + k] =
+                                    sc.esw[3 * IPC_NPT * npair + 3 * np + k] =
                                         sgn * con.lcw[p] * rtn[k] * h2;
                                     refc -= sgn
                                         * con.lcw[p]
                                         * con.ln[k]
-                                        * (xold[3 * v + k] + h * rqv[k] - xfree[3 * v + k]);
+                                        * (sc.xold[3 * v + k] + h * rqv[k] - sc.xfree[3 * v + k]);
                                 }
                                 np += 1;
                             }
-                            if has_interp_pair && let Some(ref ip) = inp {
+                            if has_interp_pair && has_interp {
                                 nx_pair = add_interp_row(
                                     model,
                                     data,
                                     con,
                                     &con.ln,
                                     sgn * h2,
-                                    &flist,
-                                    &pt2flex,
-                                    &pt2vg,
-                                    ip,
-                                    &mut esxdof[nx..],
-                                    &mut esxval[nx..],
+                                    &sc.flist,
+                                    &sc.pt2flex,
+                                    &sc.pt2vg,
+                                    &sc.interp,
+                                    &mut sc.esxdof[nx..],
+                                    &mut sc.esxval[nx..],
                                     nx_pair,
                                 );
                             }
                             if np == 0 && nx_pair == 0 {
                                 continue;
                             }
-                            esnpt[npair] = to_i32(np);
-                            es_d[npair] = d_val * ih2;
-                            esref[npair] = refc;
-                            esxnum[npair] = to_i32(nx_pair);
+                            sc.esnpt[npair] = to_i32(np);
+                            sc.es_d[npair] = d_val * ih2;
+                            sc.esref[npair] = refc;
+                            sc.esxnum[npair] = to_i32(nx_pair);
                             nx += nx_pair;
                             npair += 1;
                         }
@@ -4858,18 +5129,26 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
                     let pub_mark = data.arena.mark_stack();
                     let saved_rows = efc_publish(
-                        model, data, npair, &esnpt, &esbase, &esw, &es_d, &esref, &esxadr, &esxnum,
-                        &esxdof, &esxval,
+                        model,
+                        data,
+                        npair,
+                        &sc.esnpt,
+                        &sc.esbase,
+                        &sc.esw,
+                        &sc.es_d,
+                        &sc.esref,
+                        &sc.esxadr,
+                        &sc.esxnum,
+                        &sc.esxdof,
+                        &sc.esxval,
+                        &mut sc.efc_pub,
                     );
                     fwd_constraint(model, data);
-                    efc_row_force(model, data, idx(saved_rows.nefc), &mut qfrc_rows);
-                    if nsoft > 0
-                        && nv > 0
-                        && let Some(ref qs) = qfrc_soft
-                    {
-                        add_to(&mut qfrc_rows[..nv], &qs[..nv]);
+                    efc_row_force(model, data, idx(saved_rows.nefc), &mut sc.qfrc_rows);
+                    if nsoft > 0 && nv > 0 && has_qfrc_soft {
+                        add_to(&mut sc.qfrc_rows[..nv], &sc.qfrc_soft[..nv]);
                     }
-                    efc_restore(data, saved_rows);
+                    efc_restore(data, saved_rows, &mut sc.efc_pub);
                     let _ = data.arena.free_stack(pub_mark);
 
                     for i in 0..MJ_NISLAND {
@@ -4878,7 +5157,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     data.nefc = saved_nefc;
 
                     for i in 0..nv {
-                        wprop[i] = if own[i] {
+                        sc.wprop[i] = if sc.own[i] {
                             data.qvel[i] + h * data.qacc[i]
                         } else {
                             0.0
@@ -4887,47 +5166,45 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     points(
                         model,
                         data,
-                        &wprop,
-                        &xold,
-                        &qn_a,
+                        &sc.wprop,
+                        &sc.xold,
+                        &sc.qn_a,
                         h,
                         npt,
-                        &dofadr,
-                        &pbody,
-                        &pjnv,
-                        &pt2vg,
+                        &sc.dofadr,
+                        &sc.pbody,
+                        &sc.pjnv,
+                        &sc.pt2vg,
                         npa,
-                        &own,
-                        &isflexdof,
-                        &mut wtmp,
-                        &flist,
-                        &fxadr,
-                        inp.as_mut(),
-                        &mut xprop,
+                        &sc.own,
+                        &sc.isflexdof,
+                        &mut sc.wtmp,
+                        &sc.flist,
+                        &sc.fxadr,
+                        has_interp.then_some(&mut sc.interp),
+                        &mut sc.xprop,
                     );
 
                     let mut nadd = 0_usize;
-                    for (c, con) in aset[..nacon].iter().enumerate() {
+                    for (c, con) in sc.aset[..nacon].iter().enumerate() {
                         if con.dup_rep >= 0 {
                             continue;
                         }
-                        if !inws[c] {
-                            let r = pair_residual(con, &xprop, &xfree);
+                        if !sc.inws[c] {
+                            let r = pair_residual(con, &sc.xprop, &sc.xfree);
                             if r < -IPC_WS_TOL {
-                                inws[c] = true;
+                                sc.inws[c] = true;
                                 nadd += 1;
                             }
                         }
-                        if let (Some(inws_a), Some(fmax_s), Some(da_s)) = (
-                            inws_adh.as_mut(),
-                            adh_fmax_cur.as_deref(),
-                            adh_da_cur.as_deref(),
-                        ) && !inws_a[c]
-                            && fmax_s[c] > 0.0
-                            && da_s[c] > 0.0
+                        if has_adh
+                            && has_adh_cur
+                            && !sc.inws_adh[c]
+                            && sc.adh_fmax[c] > 0.0
+                            && sc.adh_da[c] > 0.0
                         {
                             let s0 = con.ld0 - con.delta;
-                            let dp = IPC_ADH_PEAK * da_s[c];
+                            let dp = IPC_ADH_PEAK * sc.adh_da[c];
                             if s0 <= dp {
                                 let mut sprop = s0;
                                 let lniv = idx(con.lniv);
@@ -4937,11 +5214,11 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                                     for k in 0..3 {
                                         sprop += con.lcw[p]
                                             * con.ln[k]
-                                            * (xprop[3 * v + k] - xfree[3 * v + k]);
+                                            * (sc.xprop[3 * v + k] - sc.xfree[3 * v + k]);
                                     }
                                 }
                                 if sprop > IPC_WS_TOL {
-                                    inws_a[c] = true;
+                                    sc.inws_adh[c] = true;
                                     has_active_adh = true;
                                     nadd += 1;
                                 }
@@ -4954,34 +5231,47 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                     copy(&mut data.qacc_warmstart[..nv], &data.qacc[..nv]);
                 }
 
-                copy(&mut data.qacc_warmstart[..nv], &ws_entry);
+                copy(&mut data.qacc_warmstart[..nv], &sc.ws_entry);
                 if nsoft > 0 && nv > 0 {
                     if data.efm_active != 0 {
-                        copy(&mut data.efm_c[..nv], &efm_c_base);
+                        copy(&mut data.efm_c[..nv], &sc.efm_c_base);
                     } else {
-                        copy(&mut data.qfrc_smooth[..nv], &qfrc_smooth_base);
+                        copy(&mut data.qfrc_smooth[..nv], &sc.qfrc_smooth_base);
                     }
-                    copy(&mut data.qacc_smooth[..nv], &qacc_smooth_base);
+                    copy(&mut data.qacc_smooth[..nv], &sc.qacc_smooth_base);
                 }
                 for i in 0..nv {
-                    ddw[i] = if own[i] { wprop[i] - w[i] } else { 0.0 };
+                    sc.ddw[i] = if sc.own[i] {
+                        sc.wprop[i] - sc.w[i]
+                    } else {
+                        0.0
+                    };
                 }
                 let _ = data.arena.free_stack(inner_mark);
             }
 
             if na_artic > 0 {
-                tree_pose(model, data, &w, &qn_a, h, &own, &isflexdof, &mut wtmp);
+                tree_pose(
+                    model,
+                    data,
+                    &sc.w,
+                    &sc.qn_a,
+                    h,
+                    &sc.own,
+                    &sc.isflexdof,
+                    &mut sc.wtmp,
+                );
             }
 
             let newton_converged = {
                 let mut maxf: Real = 0.0;
                 let mut maxa: Real = 0.0;
                 for i in 0..nv {
-                    if !own[i] {
+                    if !sc.own[i] {
                         continue;
                     }
-                    let a = ddw[i].abs();
-                    if isflexdof[i] {
+                    let a = sc.ddw[i].abs();
+                    if sc.isflexdof[i] {
                         if a > maxf {
                             maxf = a;
                         }
@@ -5007,144 +5297,158 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
             };
 
             if newton_converged {
-                copy(&mut w[..nv], &wprop[..nv]);
-                x.copy_from_slice(&xprop);
+                copy(&mut sc.w[..nv], &sc.wprop[..nv]);
+                sc.x.copy_from_slice(&sc.xprop);
                 last_ls_alpha = 1.0;
             } else {
                 let e0 = merit(
                     model,
                     data,
-                    &x,
-                    &w,
-                    &own,
-                    &xfree,
+                    &sc.x,
+                    &sc.w,
+                    &sc.own,
+                    &sc.xfree,
                     h,
                     nefc_qp,
-                    &aset,
-                    adh_fmax_cur.as_deref(),
-                    adh_da_cur.as_deref(),
+                    &sc.aset,
+                    has_adh_cur.then_some(sc.adh_fmax.as_slice()),
+                    has_adh_cur.then_some(sc.adh_da.as_slice()),
+                    &mut sc.merit,
                 );
                 let mut alpha: Real = 1.0;
                 for ls in 0..8 {
                     if ls == 0 {
-                        copy(&mut wn[..nv], &wprop[..nv]);
-                        xn.copy_from_slice(&xprop);
+                        copy(&mut sc.wn[..nv], &sc.wprop[..nv]);
+                        sc.xn.copy_from_slice(&sc.xprop);
                     } else {
                         for i in 0..nv {
-                            wn[i] = if own[i] { w[i] + alpha * ddw[i] } else { 0.0 };
+                            sc.wn[i] = if sc.own[i] {
+                                sc.w[i] + alpha * sc.ddw[i]
+                            } else {
+                                0.0
+                            };
                         }
                         points(
                             model,
                             data,
-                            &wn,
-                            &xold,
-                            &qn_a,
+                            &sc.wn,
+                            &sc.xold,
+                            &sc.qn_a,
                             h,
                             npt,
-                            &dofadr,
-                            &pbody,
-                            &pjnv,
-                            &pt2vg,
+                            &sc.dofadr,
+                            &sc.pbody,
+                            &sc.pjnv,
+                            &sc.pt2vg,
                             npa,
-                            &own,
-                            &isflexdof,
-                            &mut wtmp,
-                            &flist,
-                            &fxadr,
-                            inp.as_mut(),
-                            &mut xn,
+                            &sc.own,
+                            &sc.isflexdof,
+                            &mut sc.wtmp,
+                            &sc.flist,
+                            &sc.fxadr,
+                            has_interp.then_some(&mut sc.interp),
+                            &mut sc.xn,
                         );
                     }
                     let etr = merit(
                         model,
                         data,
-                        &xn,
-                        &wn,
-                        &own,
-                        &xfree,
+                        &sc.xn,
+                        &sc.wn,
+                        &sc.own,
+                        &sc.xfree,
                         h,
                         nefc_qp,
-                        &aset,
-                        adh_fmax_cur.as_deref(),
-                        adh_da_cur.as_deref(),
+                        &sc.aset,
+                        has_adh_cur.then_some(sc.adh_fmax.as_slice()),
+                        has_adh_cur.then_some(sc.adh_da.as_slice()),
+                        &mut sc.merit,
                     );
                     if etr <= e0 + f64_to_real(1e-12) {
                         break;
                     }
                     alpha /= 2.0;
                 }
-                copy(&mut w[..nv], &wn[..nv]);
-                x.copy_from_slice(&xn);
+                copy(&mut sc.w[..nv], &sc.wn[..nv]);
+                sc.x.copy_from_slice(&sc.xn);
                 last_ls_alpha = alpha;
             }
         }
 
         flex_lam_update(
             data,
-            &x,
-            &xfree,
-            &mut aset,
-            &pt2vg,
+            &sc.x,
+            &sc.xfree,
+            &mut sc.aset,
+            &sc.pt2vg,
             npt,
-            adh_fmax_cur.as_deref(),
-            adh_da_cur.as_deref(),
+            has_adh_cur.then_some(sc.adh_fmax.as_slice()),
+            has_adh_cur.then_some(sc.adh_da.as_slice()),
+            &mut sc.lam_gcnt,
         );
         if let Some(mark) = adh_outer_mark {
             let _ = data.arena.free_stack(mark);
         }
-        age_step(&mut data.flexvert_conage, &aset, &pt2vg, npt, &mut ageload);
+        age_step(
+            &mut data.flexvert_conage,
+            &sc.aset,
+            &sc.pt2vg,
+            npt,
+            &mut sc.ageload,
+        );
 
         for v in 0..npt {
-            if fidx[v] >= 0 || pjnv[v] > 0 {
+            if sc.fidx[v] >= 0 || sc.pjnv[v] > 0 {
                 for c in 0..3 {
-                    dxp[3 * v + c] = x[3 * v + c] - xfree[3 * v + c];
+                    sc.dxp[3 * v + c] = sc.x[3 * v + c] - sc.xfree[3 * v + c];
                 }
             } else {
-                dxp[3 * v..3 * v + 3].fill(0.0);
+                sc.dxp[3 * v..3 * v + 3].fill(0.0);
             }
         }
 
-        if let Some(ref adh_st) = adh {
+        if has_adh {
             adh_update_reach(
                 model,
-                adh_st,
-                &flist,
-                &fxadr,
-                &rad,
+                &sc.adh,
+                &sc.flist,
+                &sc.fxadr,
+                &sc.rad,
                 &data.flexvert_lambda,
-                &mut crad_adh,
+                &mut sc.crad_adh,
                 &mut cand_ghat,
                 &mut thresh,
                 &mut thresh_geom,
             );
         }
-        let cand = candidates_topo(
+        candidates_topo_into(
             model,
             data,
-            &xfree,
-            &gv,
-            &ge,
-            &gvgeom,
-            &gegeom,
+            &sc.xfree,
+            &sc.gv,
+            &sc.ge,
+            &sc.gvgeom,
+            &sc.gegeom,
             ngv,
             nge,
-            if has_adh { &crad_adh } else { &rad },
+            if has_adh { &sc.crad_adh } else { &sc.rad },
             thresh,
             thresh,
-            &xfree,
-            &x,
+            &sc.xfree,
+            &sc.x,
             cand_ghat,
             nfv,
             npt,
-            &fidx,
-            Some(&pjnv),
-            &flist,
-            &fxadr,
+            &sc.fidx,
+            Some(&sc.pjnv),
+            &sc.flist,
+            &sc.fxadr,
             nfd,
-            &pt2flex,
+            &sc.pt2flex,
             &mut ctopo,
+            &mut sc.cand_pairs,
         );
-        let ncand = cand.len();
+        let ncand = sc.cand_pairs.len();
 
         let q_mark = data.arena.mark_stack();
         let nq_cand = ncand.max(1);
@@ -5153,181 +5457,226 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         stack_alloc_typed::<i32>(&mut data.arena, nq_cand);
         stack_alloc_typed::<i32>(&mut data.arena, nq_cand);
 
-        let mut cgap = vec![0.0 as Real; nq_cand];
-        let mut toi = vec![0.0 as Real; nq_cand];
-        let mut appr = vec![0_i32; nq_cand];
-        let mut actc = vec![0_i32; nq_cand];
+        reuse_zero(&mut sc.cgap, nq_cand);
+        reuse_zero(&mut sc.toi, nq_cand);
+        reuse_zero(&mut sc.appr, nq_cand);
+        reuse_zero(&mut sc.actc, nq_cand);
 
         gap_loop_cand(
             model,
             data,
-            &cand,
-            &mut cgap[..ncand],
-            &xfree,
-            &gv,
-            &ge,
-            &rad,
+            &sc.cand_pairs,
+            &mut sc.cgap[..ncand],
+            &sc.xfree,
+            &sc.gv,
+            &sc.ge,
+            &sc.rad,
         );
         let ac = advance(
             model,
             data,
-            &xfree,
-            &dxp,
-            &gv,
-            &ge,
-            &rad,
+            &sc.xfree,
+            &sc.dxp,
+            &sc.gv,
+            &sc.ge,
+            &sc.rad,
             nfv,
-            &cand,
-            &cgap[..ncand],
-            &pt2flex,
-            Some(&mut appr[..ncand]),
-            Some(&mut toi[..ncand]),
+            &sc.cand_pairs,
+            &sc.cgap[..ncand],
+            &sc.pt2flex,
+            Some(&mut sc.appr[..ncand]),
+            Some(&mut sc.toi[..ncand]),
         );
 
         for c in 0..ncand {
-            if !has1d && adh.is_none() {
-                actc[c] = i32::from(appr[c] != 0 || cgap[c] <= 0.0);
+            if !has1d && !has_adh {
+                sc.actc[c] = i32::from(sc.appr[c] != 0 || sc.cgap[c] <= 0.0);
                 continue;
             }
-            let pair1d = has1d && pair_has_1d(model, &pt2flex, &flist, &cand[c]);
+            let pair1d = has1d && pair_has_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c]);
             let mut act_lim = if pair1d {
-                pair_standoff_1d(model, &pt2flex, &flist, &cand[c], &rad)
+                pair_standoff_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c], &sc.rad)
             } else {
                 0.0
             };
-            if adh.is_some() {
+            if has_adh {
                 let da_c = cand_adh_range(
                     model,
-                    adh.as_ref(),
-                    &flist,
-                    &pt2flex,
-                    &pt2vg,
+                    Some(&sc.adh),
+                    &sc.flist,
+                    &sc.pt2flex,
+                    &sc.pt2vg,
                     &data.flexvert_lambda,
-                    &cand[c],
+                    &sc.cand_pairs[c],
                 );
                 if da_c > 0.0 {
-                    let adh_lim =
-                        pair_standoff(model, &pt2flex, flist1d, &cand[c], &rad, ghat) + da_c;
+                    let adh_lim = pair_standoff(
+                        model,
+                        &sc.pt2flex,
+                        flist1d,
+                        &sc.cand_pairs[c],
+                        &sc.rad,
+                        ghat,
+                    ) + da_c;
                     if adh_lim > act_lim {
                         act_lim = adh_lim;
                     }
                 }
             }
-            if appr[c] != 0 || cgap[c] <= act_lim {
-                actc[c] = 1;
+            if sc.appr[c] != 0 || sc.cgap[c] <= act_lim {
+                sc.actc[c] = 1;
             } else if pair1d {
                 let mut nn = [0.0 as Real; 3];
                 let mut cw = [0.0 as Real; 4];
                 let mut idv = [0_i32; 4];
                 let (g, _) = pair_gap(
-                    &cand[c], model, data, &x, &gv, &ge, &rad, &mut nn, &mut idv, &mut cw, act_lim,
+                    &sc.cand_pairs[c],
+                    model,
+                    data,
+                    &sc.x,
+                    &sc.gv,
+                    &sc.ge,
+                    &sc.rad,
+                    &mut nn,
+                    &mut idv,
+                    &mut cw,
+                    act_lim,
                 );
-                actc[c] = if g <= act_lim { 2 } else { 0 };
+                sc.actc[c] = if g <= act_lim { 2 } else { 0 };
             } else {
-                actc[c] = 0;
+                sc.actc[c] = 0;
             }
         }
 
         stack_alloc_typed::<Real>(&mut data.arena, npt.max(1));
-        let mut vmin = vec![2.0 as Real; npt.max(1)];
+        reuse_fill(&mut sc.vmin, npt.max(1), 2.0 as Real);
         for c in 0..ncand {
-            if appr[c] == 0 {
+            if sc.appr[c] == 0 {
                 continue;
             }
             let mut vv = [0_i32; 4];
-            let npv = pair_verts(&mut vv, &cand[c]);
+            let npv = pair_verts(&mut vv, &sc.cand_pairs[c]);
             for &vi in &vv[..npv] {
                 let vu = idx(vi);
-                if toi[c] < vmin[vu] {
-                    vmin[vu] = toi[c];
+                if sc.toi[c] < sc.vmin[vu] {
+                    sc.vmin[vu] = sc.toi[c];
                 }
             }
         }
         for c in 0..ncand {
-            if appr[c] == 0 {
+            if sc.appr[c] == 0 {
                 continue;
             }
-            let mut act_lim = if has1d && pair_has_1d(model, &pt2flex, &flist, &cand[c]) {
-                pair_standoff_1d(model, &pt2flex, &flist, &cand[c], &rad)
-            } else {
-                0.0
-            };
-            if adh.is_some() {
+            let mut act_lim =
+                if has1d && pair_has_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c]) {
+                    pair_standoff_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c], &sc.rad)
+                } else {
+                    0.0
+                };
+            if has_adh {
                 let da_c = cand_adh_range(
                     model,
-                    adh.as_ref(),
-                    &flist,
-                    &pt2flex,
-                    &pt2vg,
+                    Some(&sc.adh),
+                    &sc.flist,
+                    &sc.pt2flex,
+                    &sc.pt2vg,
                     &data.flexvert_lambda,
-                    &cand[c],
+                    &sc.cand_pairs[c],
                 );
                 if da_c > 0.0 {
-                    let adh_lim =
-                        pair_standoff(model, &pt2flex, flist1d, &cand[c], &rad, ghat) + da_c;
+                    let adh_lim = pair_standoff(
+                        model,
+                        &sc.pt2flex,
+                        flist1d,
+                        &sc.cand_pairs[c],
+                        &sc.rad,
+                        ghat,
+                    ) + da_c;
                     if adh_lim > act_lim {
                         act_lim = adh_lim;
                     }
                 }
             }
-            if cgap[c] <= act_lim {
+            if sc.cgap[c] <= act_lim {
                 continue;
             }
             let mut vv = [0_i32; 4];
-            let npv = pair_verts(&mut vv, &cand[c]);
+            let npv = pair_verts(&mut vv, &sc.cand_pairs[c]);
             let mut keep = false;
             for &vi in &vv[..npv] {
-                if toi[c] <= vmin[idx(vi)] + f64_to_real(1e-12) {
+                if sc.toi[c] <= sc.vmin[idx(vi)] + f64_to_real(1e-12) {
                     keep = true;
                 }
             }
-            actc[c] = i32::from(keep);
+            sc.actc[c] = i32::from(keep);
         }
 
-        // Split borrows on flexvert_lambda / flexvert_conage before calling merge_active_set.
-        let pal_copy = data.flexvert_lambda.clone();
-        let conage_copy = data.flexvert_conage.clone();
+        // Split borrows on flexvert_lambda / flexvert_conage without cloning.
+        let pal = core::mem::take(&mut data.flexvert_lambda);
+        let conage = core::mem::take(&mut data.flexvert_conage);
         merge_active_set(
             data,
-            &mut aset,
-            &cand,
-            &mut actc[..ncand],
-            &pal_copy,
-            &conage_copy,
-            &pt2vg,
+            &mut sc.aset,
+            &sc.cand_pairs,
+            &mut sc.actc[..ncand],
+            &pal,
+            &conage,
+            &sc.pt2vg,
             npt,
+            &mut sc.merge,
         );
+        data.flexvert_lambda = pal;
+        data.flexvert_conage = conage;
         ensure_interp_verts(
             model,
-            inp.as_mut(),
-            &aset,
-            &flist,
-            &fxadr,
-            &pt2flex,
-            &pt2vg,
-            &mut mass,
+            has_interp.then_some(&mut sc.interp),
+            &sc.aset,
+            &sc.flist,
+            &sc.fxadr,
+            &sc.pt2flex,
+            &sc.pt2vg,
+            &mut sc.mass,
         );
-        init_pair_params(model, &mut aset, &mass, &rad, ghat, &pt2flex, flist1d);
+        init_pair_params(
+            model,
+            &mut sc.aset,
+            &sc.mass,
+            &sc.rad,
+            ghat,
+            &sc.pt2flex,
+            flist1d,
+        );
 
         let mut new_1d_viol = false;
         if has1d {
             for c in 0..ncand {
-                if (actc[c] & 4) == 0 {
+                if (sc.actc[c] & 4) == 0 {
                     continue;
                 }
-                if (actc[c] & 2) != 0 {
+                if (sc.actc[c] & 2) != 0 {
                     new_1d_viol = true;
                     break;
                 }
-                if !pair_has_1d(model, &pt2flex, &flist, &cand[c]) {
+                if !pair_has_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c]) {
                     continue;
                 }
                 let mut nn = [0.0 as Real; 3];
                 let mut cw = [0.0 as Real; 4];
                 let mut idv = [0_i32; 4];
-                let act_lim = pair_standoff_1d(model, &pt2flex, &flist, &cand[c], &rad);
+                let act_lim =
+                    pair_standoff_1d(model, &sc.pt2flex, &sc.flist, &sc.cand_pairs[c], &sc.rad);
                 let (g, _) = pair_gap(
-                    &cand[c], model, data, &x, &gv, &ge, &rad, &mut nn, &mut idv, &mut cw, act_lim,
+                    &sc.cand_pairs[c],
+                    model,
+                    data,
+                    &sc.x,
+                    &sc.gv,
+                    &sc.ge,
+                    &sc.rad,
+                    &mut nn,
+                    &mut idv,
+                    &mut cw,
+                    act_lim,
                 );
                 if g <= act_lim {
                     new_1d_viol = true;
@@ -5348,21 +5697,21 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
         // Compact arena cursor back to aset_off + naset * sizeof(ipcCon).
         data.arena
-            .truncate_arena(aset_off + aset.len() * size_of::<IpcCon>());
+            .truncate_arena(aset_off + sc.aset.len() * size_of::<IpcCon>());
 
         if !new_1d_viol {
             let mut full_advance = true;
             for i in 0..nv {
-                if !own[i] {
+                if !sc.own[i] {
                     continue;
                 }
-                if !isflexdof[i] && !apinned[idx(model.dof_treeid[i])] {
-                    wfree[i] = w[i];
+                if !sc.isflexdof[i] && !sc.apinned[idx(model.dof_treeid[i])] {
+                    sc.wfree[i] = sc.w[i];
                 } else if ac > IPC_ALPHA_LB {
                     if ac >= 1.0 {
-                        wfree[i] = w[i];
+                        sc.wfree[i] = sc.w[i];
                     } else {
-                        wfree[i] += ac * (w[i] - wfree[i]);
+                        sc.wfree[i] += ac * (sc.w[i] - sc.wfree[i]);
                         full_advance = false;
                     }
                 } else {
@@ -5379,28 +5728,28 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
                 break;
             }
             if full_advance {
-                xfree.copy_from_slice(&x);
+                sc.xfree.copy_from_slice(&sc.x);
             } else {
                 points(
                     model,
                     data,
-                    &wfree,
-                    &xold,
-                    &qn_a,
+                    &sc.wfree,
+                    &sc.xold,
+                    &sc.qn_a,
                     h,
                     npt,
-                    &dofadr,
-                    &pbody,
-                    &pjnv,
-                    &pt2vg,
+                    &sc.dofadr,
+                    &sc.pbody,
+                    &sc.pjnv,
+                    &sc.pt2vg,
                     npa,
-                    &own,
-                    &isflexdof,
-                    &mut wtmp,
-                    &flist,
-                    &fxadr,
-                    inp.as_mut(),
-                    &mut xfree,
+                    &sc.own,
+                    &sc.isflexdof,
+                    &mut sc.wtmp,
+                    &sc.flist,
+                    &sc.fxadr,
+                    has_interp.then_some(&mut sc.interp),
+                    &mut sc.xfree,
                 );
             }
         }
@@ -5419,7 +5768,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
 
     // Restore position-dependent fields to pre-step q_n before endpoint commit.
     if na_artic > 0 {
-        copy(&mut data.qpos[..nq], &qn_a[..nq]);
+        copy(&mut data.qpos[..nq], &sc.qn_a[..nq]);
         kinematics(model, data);
         com_pos(model, data);
     }
@@ -5428,33 +5777,33 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     stack_alloc_typed::<Real>(&mut data.arena, nv);
     stack_alloc_typed::<Real>(&mut data.arena, nv);
 
-    let mut qend = vec![0.0 as Real; nq.max(1)];
-    let mut vend = vec![0.0 as Real; nv];
-    let mut aeff = vec![0.0 as Real; nv];
-    copy(&mut qend[..nq], &qn_a[..nq]);
-    copy(&mut vend, &data.qvel[..nv]);
-    copy(&mut aeff, &data.qacc_smooth[..nv]);
+    reuse_zero(&mut sc.qend, nq.max(1));
+    reuse_zero(&mut sc.vend, nv);
+    reuse_zero(&mut sc.aeff, nv);
+    copy(&mut sc.qend[..nq], &sc.qn_a[..nq]);
+    copy(&mut sc.vend, &data.qvel[..nv]);
+    copy(&mut sc.aeff, &data.qacc_smooth[..nv]);
     for i in 0..nv {
-        if own[i] {
-            vend[i] = wfree[i];
-            aeff[i] = (wfree[i] - data.qvel[i]) / h;
+        if sc.own[i] {
+            sc.vend[i] = sc.wfree[i];
+            sc.aeff[i] = (sc.wfree[i] - data.qvel[i]) / h;
         } else {
-            wfree[i] = 0.0;
+            sc.wfree[i] = 0.0;
         }
     }
-    integrate_pos(model, &mut qend[..nq], &wfree[..nv], h);
+    integrate_pos(model, &mut sc.qend[..nq], &sc.wfree[..nv], h);
 
     let nefc_final = idx(data.nefc);
     if nefc_final > 0 {
         stack_alloc_typed::<Real>(&mut data.arena, nefc_final);
-        let mut jar = vec![0.0 as Real; nefc_final];
-        mul_jac_vec(model, data, &mut jar, &aeff);
-        sub_from(&mut jar, &data.efc_aref[..nefc_final]);
-        constraint_update(model, data, &jar, None);
+        reuse_zero(&mut sc.merit.jar, nefc_final);
+        mul_jac_vec(model, data, &mut sc.merit.jar, &sc.aeff);
+        sub_from(&mut sc.merit.jar, &data.efc_aref[..nefc_final]);
+        constraint_update(model, data, &sc.merit.jar, None);
     } else {
         zero(&mut data.qfrc_constraint[..nv]);
     }
-    add_to(&mut data.qfrc_constraint[..nv], &qfrc_rows);
+    add_to(&mut data.qfrc_constraint[..nv], &sc.qfrc_rows);
 
     let nefmcon = idx(data.nefmcon);
     let mut adr = 0_usize;
@@ -5465,7 +5814,7 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         let val = &data.efm_con_val[adr + 2..adr + 2 + nnz];
         let mut vt: Real = 0.0;
         for a in 0..nnz {
-            vt += val[a] * vend[idx(colind[a])];
+            vt += val[a] * sc.vend[idx(colind[a])];
         }
         for a in 0..nnz {
             data.qfrc_constraint[idx(colind[a])] -= cf * vt * val[a];
@@ -5473,9 +5822,9 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
         adr += 2 + nnz;
     }
 
-    if let (Some(efm_c_s), Some(qacc_s)) = (efm_c_saved, qacc_smooth_saved) {
-        copy(&mut data.efm_c[..nv], &efm_c_s);
-        copy(&mut data.qacc_smooth[..nv], &qacc_s);
+    if has_saved_smooth {
+        copy(&mut data.efm_c[..nv], &sc.efm_c_saved);
+        copy(&mut data.qacc_smooth[..nv], &sc.qacc_smooth_saved);
     }
     data.nefmcon = 0;
     data.efm_con_ind.clear();
@@ -5484,13 +5833,13 @@ pub fn ipc(model: &MjModel, data: &mut MjData) {
     data.efm_conK.clear();
 
     if nfd > 0 {
-        copy(&mut data.qacc[..nv], &aeff);
+        copy(&mut data.qacc[..nv], &sc.aeff);
         data.flg_rnepost = false;
         sensor_acc(model, data);
     }
 
-    let act_dot = data.act_dot.clone();
-    commit(model, data, &act_dot, &qend[..nq], &vend, &aeff);
+    reuse_slice(&mut sc.act_dot, &data.act_dot);
+    commit(model, data, &sc.act_dot, &sc.qend[..nq], &sc.vend, &sc.aeff);
     let _ = data.arena.free_stack(outer_mark);
 
     data.timer[TimerType::Advance as usize].number += 1;
@@ -5734,7 +6083,7 @@ mod tests {
         c1.lniv = 4;
 
         let mut aset = [c0, c1];
-        seam_dedup(&mut data, &mut aset);
+        seam_dedup(&mut data, &mut aset, &mut SeamDedupScratch::default());
         // c1 carries higher initial lam (5 > 3) with equal age and mu, so c1 becomes representative.
         assert_eq!(aset[1].dup_rep, -1);
         assert_eq!(aset[0].dup_rep, 1);

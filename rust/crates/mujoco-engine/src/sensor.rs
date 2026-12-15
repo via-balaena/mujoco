@@ -32,8 +32,9 @@ use crate::collision::{
     sdf::{self, MjSdf, distance, init_single_sdf},
 };
 use crate::core_util::{
-    MJ_MAX_FLEX_INTERP_W, contact_body_weight, contact_force, flex_body, is_sparse, jac_dif_pair,
-    jac_sum, model_disabled, model_enabled, object_acceleration, object_velocity, rod_has_twist,
+    JacSumScratch, MJ_MAX_FLEX_INTERP_W, contact_body_weight, contact_force, flex_body, is_sparse,
+    jac_dif_pair, jac_sum_with_scratch, model_disabled, model_enabled, object_acceleration,
+    object_velocity, rod_has_twist,
 };
 use crate::flex_util::rod_contact_jac;
 use crate::math::{
@@ -43,6 +44,7 @@ use crate::math::{
 };
 pub use crate::passive::{energy_pos, energy_vel};
 use crate::ray::{multi_ray, ray, ray_geom, ray_site_mesh};
+use crate::scratch::{SLOT_MISC, reuse_cap, reuse_fill, reuse_zero, with_slot};
 use crate::sleep::sleep_state;
 use crate::smooth::{rne_post_constraint, subtree_vel};
 use crate::sort::mj_partial_sort;
@@ -534,6 +536,35 @@ fn contact_single_body(model: &MjModel, con: &MjContact) -> Option<[usize; 2]> {
     Some(bid)
 }
 
+#[derive(Default)]
+struct ContactJacScratch {
+    jacdifp: Vec<Real>,
+    jacdifr: Vec<Real>,
+    jac1p: Vec<Real>,
+    jac2p: Vec<Real>,
+    jac1r: Vec<Real>,
+    jac2r: Vec<Real>,
+    chain: Vec<i32>,
+    jac_sum: JacSumScratch,
+}
+
+#[derive(Default)]
+struct SensorScratch {
+    con_jac: ContactJacScratch,
+    matches: Vec<ContactInfo>,
+    heap: Vec<ContactInfo>,
+    wrench: Vec<Real>,
+    pos: Vec<Real>,
+    frame: Vec<Real>,
+    ray_vec: Vec<Real>,
+    ray_geomid: Vec<i32>,
+    ray_dist: Vec<Real>,
+    ray_normals: Vec<Real>,
+    seen_geom: Vec<bool>,
+    contact_geom_ids: Vec<usize>,
+    read_buf: Vec<Real>,
+}
+
 /// Compute contact translational (and optional rotational) Jacobian difference for flex contact
 /// velocity queries (`mj_contactJacobian`).
 fn contact_jacobian_vel(
@@ -541,9 +572,7 @@ fn contact_jacobian_vel(
     data: &MjData,
     con: &MjContact,
     need_ang: bool,
-    jacdifp: &mut [Real],
-    mut jacdifr: Option<&mut [Real]>,
-    chain: &mut [i32],
+    sc: &mut ContactJacScratch,
 ) -> usize {
     let nv = mjsize_usize(model.nv);
     let issparse = is_sparse(model);
@@ -553,25 +582,25 @@ fn contact_jacobian_vel(
         if no_dofs(model, &body_i32) {
             return 0;
         }
-        let mut jac1p = vec![0.0 as Real; 3 * nv];
-        let mut jac2p = vec![0.0 as Real; 3 * nv];
-        if need_ang && let Some(jdr) = jacdifr {
-            let mut jac1r = vec![0.0 as Real; 3 * nv];
-            let mut jac2r = vec![0.0 as Real; 3 * nv];
+        reuse_zero(&mut sc.jac1p, 3 * nv);
+        reuse_zero(&mut sc.jac2p, 3 * nv);
+        if need_ang {
+            reuse_zero(&mut sc.jac1r, 3 * nv);
+            reuse_zero(&mut sc.jac2r, 3 * nv);
             return jac_dif_pair(
                 model,
                 data,
-                if issparse { Some(chain) } else { None },
+                if issparse { Some(&mut sc.chain) } else { None },
                 body[0],
                 body[1],
                 &con.pos,
                 &con.pos,
-                Some(&mut jac1p),
-                Some(&mut jac2p),
-                Some(jacdifp),
-                Some(&mut jac1r),
-                Some(&mut jac2r),
-                Some(jdr),
+                Some(&mut sc.jac1p),
+                Some(&mut sc.jac2p),
+                Some(&mut sc.jacdifp),
+                Some(&mut sc.jac1r),
+                Some(&mut sc.jac2r),
+                Some(&mut sc.jacdifr),
                 issparse,
                 true,
             );
@@ -579,14 +608,14 @@ fn contact_jacobian_vel(
         return jac_dif_pair(
             model,
             data,
-            if issparse { Some(chain) } else { None },
+            if issparse { Some(&mut sc.chain) } else { None },
             body[0],
             body[1],
             &con.pos,
             &con.pos,
-            Some(&mut jac1p),
-            Some(&mut jac2p),
-            Some(jacdifp),
+            Some(&mut sc.jac1p),
+            Some(&mut sc.jac2p),
+            Some(&mut sc.jacdifp),
             None,
             None,
             None,
@@ -612,20 +641,24 @@ fn contact_jacobian_vel(
         return 0;
     }
 
-    let rot = need_ang && jacdifr.is_some();
-    let nv_chain = jac_sum(
+    let nv_chain = jac_sum_with_scratch(
         model,
         data,
-        chain,
+        &mut sc.chain,
         &bid[..nb],
         &bweight[..nb],
         &con.pos,
-        jacdifp,
-        jacdifr.as_deref_mut(),
-        rot,
+        &mut sc.jacdifp,
+        if need_ang {
+            Some(&mut sc.jacdifr)
+        } else {
+            None
+        },
+        need_ang,
+        &mut sc.jac_sum,
     );
     if nv_chain > 0 {
-        let chain_slice: &[i32] = if issparse { &chain[..nv_chain] } else { &[] };
+        let chain_slice: &[i32] = if issparse { &sc.chain[..nv_chain] } else { &[] };
         for side in 0..2 {
             if let Ok(f) = usize::try_from(con.flex[side])
                 && rod_has_twist(model, f)
@@ -637,8 +670,12 @@ fn contact_jacobian_vel(
                     side,
                     nv_chain,
                     chain_slice,
-                    Some(jacdifp),
-                    if rot { jacdifr.as_deref_mut() } else { None },
+                    Some(&mut sc.jacdifp),
+                    if need_ang {
+                        Some(&mut sc.jacdifr)
+                    } else {
+                        None
+                    },
                 );
             }
         }
@@ -1037,6 +1074,7 @@ fn copy_sensor_data(
     id: usize,
     flg_flip: bool,
     nfound: usize,
+    sc: &mut ContactJacScratch,
 ) {
     if let Some(off) = offsets[ConDataField::Found as usize] {
         slot[off] = usize_to_real(nfound);
@@ -1125,41 +1163,33 @@ fn copy_sensor_data(
             let nv = mjsize_usize(model.nv);
             let issparse = is_sparse(model);
             let need_ang = off_angvel.is_some();
-            let mut jacdifp = vec![0.0 as Real; 3 * nv];
-            let mut jacdifr = if need_ang {
-                vec![0.0 as Real; 3 * nv]
+            reuse_zero(&mut sc.jacdifp, 3 * nv);
+            if need_ang {
+                reuse_zero(&mut sc.jacdifr, 3 * nv);
             } else {
-                Vec::new()
-            };
-            let mut chain = if issparse {
-                vec![0_i32; nv]
+                sc.jacdifr.clear();
+            }
+            if issparse {
+                reuse_zero(&mut sc.chain, nv);
             } else {
-                Vec::new()
-            };
-            let nv_chain = contact_jacobian_vel(
-                model,
-                data,
-                con,
-                need_ang,
-                &mut jacdifp,
-                if need_ang { Some(&mut jacdifr) } else { None },
-                &mut chain,
-            );
+                sc.chain.clear();
+            }
+            let nv_chain = contact_jacobian_vel(model, data, con, need_ang, sc);
             if nv_chain > 0 {
                 if issparse {
                     for j in 0..nv_chain {
-                        let qv = data.qvel[idx(chain[j])];
+                        let qv = data.qvel[idx(sc.chain[j])];
                         for k in 0..3 {
-                            linvel[k] += jacdifp[k * nv_chain + j] * qv;
+                            linvel[k] += sc.jacdifp[k * nv_chain + j] * qv;
                             if need_ang {
-                                angvel[k] += jacdifr[k * nv_chain + j] * qv;
+                                angvel[k] += sc.jacdifr[k * nv_chain + j] * qv;
                             }
                         }
                     }
                 } else {
-                    mul_mat_vec(&mut linvel, &jacdifp, &data.qvel[..nv], 3, nv);
+                    mul_mat_vec(&mut linvel, &sc.jacdifp, &data.qvel[..nv], 3, nv);
                     if need_ang {
-                        mul_mat_vec(&mut angvel, &jacdifr, &data.qvel[..nv], 3, nv);
+                        mul_mat_vec(&mut angvel, &sc.jacdifr, &data.qvel[..nv], 3, nv);
                     }
                 }
             }
@@ -1210,7 +1240,13 @@ fn total_wrench(
 }
 
 /// Evaluate a `SensorType::Contact` sensor across all active contacts (`computeContactSensor`).
-fn compute_contact_sensor(model: &MjModel, data: &MjData, i: usize, sensordata: &mut [Real]) {
+fn compute_contact_sensor(
+    model: &MjModel,
+    data: &MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     const REDUCE_MINDIST: i32 = 1;
     const REDUCE_MAXFORCE: i32 = 2;
     const REDUCE_NETFORCE: i32 = 3;
@@ -1240,7 +1276,7 @@ fn compute_contact_sensor(model: &MjModel, data: &MjData, i: usize, sensordata: 
     }
 
     let ncon = idx(data.ncon);
-    let mut matches = Vec::with_capacity(ncon);
+    reuse_cap(&mut sc.matches, ncon);
     for j in 0..ncon {
         let match_j = match_contact(model, data, j, objtype, objid, reftype, refid);
         if match_j == 0 {
@@ -1255,49 +1291,49 @@ fn compute_contact_sensor(model: &MjModel, data: &MjData, i: usize, sensordata: 
         } else {
             0.0
         };
-        matches.push(ContactInfo {
+        sc.matches.push(ContactInfo {
             criterion,
             id: j,
             flip: match_j < 0,
         });
     }
 
-    let nmatch = matches.len();
+    let nmatch = sc.matches.len();
     let nslot = num.min(nmatch);
 
     if reduce == REDUCE_MINDIST || reduce == REDUCE_MAXFORCE {
-        let mut heap = vec![ContactInfo::default(); nslot];
-        mj_partial_sort(&mut matches, &mut heap, nslot, contact_info_cmp);
+        reuse_fill(&mut sc.heap, nslot, ContactInfo::default());
+        mj_partial_sort(&mut sc.matches, &mut sc.heap, nslot, contact_info_cmp);
     } else if reduce == REDUCE_NETFORCE {
         if nmatch == 0 {
             return;
         }
 
-        let mut wrench = vec![0.0 as Real; nmatch * 6];
-        let mut pos = vec![0.0 as Real; nmatch * 3];
-        let mut frame = vec![0.0 as Real; nmatch * 9];
+        reuse_zero(&mut sc.wrench, nmatch * 6);
+        reuse_zero(&mut sc.pos, nmatch * 3);
+        reuse_zero(&mut sc.frame, nmatch * 9);
 
-        for (j, info) in matches.iter().enumerate() {
+        for (j, info) in sc.matches.iter().enumerate() {
             let conid = info.id;
             let mut ft = contact_force(model, data, conid);
             if info.flip {
                 scl_in_place(&mut ft, -1.0);
             }
-            wrench[6 * j..6 * j + 6].copy_from_slice(&ft);
-            pos[3 * j..3 * j + 3].copy_from_slice(&data.contact[conid].pos);
-            frame[9 * j..9 * j + 9].copy_from_slice(&data.contact[conid].frame);
+            sc.wrench[6 * j..6 * j + 6].copy_from_slice(&ft);
+            sc.pos[3 * j..3 * j + 3].copy_from_slice(&data.contact[conid].pos);
+            sc.frame[9 * j..9 * j + 9].copy_from_slice(&data.contact[conid].frame);
         }
 
         let mut point = [0.0 as Real; 3];
         let mut total_force: Real = 0.0;
         for j in 0..nmatch {
-            let weight = norm3(&slice3(&wrench, 6 * j));
-            add_to_scl3(&mut point, &slice3(&pos, 3 * j), weight);
+            let weight = norm3(&slice3(&sc.wrench, 6 * j));
+            add_to_scl3(&mut point, &slice3(&sc.pos, 3 * j), weight);
             total_force += weight;
         }
         point = scl3(&point, 1.0 / mju_max(total_force, MJ_MINVAL));
 
-        let (force, torque) = total_wrench(&point, nmatch, &wrench, &pos, &frame);
+        let (force, torque) = total_wrench(&point, nmatch, &sc.wrench, &sc.pos, &sc.frame);
 
         let slot0 = &mut sensordata[..size];
         if let Some(off) = offsets[ConDataField::Found as usize] {
@@ -1324,9 +1360,19 @@ fn compute_contact_sensor(model: &MjModel, data: &MjData, i: usize, sensordata: 
         return;
     }
 
-    for (j, info) in matches.iter().enumerate().take(nslot) {
+    for j in 0..nslot {
+        let info = sc.matches[j];
         let slot = &mut sensordata[j * size..(j + 1) * size];
-        copy_sensor_data(model, data, slot, &offsets, info.id, info.flip, nmatch);
+        copy_sensor_data(
+            model,
+            data,
+            slot,
+            &offsets,
+            info.id,
+            info.flip,
+            nmatch,
+            &mut sc.con_jac,
+        );
     }
 }
 
@@ -1400,7 +1446,13 @@ fn fill_raydata(
 
 // ------------------------------ Stage-specific sensor evaluation ------------------------------
 
-fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+fn compute_sensor_pos(
+    model: &MjModel,
+    data: &mut MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     let Ok(stype) = SensorType::try_from(model.sensor_type[i]) else {
         panic!(
             "invalid sensor type {} in POS stage, sensor {i}",
@@ -1482,14 +1534,14 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
 
                 if projection == (ProjectionType::Perspective as i32) {
                     let npixel = width * height;
-                    let mut vec = vec![0.0 as Real; 3 * npixel];
-                    let mut geomid = vec![-1_i32; npixel];
-                    let mut dist = vec![0.0 as Real; npixel];
-                    let mut normals = if want_normal {
-                        vec![0.0 as Real; 3 * npixel]
+                    reuse_zero(&mut sc.ray_vec, 3 * npixel);
+                    reuse_fill(&mut sc.ray_geomid, npixel, -1_i32);
+                    reuse_zero(&mut sc.ray_dist, npixel);
+                    if want_normal {
+                        reuse_zero(&mut sc.ray_normals, 3 * npixel);
                     } else {
-                        Vec::new()
-                    };
+                        sc.ray_normals.clear();
+                    }
 
                     for row in 0..height_i32 {
                         for col in 0..width_i32 {
@@ -1506,7 +1558,7 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                                 projection,
                                 intr.extent,
                             );
-                            vec[3 * pidx..3 * pidx + 3].copy_from_slice(&dir);
+                            sc.ray_vec[3 * pidx..3 * pidx + 3].copy_from_slice(&dir);
                         }
                     }
 
@@ -1514,14 +1566,14 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                         model,
                         data,
                         &cam_xpos,
-                        &vec,
+                        &sc.ray_vec,
                         None,
                         true,
                         bodyexclude,
-                        &mut geomid,
-                        &mut dist,
+                        &mut sc.ray_geomid,
+                        &mut sc.ray_dist,
                         if want_normal {
-                            Some(&mut normals)
+                            Some(&mut sc.ray_normals)
                         } else {
                             None
                         },
@@ -1534,15 +1586,15 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                         for col in 0..width {
                             let pidx = row * width + col;
                             let normal_p = if want_normal {
-                                slice3(&normals, 3 * pidx)
+                                slice3(&sc.ray_normals, 3 * pidx)
                             } else {
                                 [0.0; 3]
                             };
-                            let dir_p = slice3(&vec, 3 * pidx);
+                            let dir_p = slice3(&sc.ray_vec, 3 * pidx);
                             out_off += fill_raydata(
                                 &mut sensordata[out_off..],
                                 dataspec,
-                                dist[pidx],
+                                sc.ray_dist[pidx],
                                 &cam_xpos,
                                 &dir_p,
                                 &normal_p,
@@ -1807,14 +1859,20 @@ fn compute_sensor_pos(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
         }
 
         SensorType::Contact => {
-            compute_contact_sensor(model, data, i, sensordata);
+            compute_contact_sensor(model, data, i, sensordata, sc);
         }
 
         _ => panic!("invalid sensor type {stype:?} in POS stage, sensor {i}"),
     }
 }
 
-fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+fn compute_sensor_vel(
+    model: &MjModel,
+    data: &mut MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     let Ok(stype) = SensorType::try_from(model.sensor_type[i]) else {
         panic!(
             "invalid type {} in VEL stage, sensor {i}",
@@ -1926,7 +1984,7 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
         }
 
         SensorType::Contact => {
-            compute_contact_sensor(model, data, i, sensordata);
+            compute_contact_sensor(model, data, i, sensordata, sc);
         }
 
         SensorType::Tactile => {
@@ -1940,8 +1998,8 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
 
             let ngeom = mjsize_usize(model.ngeom);
             let ncon_data = idx(data.ncon);
-            let mut seen_geom = vec![false; ngeom];
-            let mut contact_geom_ids = Vec::with_capacity((2 * ncon_data).min(ngeom));
+            reuse_fill(&mut sc.seen_geom, ngeom, false);
+            reuse_cap(&mut sc.contact_geom_ids, (2 * ncon_data).min(ngeom));
 
             for k in 0..ncon_data {
                 let con = &data.contact[k];
@@ -1954,30 +2012,30 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
                     && let Ok(g2u) = usize::try_from(g2)
                     && g2u < ngeom
                     && g2u != geom_id
-                    && !seen_geom[g2u]
+                    && !sc.seen_geom[g2u]
                 {
-                    seen_geom[g2u] = true;
-                    contact_geom_ids.push(g2u);
+                    sc.seen_geom[g2u] = true;
+                    sc.contact_geom_ids.push(g2u);
                 }
                 if body2 == parent_weld
                     && let Ok(g1u) = usize::try_from(g1)
                     && g1u < ngeom
                     && g1u != geom_id
-                    && !seen_geom[g1u]
+                    && !sc.seen_geom[g1u]
                 {
-                    seen_geom[g1u] = true;
-                    contact_geom_ids.push(g1u);
+                    sc.seen_geom[g1u] = true;
+                    sc.contact_geom_ids.push(g1u);
                 }
             }
 
-            if !contact_geom_ids.is_empty() {
+            if !sc.contact_geom_ids.is_empty() {
                 tactile_taxel_batch(
                     model,
                     data,
                     mesh_id,
                     geom_id,
                     parent_weld,
-                    &contact_geom_ids,
+                    &sc.contact_geom_ids,
                     &mut sensordata[..dim],
                 );
             }
@@ -1987,7 +2045,13 @@ fn compute_sensor_vel(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
     }
 }
 
-fn compute_sensor_acc(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+fn compute_sensor_acc(
+    model: &MjModel,
+    data: &mut MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     let nactuator = mjsize_usize(model.nactuator);
     let Ok(stype) = SensorType::try_from(model.sensor_type[i]) else {
         panic!(
@@ -2056,7 +2120,7 @@ fn compute_sensor_acc(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
         }
 
         SensorType::Contact => {
-            compute_contact_sensor(model, data, i, sensordata);
+            compute_contact_sensor(model, data, i, sensordata, sc);
         }
 
         SensorType::Accelerometer => {
@@ -2138,16 +2202,17 @@ fn compute_sensor_acc(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
 
 // ------------------------------ Public sensor API ------------------------------
 
-/// Compute the value for single sensor `i`, write it into `sensordata`, and apply cutoff clamping
-/// (`mj_computeSensor`).
-///
-/// # Panics
-/// Panics if `model.sensor_needstage[i]` or `model.sensor_type[i]` is invalid for its stage.
-pub fn compute_sensor(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+fn compute_sensor_with_scratch(
+    model: &MjModel,
+    data: &mut MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     match Stage::try_from(model.sensor_needstage[i]) {
-        Ok(Stage::Pos) => compute_sensor_pos(model, data, i, sensordata),
-        Ok(Stage::Vel) => compute_sensor_vel(model, data, i, sensordata),
-        Ok(Stage::Acc) => compute_sensor_acc(model, data, i, sensordata),
+        Ok(Stage::Pos) => compute_sensor_pos(model, data, i, sensordata, sc),
+        Ok(Stage::Vel) => compute_sensor_vel(model, data, i, sensordata, sc),
+        Ok(Stage::Acc) => compute_sensor_acc(model, data, i, sensordata, sc),
         _ => panic!(
             "invalid sensor stage {} for sensor {i}",
             model.sensor_needstage[i]
@@ -2157,10 +2222,27 @@ pub fn compute_sensor(model: &MjModel, data: &mut MjData, i: usize, sensordata: 
     apply_cutoff(model, i, sensordata);
 }
 
-fn compute_or_read_sensor(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+/// Compute the value for single sensor `i`, write it into `sensordata`, and apply cutoff clamping
+/// (`mj_computeSensor`).
+///
+/// # Panics
+/// Panics if `model.sensor_needstage[i]` or `model.sensor_type[i]` is invalid for its stage.
+pub fn compute_sensor(model: &MjModel, data: &mut MjData, i: usize, sensordata: &mut [Real]) {
+    with_slot::<SensorScratch, _>(data, SLOT_MISC, |data, sc| {
+        compute_sensor_with_scratch(model, data, i, sensordata, sc);
+    });
+}
+
+fn compute_or_read_sensor(
+    model: &MjModel,
+    data: &mut MjData,
+    i: usize,
+    sensordata: &mut [Real],
+    sc: &mut SensorScratch,
+) {
     let nsample = model.sensor_history[2 * i];
     if nsample <= 0 {
-        compute_sensor(model, data, i, sensordata);
+        compute_sensor_with_scratch(model, data, i, sensordata, sc);
         return;
     }
 
@@ -2174,14 +2256,14 @@ fn compute_or_read_sensor(model: &MjModel, data: &mut MjData, i: usize, sensorda
     if model.sensor_delay[i] > 0.0 || before_next_sample {
         let interp = model.sensor_history[2 * i + 1];
         let dim = idx(model.sensor_dim[i]);
-        let mut scratch = vec![0.0 as Real; dim];
-        if let Ok(vals) = read_sensor(model, data, i, data.time, &mut scratch, interp) {
+        reuse_zero(&mut sc.read_buf, dim);
+        if let Ok(vals) = read_sensor(model, data, i, data.time, &mut sc.read_buf, interp) {
             sensordata[..dim].copy_from_slice(vals);
         }
         return;
     }
 
-    compute_sensor(model, data, i, sensordata);
+    compute_sensor_with_scratch(model, data, i, sensordata, sc);
 }
 
 #[inline]
@@ -2235,33 +2317,35 @@ fn compute_sensor_stage(model: &MjModel, data: &mut MjData, stage: Stage) {
 
     let mut sdata = core::mem::take(&mut data.sensordata);
 
-    for i in 0..nsensor {
-        let type_raw = model.sensor_type[i];
-        if type_raw == (SensorType::Plugin as i32) {
-            continue;
-        }
+    with_slot::<SensorScratch, _>(data, SLOT_MISC, |data, sc| {
+        for i in 0..nsensor {
+            let type_raw = model.sensor_type[i];
+            if type_raw == (SensorType::Plugin as i32) {
+                continue;
+            }
 
-        if sleep_filter
-            && model.sensor_history[2 * i] == 0
-            && sleep_state(model, data, ObjType::Sensor, i) == Ok(SleepState::Asleep)
-        {
-            continue;
-        }
+            if sleep_filter
+                && model.sensor_history[2 * i] == 0
+                && sleep_state(model, data, ObjType::Sensor, i) == Ok(SleepState::Asleep)
+            {
+                continue;
+            }
 
-        if model.sensor_needstage[i] == stage_raw {
-            let adr = idx(model.sensor_adr[i]);
-            let dim = idx(model.sensor_dim[i]);
-            let out_slice = &mut sdata[adr..adr + dim];
+            if model.sensor_needstage[i] == stage_raw {
+                let adr = idx(model.sensor_adr[i]);
+                let dim = idx(model.sensor_dim[i]);
+                let out_slice = &mut sdata[adr..adr + dim];
 
-            if type_raw == (SensorType::User as i32) {
-                prepare_sensor_stage(model, data, stage);
-                zero(out_slice);
-                nusersensor += 1;
-            } else {
-                compute_or_read_sensor(model, data, i, out_slice);
+                if type_raw == (SensorType::User as i32) {
+                    prepare_sensor_stage(model, data, stage);
+                    zero(out_slice);
+                    nusersensor += 1;
+                } else {
+                    compute_or_read_sensor(model, data, i, out_slice, sc);
+                }
             }
         }
-    }
+    });
 
     data.sensordata = sdata;
 

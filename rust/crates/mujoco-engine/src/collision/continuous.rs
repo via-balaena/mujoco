@@ -13,6 +13,7 @@
 )]
 
 use core::mem::{align_of, size_of};
+use std::cell::RefCell;
 
 use mujoco_types::{
     DisableFlags, EnableFlags, FlexSelf, GeomType, MJ_MAXIMP, MJ_MINIMP, MJ_MINVAL, MJ_NIMP,
@@ -32,6 +33,7 @@ use crate::math::{
     mul_mat_vec3, norm3, normalize3, scl3, sub3, zero3,
 };
 use crate::ray::{ray_geom, ray_mesh};
+use crate::scratch::{SLOT_CONTINUOUS, reuse_fill, reuse_zero, with_slot};
 use crate::spatial::{axis_angle_2_quat, cross, quat_2_mat, transform_spatial};
 
 /// Sentinel distance returned for unbounded or unsupported continuous collision queries (`mjCONT_INF`).
@@ -218,6 +220,127 @@ pub struct CandTopo {
     pub fbox: Vec<Real>,
     /// Per-flex surface topology descriptors (`nfd`).
     pub surf: Vec<CandSurf>,
+}
+
+/// Thread-local recycling pool for [`CandTopo`] internal buffers across steps.
+struct CandTopoPool {
+    fdyn: Vec<bool>,
+    is_surf: Vec<bool>,
+    fok: Vec<bool>,
+    fok_live: Vec<bool>,
+    geom_live: Vec<bool>,
+    vcell_lo: Vec<[i32; 3]>,
+    vcell_hi: Vec<[i32; 3]>,
+    ptbody: Vec<i32>,
+    dl: Vec<Real>,
+    fsweep: Vec<Real>,
+    fstale: Vec<Real>,
+    rmax: Vec<Real>,
+    fbox: Vec<Real>,
+    surf: Vec<CandSurf>,
+}
+
+impl CandTopoPool {
+    const fn empty() -> Self {
+        Self {
+            fdyn: Vec::new(),
+            is_surf: Vec::new(),
+            fok: Vec::new(),
+            fok_live: Vec::new(),
+            geom_live: Vec::new(),
+            vcell_lo: Vec::new(),
+            vcell_hi: Vec::new(),
+            ptbody: Vec::new(),
+            dl: Vec::new(),
+            fsweep: Vec::new(),
+            fstale: Vec::new(),
+            rmax: Vec::new(),
+            fbox: Vec::new(),
+            surf: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CAND_TOPO_POOL: RefCell<CandTopoPool> = const { RefCell::new(CandTopoPool::empty()) };
+}
+
+#[inline]
+fn recycle_vec<T>(dst: &mut Vec<T>, src: &mut Vec<T>) {
+    if src.capacity() > dst.capacity() {
+        *dst = core::mem::take(src);
+    }
+}
+
+#[inline]
+fn take_base_topo_pool() -> CandTopoPool {
+    CAND_TOPO_POOL.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut pool) => CandTopoPool {
+            fdyn: core::mem::take(&mut pool.fdyn),
+            is_surf: Vec::new(),
+            fok: core::mem::take(&mut pool.fok),
+            fok_live: core::mem::take(&mut pool.fok_live),
+            geom_live: core::mem::take(&mut pool.geom_live),
+            vcell_lo: Vec::new(),
+            vcell_hi: Vec::new(),
+            ptbody: core::mem::take(&mut pool.ptbody),
+            dl: core::mem::take(&mut pool.dl),
+            fsweep: core::mem::take(&mut pool.fsweep),
+            fstale: core::mem::take(&mut pool.fstale),
+            rmax: core::mem::take(&mut pool.rmax),
+            fbox: core::mem::take(&mut pool.fbox),
+            surf: core::mem::take(&mut pool.surf),
+        },
+        Err(_) => CandTopoPool::empty(),
+    })
+}
+
+#[inline]
+fn take_pool_is_surf() -> Vec<bool> {
+    CAND_TOPO_POOL.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut pool) => core::mem::take(&mut pool.is_surf),
+        Err(_) => Vec::new(),
+    })
+}
+
+#[inline]
+fn take_pool_vcell() -> (Vec<[i32; 3]>, Vec<[i32; 3]>) {
+    CAND_TOPO_POOL.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut pool) => (
+            core::mem::take(&mut pool.vcell_lo),
+            core::mem::take(&mut pool.vcell_hi),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    })
+}
+
+impl Drop for CandTopo {
+    fn drop(&mut self) {
+        let _ = CAND_TOPO_POOL.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                recycle_vec(&mut pool.fdyn, &mut self.fdyn);
+                if let Some(mut v) = self.is_surf.take() {
+                    recycle_vec(&mut pool.is_surf, &mut v);
+                }
+                recycle_vec(&mut pool.fok, &mut self.fok);
+                recycle_vec(&mut pool.fok_live, &mut self.fok_live);
+                recycle_vec(&mut pool.geom_live, &mut self.geom_live);
+                if let Some(mut v) = self.vcell_lo.take() {
+                    recycle_vec(&mut pool.vcell_lo, &mut v);
+                }
+                if let Some(mut v) = self.vcell_hi.take() {
+                    recycle_vec(&mut pool.vcell_hi, &mut v);
+                }
+                recycle_vec(&mut pool.ptbody, &mut self.ptbody);
+                recycle_vec(&mut pool.dl, &mut self.dl);
+                recycle_vec(&mut pool.fsweep, &mut self.fsweep);
+                recycle_vec(&mut pool.fstale, &mut self.fstale);
+                recycle_vec(&mut pool.rmax, &mut self.rmax);
+                recycle_vec(&mut pool.fbox, &mut self.fbox);
+                recycle_vec(&mut pool.surf, &mut self.surf);
+            }
+        });
+    }
 }
 
 // ------------------------------ Distance & static-geom feature kernels ------------------------------
@@ -1054,12 +1177,12 @@ fn band_offset(con: &FlexPair, radii: &[Real]) -> Real {
     }
 }
 
-struct CandSink {
-    out: Vec<FlexPair>,
+struct CandSink<'a> {
+    out: &'a mut Vec<FlexPair>,
     full: bool,
 }
 
-impl CandSink {
+impl CandSink<'_> {
     #[inline]
     fn push(&mut self, data: &mut MjData, con: FlexPair) {
         if self.full {
@@ -1180,7 +1303,7 @@ fn add_cand_ff(
     dto: &[Real],
     ghat: Real,
     data: &mut MjData,
-    sink: &mut CandSink,
+    sink: &mut CandSink<'_>,
 ) {
     if sink.full {
         return;
@@ -1303,7 +1426,7 @@ fn add_cand(
     dfrom: &[Real],
     dto: &[Real],
     ghat: Real,
-    sink: &mut CandSink,
+    sink: &mut CandSink<'_>,
 ) {
     if sink.full {
         return;
@@ -1526,7 +1649,16 @@ const fn face_hash_key(a: i32, b: i32, c: i32, packed: bool) -> u64 {
     }
 }
 
-fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, out: &mut CandSurf) {
+fn build_dim3_surf(
+    model: &MjModel,
+    fk: usize,
+    is_surf_local: Option<&[bool]>,
+    out: &mut CandSurf,
+    ftab: &mut Vec<i32>,
+    fkey: &mut Vec<u64>,
+    etab: &mut Vec<i32>,
+    ekey: &mut Vec<u64>,
+) {
     const TET_FACE: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
 
     let ne = idx(model.flex_elemnum[fk]);
@@ -1536,10 +1668,10 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
     let layer = &model.flex_elemlayer[adr_or_zero(model.flex_elemadr[fk])..];
     let shell = &model.flex_shell[adr_or_zero(model.flex_shelldataadr[fk])..];
 
-    let mut tet_tri = vec![0_i32; 4 * ne];
-    let mut tet_cnt = vec![0_u8; ne];
-    let mut sedge = vec![0_i32; 6 * ns];
-    let mut striedge = vec![0_i32; 3 * ns];
+    reuse_zero(&mut out.tet_tri, 4 * ne);
+    reuse_zero(&mut out.tet_cnt, ne);
+    reuse_zero(&mut out.sedge, 6 * ns);
+    reuse_zero(&mut out.striedge, 3 * ns);
 
     // 1) Hash all shell faces by sorted vertex triple -> 1-based shell triangle index.
     let mut fbits = 3_u32;
@@ -1550,8 +1682,8 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
     let fshift = 64 - fbits;
     let fmask = fcap - 1;
     let packed = nv < (1_usize << 21);
-    let mut ftab = vec![0_i32; fcap];
-    let mut fkey = vec![0_u64; fcap];
+    reuse_zero(ftab, fcap);
+    reuse_zero(fkey, fcap);
     for s in 0..ns {
         let mut a = shell[3 * s];
         let mut b = shell[3 * s + 1];
@@ -1608,9 +1740,9 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
                 if fkey[h] == key {
                     let s = idx(ftab[h] - 1);
                     if packed {
-                        let slot = usize::from(tet_cnt[e]);
-                        tet_tri[4 * e + slot] = to_i32(s);
-                        tet_cnt[e] += 1;
+                        let slot = usize::from(out.tet_cnt[e]);
+                        out.tet_tri[4 * e + slot] = to_i32(s);
+                        out.tet_cnt[e] += 1;
                         break;
                     }
                     let mut sa = shell[3 * s];
@@ -1618,9 +1750,9 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
                     let mut sc = shell[3 * s + 2];
                     sort3i(&mut sa, &mut sb, &mut sc);
                     if sa == a && sb == b && sc == c {
-                        let slot = usize::from(tet_cnt[e]);
-                        tet_tri[4 * e + slot] = to_i32(s);
-                        tet_cnt[e] += 1;
+                        let slot = usize::from(out.tet_cnt[e]);
+                        out.tet_tri[4 * e + slot] = to_i32(s);
+                        out.tet_cnt[e] += 1;
                         break;
                     }
                 }
@@ -1637,8 +1769,8 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
     let ecap = 1_usize << ebits;
     let eshift = 64 - ebits;
     let emask = ecap - 1;
-    let mut etab = vec![0_i32; ecap];
-    let mut ekey = vec![0_u64; ecap];
+    reuse_zero(etab, ecap);
+    reuse_zero(ekey, ecap);
     let mut nse = 0_usize;
     for s in 0..ns {
         let sv = &shell[3 * s..3 * s + 3];
@@ -1663,25 +1795,21 @@ fn build_dim3_surf(model: &MjModel, fk: usize, is_surf_local: Option<&[bool]>, o
             } else {
                 let id = nse;
                 nse += 1;
-                sedge[2 * id] = u;
-                sedge[2 * id + 1] = v;
+                out.sedge[2 * id] = u;
+                out.sedge[2 * id + 1] = v;
                 etab[h] = to_i32(id + 1);
                 ekey[h] = key;
                 id
             };
-            striedge[3 * s + j] = to_i32(edge_id);
+            out.striedge[3 * s + j] = to_i32(edge_id);
         }
     }
-    sedge.truncate(2 * nse);
+    out.sedge.truncate(2 * nse);
 
     out.is_dim3 = true;
     out.built = true;
     out.ned = 3;
     out.edgenum = nse;
-    out.sedge = sedge;
-    out.striedge = striedge;
-    out.tet_tri = tet_tri;
-    out.tet_cnt = tet_cnt;
 }
 
 /// Initialize per-step broadphase topology and scratch storage for [`candidates_topo`]
@@ -1702,9 +1830,10 @@ pub fn cand_topo_init(
     let mut maxel = 1_usize;
     let mut maxen = 1_usize;
 
-    let mut fdyn = vec![false; nfd];
-    let geom_live = vec![false; nfd];
-    let mut surf = Vec::with_capacity(nfd);
+    let mut pool = take_base_topo_pool();
+    reuse_fill(&mut pool.fdyn, nfd, false);
+    reuse_fill(&mut pool.geom_live, nfd, false);
+    pool.surf.resize_with(nfd, CandSurf::default);
 
     let mut has_dim3 = false;
     for k in 0..nfd {
@@ -1722,7 +1851,7 @@ pub fn cand_topo_init(
                 break;
             }
         }
-        fdyn[k] = is_dyn;
+        pool.fdyn[k] = is_dyn;
 
         let bvh_num = usize::try_from(model.flex_bvhnum[fk]).unwrap_or(0);
         if bvh_num > maxbvh {
@@ -1733,33 +1862,32 @@ pub fn cand_topo_init(
             maxel = elem_num;
         }
 
+        let sk = &mut pool.surf[k];
+        sk.sedge.clear();
+        sk.striedge.clear();
+        sk.tet_tri.clear();
+        sk.tet_cnt.clear();
+        sk.rad_unif = false;
         if model.flex_dim[fk] == 3 {
-            surf.push(CandSurf {
-                is_dim3: true,
-                built: false,
-                rad_unif: false,
-                ned: 3,
-                edgenum: 0,
-                ..CandSurf::default()
-            });
+            sk.is_dim3 = true;
+            sk.built = false;
+            sk.ned = 3;
+            sk.edgenum = 0;
         } else {
             let edgenum = idx(model.flex_edgenum[fk]);
             if edgenum > maxen {
                 maxen = edgenum;
             }
-            surf.push(CandSurf {
-                is_dim3: false,
-                built: true,
-                rad_unif: false,
-                ned: if model.flex_dim[fk] == 2 { 3 } else { 1 },
-                edgenum,
-                ..CandSurf::default()
-            });
+            sk.is_dim3 = false;
+            sk.built = true;
+            sk.ned = if model.flex_dim[fk] == 2 { 3 } else { 1 };
+            sk.edgenum = edgenum;
         }
     }
 
     let is_surf = if has_dim3 && nfv > 0 {
-        let mut mask = vec![false; nfv];
+        let mut mask = take_pool_is_surf();
+        reuse_fill(&mut mask, nfv, false);
         for k in 0..nfd {
             let fk = idx(flist[k]);
             let off_k = idx(fxadr[k]);
@@ -1781,13 +1909,13 @@ pub fn cand_topo_init(
         None
     };
 
-    let mut fok = vec![false; nfd * nfd];
+    reuse_fill(&mut pool.fok, nfd * nfd, false);
     let mut has_interp_self = false;
     for k in 0..nfd {
         for kj in 0..nfd {
             let fk = idx(flist[k]);
             let fj = idx(flist[kj]);
-            let mut ok = (fdyn[k] || fdyn[kj])
+            let mut ok = (pool.fdyn[k] || pool.fdyn[kj])
                 && !mask_filtered(
                     model.flex_contype[fk],
                     model.flex_conaffinity[fk],
@@ -1809,16 +1937,17 @@ pub fn cand_topo_init(
                     }
                 }
             }
-            fok[k * nfd + kj] = ok;
+            pool.fok[k * nfd + kj] = ok;
         }
     }
 
     let (vcell_lo, vcell_hi) = if has_interp_self && nfv > 0 {
-        let mut lo_arr = vec![[0_i32; 3]; nfv];
-        let mut hi_arr = vec![[0_i32; 3]; nfv];
+        let (mut lo_arr, mut hi_arr) = take_pool_vcell();
+        reuse_fill(&mut lo_arr, nfv, [0_i32; 3]);
+        reuse_fill(&mut hi_arr, nfv, [0_i32; 3]);
         for k in 0..nfd {
             let fk = idx(flist[k]);
-            if model.flex_interp[fk] == 0 || !fok[k * nfd + k] {
+            if model.flex_interp[fk] == 0 || !pool.fok[k * nfd + k] {
                 continue;
             }
             let off_k = idx(fxadr[k]);
@@ -1848,7 +1977,7 @@ pub fn cand_topo_init(
             npt_all = top;
         }
     }
-    let mut ptbody = vec![0_i32; npt_all];
+    reuse_zero(&mut pool.ptbody, npt_all);
     for k in 0..nfd {
         let fk = idx(flist[k]);
         let off_k = idx(fxadr[k]);
@@ -1856,7 +1985,7 @@ pub fn cand_topo_init(
         let nv_k = idx(model.flex_vertnum[fk]);
         let interp = model.flex_interp[fk] != 0;
         for lv in 0..nv_k {
-            ptbody[off_k + lv] = if interp {
+            pool.ptbody[off_k + lv] = if interp {
                 -1
             } else {
                 model.flex_vertbodyid[va_k + lv]
@@ -1864,26 +1993,33 @@ pub fn cand_topo_init(
         }
     }
 
+    reuse_fill(&mut pool.fok_live, nfd * nfd, false);
+    reuse_zero(&mut pool.dl, nfv);
+    reuse_zero(&mut pool.fsweep, nfd);
+    reuse_zero(&mut pool.fstale, nfd);
+    reuse_zero(&mut pool.rmax, nfd);
+    reuse_zero(&mut pool.fbox, 7 * nfd);
+
     CandTopo {
         nfd,
         nfv,
         maxbvh,
         maxel,
         maxen,
-        fdyn,
+        fdyn: pool.fdyn,
         is_surf,
-        fok,
-        fok_live: vec![false; nfd * nfd],
-        geom_live,
+        fok: pool.fok,
+        fok_live: pool.fok_live,
+        geom_live: pool.geom_live,
         vcell_lo,
         vcell_hi,
-        ptbody,
-        dl: vec![0.0; nfv],
-        fsweep: vec![0.0; nfd],
-        fstale: vec![0.0; nfd],
-        rmax: vec![0.0; nfd],
-        fbox: vec![0.0; 7 * nfd],
-        surf,
+        ptbody: pool.ptbody,
+        dl: pool.dl,
+        fsweep: pool.fsweep,
+        fstale: pool.fstale,
+        rmax: pool.rmax,
+        fbox: pool.fbox,
+        surf: pool.surf,
     }
 }
 
@@ -1925,11 +2061,24 @@ struct CandCtx<'a> {
     npg: usize,
 }
 
-struct CandScratch {
+struct CandScratch<'a> {
+    stk: &'a mut [i32],
+    outel: &'a mut [i32],
+    stamp_g: &'a mut [i32],
+    qid: i32,
+}
+
+/// Reusable per-`MjData` scratch buffers for continuous broadphase candidate generation.
+#[derive(Default)]
+struct ContinuousScratch {
+    ftab: Vec<i32>,
+    fkey: Vec<u64>,
+    etab: Vec<i32>,
+    ekey: Vec<u64>,
     stk: Vec<i32>,
     outel: Vec<i32>,
     stamp_g: Vec<i32>,
-    qid: i32,
+    units: Vec<CandUnit>,
 }
 
 #[derive(Clone, Copy)]
@@ -1999,7 +2148,7 @@ fn cand_vert_tri(
     bo_hint: Real,
     pb_hint: Real,
     check_cell: u8,
-    sink: &mut CandSink,
+    sink: &mut CandSink<'_>,
 ) {
     if kv == kt && (v == a || v == b || v == c) {
         return;
@@ -2110,7 +2259,7 @@ fn cand_edge_pair(
     check_cell: u8,
     qid: i32,
     stamp_g: &mut [i32],
-    sink: &mut CandSink,
+    sink: &mut CandSink<'_>,
 ) {
     if is_self && e2 <= e1 {
         return;
@@ -2240,8 +2389,8 @@ fn cand_run(
     cx: &CandCtx<'_>,
     data: &mut MjData,
     u: &CandUnit,
-    scratch: Option<&mut CandScratch>,
-    sink: &mut CandSink,
+    scratch: Option<&mut CandScratch<'_>>,
+    sink: &mut CandSink<'_>,
 ) {
     let model = cx.model;
     let x = cx.x;
@@ -2465,16 +2614,7 @@ fn cand_run(
             let bx = box_g + feat_radius(model, gi_i);
             let qhv_g = [bx, bx, bx];
             let gvc = slice3(gv, 3 * c);
-            let n = bvh_box(
-                model,
-                data,
-                fk,
-                &gvc,
-                &qhv_g,
-                &mut w.stk,
-                &mut w.outel,
-                ne_k,
-            );
+            let n = bvh_box(model, data, fk, &gvc, &qhv_g, w.stk, w.outel, ne_k);
             for i in 0..n {
                 let e = idx(w.outel[i]);
                 if sk.is_dim3 {
@@ -2581,7 +2721,7 @@ fn cand_run(
                 qc[kk] = (p0[kk] + p1[kk]) / 2.0;
                 qh[kk] = (p1[kk] - p0[kk]).abs() / 2.0 + bx;
             }
-            let n = bvh_box(model, data, fk, &qc, &qh, &mut w.stk, &mut w.outel, ne_k);
+            let n = bvh_box(model, data, fk, &qc, &qh, w.stk, w.outel, ne_k);
             w.qid += 1;
             let qid = w.qid;
             for i in 0..n {
@@ -2704,7 +2844,7 @@ fn cand_run(
             let pb = pair_band_upper(rv, rmax_k, ghat);
             let bv = pad_eps(pb + dl[v] + fsweep_k + rv + fstale_k + dr_k);
             let qh = [bv, bv, bv];
-            let n = bvh_box(model, data, fk, &xv, &qh, &mut w.stk, &mut w.outel, ne_k);
+            let n = bvh_box(model, data, fk, &xv, &qh, w.stk, w.outel, ne_k);
             for i in 0..n {
                 let e = idx(w.outel[i]);
                 if sk.is_dim3 {
@@ -2797,7 +2937,7 @@ fn cand_run(
         let d1 = if dl[a1] > dl[b1] { dl[a1] } else { dl[b1] };
         let pad = pad_eps(pb + d1 + fsweep_k + r1 + fstale_k + dr_k);
         let qh = [qh0[0] + pad, qh0[1] + pad, qh0[2] + pad];
-        let n = bvh_box(model, data, fk, &qc, &qh, &mut w.stk, &mut w.outel, ne_k);
+        let n = bvh_box(model, data, fk, &qc, &qh, w.stk, w.outel, ne_k);
         if n == 0 {
             continue;
         }
@@ -2828,7 +2968,7 @@ fn cand_run(
                             d1,
                             check_cell,
                             qid,
-                            &mut w.stamp_g,
+                            w.stamp_g,
                             sink,
                         );
                     }
@@ -2853,7 +2993,7 @@ fn cand_run(
                         d1,
                         check_cell,
                         qid,
-                        &mut w.stamp_g,
+                        w.stamp_g,
                         sink,
                     );
                 }
@@ -2884,17 +3024,17 @@ fn cand_segment(
     }
 }
 
-fn cand_units(cx: &CandCtx<'_>) -> Vec<CandUnit> {
+fn cand_units(cx: &CandCtx<'_>, units: &mut Vec<CandUnit>) {
     let model = cx.model;
-    let mut units = Vec::new();
+    units.clear();
     for k in 0..cx.nfd {
         let fk = idx(cx.flist[k]);
         if model.flex_bvhadr[fk] < 0 || model.flex_elemnum[fk] == 0 {
             continue;
         }
         if cx.geom_live[k] {
-            cand_segment(&mut units, CandKind::Corner, k, 0, cx.ngv, usize::MAX);
-            cand_segment(&mut units, CandKind::GEdge, k, 0, cx.nge, usize::MAX);
+            cand_segment(units, CandKind::Corner, k, 0, cx.ngv, usize::MAX);
+            cand_segment(units, CandKind::GEdge, k, 0, cx.nge, usize::MAX);
         }
         if model.flex_dim[fk] >= 2 {
             for kv in 0..cx.nfd {
@@ -2902,7 +3042,7 @@ fn cand_units(cx: &CandCtx<'_>) -> Vec<CandUnit> {
                     continue;
                 }
                 let nvk = idx(model.flex_vertnum[idx(cx.flist[kv])]);
-                cand_segment(&mut units, CandKind::Vert, k, kv, nvk, usize::MAX);
+                cand_segment(units, CandKind::Vert, k, kv, nvk, usize::MAX);
             }
         }
         for kj in 0..=k {
@@ -2916,10 +3056,9 @@ fn cand_units(cx: &CandCtx<'_>) -> Vec<CandUnit> {
                 qe = k;
             }
             let en = cx.surf[qe].edgenum;
-            cand_segment(&mut units, CandKind::Edge, qt, qe, en, usize::MAX);
+            cand_segment(units, CandKind::Edge, qt, qe, en, usize::MAX);
         }
     }
-    units
 }
 
 /// Swept broadphase candidate generation reusing per-step [`CandTopo`] (`mjc_candidatesTopo`).
@@ -2955,11 +3094,72 @@ pub fn candidates_topo(
     pt2flex: &[i32],
     topo: &mut CandTopo,
 ) -> Vec<FlexPair> {
+    let mut out = Vec::new();
+    candidates_topo_into(
+        model,
+        data,
+        x,
+        gv,
+        ge,
+        gvgeom,
+        gegeom,
+        ngv,
+        nge,
+        radii,
+        thresh,
+        thresh_geom,
+        dfrom,
+        dto,
+        ghat,
+        nfv,
+        npt,
+        fidx,
+        pjnv,
+        flist,
+        fxadr,
+        nfd,
+        pt2flex,
+        topo,
+        &mut out,
+    );
+    out
+}
+
+/// Zero-allocation swept broadphase candidate query writing pairs directly into `out`.
+#[allow(clippy::float_cmp)]
+pub(crate) fn candidates_topo_into(
+    model: &MjModel,
+    data: &mut MjData,
+    x: &[Real],
+    gv: &[Real],
+    ge: &[Real],
+    gvgeom: &[i32],
+    gegeom: &[i32],
+    ngv: usize,
+    nge: usize,
+    radii: &[Real],
+    thresh: Real,
+    thresh_geom: Real,
+    dfrom: &[Real],
+    dto: &[Real],
+    ghat: Real,
+    nfv: usize,
+    npt: usize,
+    fidx: &[i32],
+    pjnv: Option<&[i32]>,
+    flist: &[i32],
+    fxadr: &[i32],
+    nfd: usize,
+    pt2flex: &[i32],
+    topo: &mut CandTopo,
+    out: &mut Vec<FlexPair>,
+) {
+    out.clear();
     let _ = (nfv, npt, pt2flex);
     if model_disabled(model, DisableFlags::CONSTRAINT)
         || model_disabled(model, DisableFlags::CONTACT)
     {
-        return Vec::new();
+        return;
     }
 
     // 1) Per-point sweep travel (`dl`), per-flex max travel (`fsweep`), BVH staleness (`fstale`), `rmax`.
@@ -3149,174 +3349,187 @@ pub fn candidates_topo(
         }
     }
 
-    // 3) Lazily build dim-3 boundary surface tables when needed.
-    for k in 0..nfd {
-        if topo.surf[k].built {
-            continue;
+    with_slot::<ContinuousScratch, _>(data, SLOT_CONTINUOUS, |data, sc| {
+        // 3) Lazily build dim-3 boundary surface tables when needed.
+        for k in 0..nfd {
+            if topo.surf[k].built {
+                continue;
+            }
+            let mut need = topo.geom_live[k];
+            if !need {
+                for kj in 0..nfd {
+                    if topo.fok_live[k * nfd + kj] {
+                        need = true;
+                        break;
+                    }
+                }
+            }
+            if !need {
+                continue;
+            }
+            let off_k = idx(fxadr[k]);
+            let is_surf_local = topo.is_surf.as_deref().map(|s| &s[off_k..]);
+            build_dim3_surf(
+                model,
+                idx(flist[k]),
+                is_surf_local,
+                &mut topo.surf[k],
+                &mut sc.ftab,
+                &mut sc.fkey,
+                &mut sc.etab,
+                &mut sc.ekey,
+            );
+            if topo.surf[k].edgenum > topo.maxen {
+                topo.maxen = topo.surf[k].edgenum;
+            }
         }
-        let mut need = topo.geom_live[k];
-        if !need {
-            for kj in 0..nfd {
-                if topo.fok_live[k * nfd + kj] {
-                    need = true;
+
+        // 4) Per-flex dynamic-vertex bounding boxes and combined point-vs-geom bounding box.
+        let mut pglo: [Real; 3] = [0.0; 3];
+        let mut pghi: [Real; 3] = [0.0; 3];
+        let mut pgmarg: Real = 0.0;
+        let mut npg = 0_usize;
+        for k in 0..nfd {
+            let fb = &mut topo.fbox[7 * k..7 * k + 7];
+            fb[6] = -1.0;
+            if !topo.fdyn[k] {
+                continue;
+            }
+            let off_k = idx(fxadr[k]);
+            let nv_k = idx(model.flex_vertnum[idx(flist[k])]);
+            let mut flo: [Real; 3] = [0.0; 3];
+            let mut fhi: [Real; 3] = [0.0; 3];
+            let mut fmarg: Real = 0.0;
+            let mut fnpg = 0_usize;
+            for lv in 0..nv_k {
+                let v = off_k + lv;
+                if fidx[v] < 0 && pjnv.is_none_or(|p| p[v] <= 0) {
+                    continue;
+                }
+                if topo.is_surf.as_deref().is_some_and(|s| !s[v]) {
+                    continue;
+                }
+                let marg = thresh + topo.dl[v] + radii[v];
+                if fnpg == 0 || marg > fmarg {
+                    fmarg = marg;
+                }
+                for c in 0..3 {
+                    let xv = x[3 * v + c];
+                    if fnpg == 0 || xv < flo[c] {
+                        flo[c] = xv;
+                    }
+                    if fnpg == 0 || xv > fhi[c] {
+                        fhi[c] = xv;
+                    }
+                }
+                fnpg += 1;
+            }
+            if fnpg > 0 {
+                for c in 0..3 {
+                    fb[c] = (flo[c] + fhi[c]) / 2.0;
+                    fb[3 + c] = (fhi[c] - flo[c]) / 2.0;
+                    if npg == 0 || flo[c] < pglo[c] {
+                        pglo[c] = flo[c];
+                    }
+                    if npg == 0 || fhi[c] > pghi[c] {
+                        pghi[c] = fhi[c];
+                    }
+                }
+                if npg == 0 || fmarg > pgmarg {
+                    pgmarg = fmarg;
+                }
+                fb[6] = fmarg + f64_to_real(1e-9) * fmarg.abs() + f64_to_real(1e-9);
+                npg += fnpg;
+            }
+        }
+        pgmarg += f64_to_real(1e-9) * pgmarg.abs() + f64_to_real(1e-9);
+
+        let cx = CandCtx {
+            model,
+            x,
+            gv,
+            ge,
+            gvgeom,
+            gegeom,
+            ngv,
+            nge,
+            radii,
+            thresh,
+            thresh_geom,
+            dfrom,
+            dto,
+            ghat,
+            fidx,
+            pjnv,
+            flist,
+            fxadr,
+            nfd,
+            dl: &topo.dl,
+            fsweep: &topo.fsweep,
+            fstale: &topo.fstale,
+            rmax: &topo.rmax,
+            fbox: &topo.fbox,
+            geom_live: &topo.geom_live,
+            fok: &topo.fok_live,
+            ptbody: &topo.ptbody,
+            surf: &topo.surf,
+            is_surf: topo.is_surf.as_deref(),
+            vcell_lo: topo.vcell_lo.as_deref(),
+            vcell_hi: topo.vcell_hi.as_deref(),
+            pglo,
+            pghi,
+            pgmarg,
+            npg,
+        };
+
+        out.clear();
+        let mut sink = CandSink { out, full: false };
+
+        // 5) Serial candidate evaluation: point-vs-static-geom followed by BVH feature units.
+        if cx.npg > 0 {
+            let u = CandUnit {
+                kind: CandKind::GeomVert,
+                k: 0,
+                kj: 0,
+                lo: 0,
+                hi: mjsize_usize(model.ngeom),
+            };
+            cand_run(&cx, data, &u, None, &mut sink);
+        }
+
+        if any_bvh {
+            reuse_zero(&mut sc.stk, topo.maxbvh);
+            reuse_zero(&mut sc.outel, topo.maxel);
+            if need_stamp {
+                reuse_fill(&mut sc.stamp_g, topo.maxen, -1_i32);
+            } else {
+                sc.stamp_g.clear();
+            }
+            let mut scratch = CandScratch {
+                stk: &mut sc.stk,
+                outel: &mut sc.outel,
+                stamp_g: &mut sc.stamp_g,
+                qid: 0,
+            };
+            cand_units(&cx, &mut sc.units);
+            for unit in &sc.units {
+                if sink.full {
                     break;
                 }
+                cand_run(&cx, data, unit, Some(&mut scratch), &mut sink);
             }
         }
-        if !need {
-            continue;
-        }
-        let off_k = idx(fxadr[k]);
-        let is_surf_local = topo.is_surf.as_deref().map(|s| &s[off_k..]);
-        build_dim3_surf(model, idx(flist[k]), is_surf_local, &mut topo.surf[k]);
-        if topo.surf[k].edgenum > topo.maxen {
-            topo.maxen = topo.surf[k].edgenum;
-        }
-    }
 
-    // 4) Per-flex dynamic-vertex bounding boxes and combined point-vs-geom bounding box.
-    let mut pglo: [Real; 3] = [0.0; 3];
-    let mut pghi: [Real; 3] = [0.0; 3];
-    let mut pgmarg: Real = 0.0;
-    let mut npg = 0_usize;
-    for k in 0..nfd {
-        let fb = &mut topo.fbox[7 * k..7 * k + 7];
-        fb[6] = -1.0;
-        if !topo.fdyn[k] {
-            continue;
+        let full = sink.full;
+        let nout = sink.out.len();
+        if full {
+            warning(
+                data,
+                WarningType::ContactFull,
+                to_i32(nout).saturating_add(1),
+            );
         }
-        let off_k = idx(fxadr[k]);
-        let nv_k = idx(model.flex_vertnum[idx(flist[k])]);
-        let mut flo: [Real; 3] = [0.0; 3];
-        let mut fhi: [Real; 3] = [0.0; 3];
-        let mut fmarg: Real = 0.0;
-        let mut fnpg = 0_usize;
-        for lv in 0..nv_k {
-            let v = off_k + lv;
-            if fidx[v] < 0 && pjnv.is_none_or(|p| p[v] <= 0) {
-                continue;
-            }
-            if topo.is_surf.as_deref().is_some_and(|s| !s[v]) {
-                continue;
-            }
-            let marg = thresh + topo.dl[v] + radii[v];
-            if fnpg == 0 || marg > fmarg {
-                fmarg = marg;
-            }
-            for c in 0..3 {
-                let xv = x[3 * v + c];
-                if fnpg == 0 || xv < flo[c] {
-                    flo[c] = xv;
-                }
-                if fnpg == 0 || xv > fhi[c] {
-                    fhi[c] = xv;
-                }
-            }
-            fnpg += 1;
-        }
-        if fnpg > 0 {
-            for c in 0..3 {
-                fb[c] = (flo[c] + fhi[c]) / 2.0;
-                fb[3 + c] = (fhi[c] - flo[c]) / 2.0;
-                if npg == 0 || flo[c] < pglo[c] {
-                    pglo[c] = flo[c];
-                }
-                if npg == 0 || fhi[c] > pghi[c] {
-                    pghi[c] = fhi[c];
-                }
-            }
-            if npg == 0 || fmarg > pgmarg {
-                pgmarg = fmarg;
-            }
-            fb[6] = fmarg + f64_to_real(1e-9) * fmarg.abs() + f64_to_real(1e-9);
-            npg += fnpg;
-        }
-    }
-    pgmarg += f64_to_real(1e-9) * pgmarg.abs() + f64_to_real(1e-9);
-
-    let cx = CandCtx {
-        model,
-        x,
-        gv,
-        ge,
-        gvgeom,
-        gegeom,
-        ngv,
-        nge,
-        radii,
-        thresh,
-        thresh_geom,
-        dfrom,
-        dto,
-        ghat,
-        fidx,
-        pjnv,
-        flist,
-        fxadr,
-        nfd,
-        dl: &topo.dl,
-        fsweep: &topo.fsweep,
-        fstale: &topo.fstale,
-        rmax: &topo.rmax,
-        fbox: &topo.fbox,
-        geom_live: &topo.geom_live,
-        fok: &topo.fok_live,
-        ptbody: &topo.ptbody,
-        surf: &topo.surf,
-        is_surf: topo.is_surf.as_deref(),
-        vcell_lo: topo.vcell_lo.as_deref(),
-        vcell_hi: topo.vcell_hi.as_deref(),
-        pglo,
-        pghi,
-        pgmarg,
-        npg,
-    };
-
-    let mut sink = CandSink {
-        out: Vec::new(),
-        full: false,
-    };
-
-    // 5) Serial candidate evaluation: point-vs-static-geom followed by BVH feature units.
-    if cx.npg > 0 {
-        let u = CandUnit {
-            kind: CandKind::GeomVert,
-            k: 0,
-            kj: 0,
-            lo: 0,
-            hi: mjsize_usize(model.ngeom),
-        };
-        cand_run(&cx, data, &u, None, &mut sink);
-    }
-
-    if any_bvh {
-        let mut scratch = CandScratch {
-            stk: vec![0_i32; topo.maxbvh],
-            outel: vec![0_i32; topo.maxel],
-            stamp_g: if need_stamp {
-                vec![-1_i32; topo.maxen]
-            } else {
-                Vec::new()
-            },
-            qid: 0,
-        };
-        let units = cand_units(&cx);
-        for unit in &units {
-            if sink.full {
-                break;
-            }
-            cand_run(&cx, data, unit, Some(&mut scratch), &mut sink);
-        }
-    }
-
-    if sink.full {
-        warning(
-            data,
-            WarningType::ContactFull,
-            to_i32(sink.out.len()).saturating_add(1),
-        );
-    }
-    sink.out
+    });
 }
 
 /// Standalone swept broadphase candidate query allocating a temporary [`CandTopo`]

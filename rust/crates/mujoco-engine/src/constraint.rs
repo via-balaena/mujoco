@@ -50,6 +50,7 @@ use crate::math::{
     transpose, zero,
 };
 use crate::passive::def_gradient;
+use crate::scratch::{SLOT_CONSTRAINT, reuse_zero, with_slot};
 use crate::sleep::{dof_sleep_state, joint_sleep_state, sleep_state_or_awake, tendon_sleep_state};
 use crate::solve::solve_m2_impl;
 use crate::solver::{sqr_mat_td_sparse_numeric, sqr_mat_td_sparse_symbolic};
@@ -389,6 +390,64 @@ fn arena_alloc_efc(model: &MjModel, data: &mut MjData) -> bool {
     true
 }
 
+// ------------------------------ Reusable Scratch Buffers ------------------------------
+
+/// Reusable chain-merging scratch buffers for `jac_sum_count` and `contact_jacobian_bodies`.
+#[derive(Default)]
+struct ChainMergeScratch {
+    fallback: Vec<i32>,
+    body_dofs: Vec<i32>,
+    merged: Vec<i32>,
+}
+
+/// Reusable stack scratch buffers for flex/multi-body contacts (`mjContactScratch`).
+#[derive(Default)]
+struct ContactScratch {
+    jac: Vec<Real>,
+    jacdifp: Vec<Real>,
+    jacdifr: Vec<Real>,
+    chain: Vec<i32>,
+}
+
+/// Reusable per-`MjData` scratch buffers for constraint assembly, projection, regularization,
+/// and `Jdot * v` (`SLOT_CONSTRAINT`).
+#[derive(Default)]
+struct ConstraintScratch {
+    chain: Vec<i32>,
+    chain2: Vec<i32>,
+    jac0: Vec<Real>,
+    jac1: Vec<Real>,
+    jacdif: Vec<Real>,
+    jacdot1: Vec<Real>,
+    jacdot2: Vec<Real>,
+    jacrdot1: Vec<Real>,
+    jacrdot2: Vec<Real>,
+    flex_xpos_e: Vec<Real>,
+    flex_refpos_e: Vec<Real>,
+    flex_elem_chain: Vec<i32>,
+    flex_node_jac: Vec<Real>,
+    flex_dsdx: Vec<Real>,
+    flex_strain_jac: Vec<Real>,
+    flex_dense_jac: Vec<Real>,
+    flex_displ_e: Vec<Real>,
+    flex_dof_used: Vec<bool>,
+    flex_temp_chain: Vec<i32>,
+    flex_blk_jac: Vec<Real>,
+    con_diag: Vec<Real>,
+    contact: ContactScratch,
+    chain_merge: ChainMergeScratch,
+    dm: Vec<Real>,
+    dms: Vec<Real>,
+    marker: Vec<i32>,
+    sqrt_inv_d: Vec<Real>,
+    yt_rownnz: Vec<i32>,
+    yt_rowadr: Vec<i32>,
+    yt_colind: Vec<i32>,
+    yt_rowsuper: Vec<i32>,
+    yt: Vec<Real>,
+    diagind: Vec<i32>,
+}
+
 // ------------------------------ Flex strain cell, equality & row helpers ------------------------------
 
 /// Populate flex-local 3D cell node indices `gindices[..npe]` (`mju_flexGatherCellState` index loop).
@@ -452,7 +511,9 @@ fn flex_strain_cell<'a>(
     (npe, neig, k_elem)
 }
 
-/// Build per-cell combined sparse `DoF` chain and `3 * npc x cell_nnz` node Jacobians (`cellNodeJac`).
+/// Build per-cell combined sparse `DoF` chain (`scratch.flex_elem_chain`) and `3 * npc x cell_nnz`
+/// node Jacobians (`scratch.flex_node_jac`), reading node positions from `scratch.flex_xpos_e`
+/// (`cellNodeJac`).
 fn cell_node_jac(
     model: &MjModel,
     data: &mut MjData,
@@ -460,26 +521,29 @@ fn cell_node_jac(
     npc: usize,
     gindices: &[i32],
     nv: usize,
-    xpos_c: &[Real],
-    cell_chain: &mut [i32],
-) -> (usize, Vec<Real>) {
+    scratch: &mut ConstraintScratch,
+) -> usize {
     let nstart = idx(model.flex_nodeadr[flex_id]);
     let bodyid = &model.flex_nodebodyid[nstart..];
 
     record_stack_alloc::<i32>(data, nv);
     record_stack_alloc::<i32>(data, nv);
-    let mut dof_used = vec![false; nv];
-    let mut temp_chain = vec![0_i32; nv];
+    reuse_zero(&mut scratch.flex_dof_used, nv);
+    reuse_zero(&mut scratch.flex_temp_chain, nv);
     for n in 0..npc {
-        let temp_nnz = body_chain(model, idx(bodyid[idx(gindices[n])]), &mut temp_chain);
-        for &d_idx in &temp_chain[..temp_nnz] {
-            dof_used[idx(d_idx)] = true;
+        let temp_nnz = body_chain(
+            model,
+            idx(bodyid[idx(gindices[n])]),
+            &mut scratch.flex_temp_chain,
+        );
+        for &d_idx in &scratch.flex_temp_chain[..temp_nnz] {
+            scratch.flex_dof_used[idx(d_idx)] = true;
         }
     }
     let mut cell_nnz = 0_usize;
-    for (q, &used) in dof_used.iter().enumerate() {
+    for (q, &used) in scratch.flex_dof_used.iter().enumerate() {
         if used {
-            cell_chain[cell_nnz] = to_i32(q);
+            scratch.flex_elem_chain[cell_nnz] = to_i32(q);
             cell_nnz += 1;
         }
     }
@@ -487,32 +551,33 @@ fn cell_node_jac(
     record_stack_alloc::<Real>(data, 3 * npc * cell_nnz);
     record_stack_alloc::<i32>(data, nv);
     record_stack_alloc::<Real>(data, 3 * nv);
-    let mut node_jac = vec![0.0 as Real; 3 * npc * cell_nnz];
-    let mut chain_col = vec![0_i32; nv];
-    let mut blk_jac = vec![0.0 as Real; 3 * nv];
+    reuse_zero(&mut scratch.flex_node_jac, 3 * npc * cell_nnz);
+    reuse_zero(&mut scratch.flex_temp_chain, nv);
+    reuse_zero(&mut scratch.flex_blk_jac, 3 * nv);
 
     for n in 0..npc {
         let body = idx(bodyid[idx(gindices[n])]);
-        let chain_n = body_chain(model, body, &mut chain_col);
-        zero(&mut blk_jac[..3 * chain_n]);
-        let pt = slice3(xpos_c, 3 * n);
+        let chain_n = body_chain(model, body, &mut scratch.flex_temp_chain);
+        zero(&mut scratch.flex_blk_jac[..3 * chain_n]);
+        let pt = slice3(&scratch.flex_xpos_e, 3 * n);
         jac_sparse(
             model,
             data,
-            Some(&mut blk_jac),
+            Some(&mut scratch.flex_blk_jac),
             None,
             &pt,
             body,
             chain_n,
-            &chain_col,
+            &scratch.flex_temp_chain,
             false,
         );
         for r in 0..3 {
             for k in 0..chain_n {
-                let target = chain_col[k];
+                let target = scratch.flex_temp_chain[k];
                 for cc in 0..cell_nnz {
-                    if cell_chain[cc] == target {
-                        node_jac[(3 * n + r) * cell_nnz + cc] = blk_jac[r * chain_n + k];
+                    if scratch.flex_elem_chain[cc] == target {
+                        scratch.flex_node_jac[(3 * n + r) * cell_nnz + cc] =
+                            scratch.flex_blk_jac[r * chain_n + k];
                         break;
                     }
                 }
@@ -520,7 +585,7 @@ fn cell_node_jac(
         }
     }
 
-    (cell_nnz, node_jac)
+    cell_nnz
 }
 
 /// Contract world-frame `dSdx` (`3 * npc`) with `cell_node_jac` (`3 * npc x cell_nnz`) (`cellStrainJac`).
@@ -706,197 +771,214 @@ pub fn jdotv(model: &MjModel, data: &mut MjData, result: &mut [Real]) {
         return;
     }
 
-    let sparse = is_sparse(model);
-    let mark = data.arena.mark_stack();
-    let mut chain = if sparse {
-        record_stack_alloc::<i32>(data, nv);
-        vec![0_i32; nv]
-    } else {
-        Vec::new()
-    };
+    with_slot::<ConstraintScratch, _>(data, SLOT_CONSTRAINT, |data, scratch| {
+        let sparse = is_sparse(model);
+        let mark = data.arena.mark_stack();
+        if sparse {
+            record_stack_alloc::<i32>(data, nv);
+            reuse_zero(&mut scratch.chain, nv);
+        }
 
-    let mut jacdot1: Vec<Real> = Vec::new();
-    let mut jacdot2: Vec<Real> = Vec::new();
-    let mut jacrdot1: Vec<Real> = Vec::new();
-    let mut jacrdot2: Vec<Real> = Vec::new();
+        let mut has_jacdot = false;
+        let mut has_jacrdot = false;
 
-    let mut row = 0_usize;
-    while row < ne {
-        let eq_id_i32 = data.efc_id[row];
-        let eq_id = idx(eq_id_i32);
-        let eq_type = model.eq_type[eq_id];
+        let mut row = 0_usize;
+        while row < ne {
+            let eq_id_i32 = data.efc_id[row];
+            let eq_id = idx(eq_id_i32);
+            let eq_type = model.eq_type[eq_id];
 
-        if eq_type == (EqualityType::Connect as i32) || eq_type == (EqualityType::Weld as i32) {
-            let is_weld = eq_type == (EqualityType::Weld as i32);
-            if jacdot1.is_empty() {
-                record_stack_alloc::<Real>(data, 3 * nv);
-                record_stack_alloc::<Real>(data, 3 * nv);
-                jacdot1.resize(3 * nv, 0.0);
-                jacdot2.resize(3 * nv, 0.0);
-            }
-            if is_weld && jacrdot1.is_empty() {
-                record_stack_alloc::<Real>(data, 3 * nv);
-                record_stack_alloc::<Real>(data, 3 * nv);
-                jacrdot1.resize(3 * nv, 0.0);
-                jacrdot2.resize(3 * nv, 0.0);
-            }
+            if eq_type == (EqualityType::Connect as i32) || eq_type == (EqualityType::Weld as i32) {
+                let is_weld = eq_type == (EqualityType::Weld as i32);
+                if !has_jacdot {
+                    record_stack_alloc::<Real>(data, 3 * nv);
+                    record_stack_alloc::<Real>(data, 3 * nv);
+                    reuse_zero(&mut scratch.jacdot1, 3 * nv);
+                    reuse_zero(&mut scratch.jacdot2, 3 * nv);
+                    has_jacdot = true;
+                }
+                if is_weld && !has_jacrdot {
+                    record_stack_alloc::<Real>(data, 3 * nv);
+                    record_stack_alloc::<Real>(data, 3 * nv);
+                    reuse_zero(&mut scratch.jacrdot1, 3 * nv);
+                    reuse_zero(&mut scratch.jacrdot2, 3 * nv);
+                    has_jacrdot = true;
+                }
 
-            let obj1 = idx(model.eq_obj1id[eq_id]);
-            let obj2 = idx(model.eq_obj2id[eq_id]);
-            let (pos1, pos2, body1, body2) = equality_anchors(model, data, eq_id);
+                let obj1 = idx(model.eq_obj1id[eq_id]);
+                let obj2 = idx(model.eq_obj2id[eq_id]);
+                let (pos1, pos2, body1, body2) = equality_anchors(model, data, eq_id);
 
-            let mut jdv1 = [0.0 as Real; 3];
-            let mut jdv2 = [0.0 as Real; 3];
-            let mut jrdv1 = [0.0 as Real; 3];
-            let mut jrdv2 = [0.0 as Real; 3];
+                let mut jdv1 = [0.0 as Real; 3];
+                let mut jdv2 = [0.0 as Real; 3];
+                let mut jrdv1 = [0.0 as Real; 3];
+                let mut jrdv2 = [0.0 as Real; 3];
 
-            if sparse {
-                let nv_chain = merge_chain(model, Some(&mut chain), body1, body2, false);
-                if nv_chain > 0 {
-                    jac_dot_sparse(
+                if sparse {
+                    let nv_chain =
+                        merge_chain(model, Some(&mut scratch.chain), body1, body2, false);
+                    if nv_chain > 0 {
+                        jac_dot_sparse(
+                            model,
+                            data,
+                            Some(&mut scratch.jacdot1),
+                            if is_weld {
+                                Some(&mut scratch.jacrdot1)
+                            } else {
+                                None
+                            },
+                            &pos1,
+                            body1,
+                            nv_chain,
+                            &scratch.chain,
+                            false,
+                        );
+                        jac_dot_sparse(
+                            model,
+                            data,
+                            Some(&mut scratch.jacdot2),
+                            if is_weld {
+                                Some(&mut scratch.jacrdot2)
+                            } else {
+                                None
+                            },
+                            &pos2,
+                            body2,
+                            nv_chain,
+                            &scratch.chain,
+                            false,
+                        );
+
+                        jdv1 = dot_sparse_x3(
+                            &scratch.jacdot1[..nv_chain],
+                            &scratch.jacdot1[nv_chain..2 * nv_chain],
+                            &scratch.jacdot1[2 * nv_chain..3 * nv_chain],
+                            &data.qvel,
+                            nv_chain,
+                            &scratch.chain,
+                        );
+                        jdv2 = dot_sparse_x3(
+                            &scratch.jacdot2[..nv_chain],
+                            &scratch.jacdot2[nv_chain..2 * nv_chain],
+                            &scratch.jacdot2[2 * nv_chain..3 * nv_chain],
+                            &data.qvel,
+                            nv_chain,
+                            &scratch.chain,
+                        );
+                        if is_weld {
+                            jrdv1 = dot_sparse_x3(
+                                &scratch.jacrdot1[..nv_chain],
+                                &scratch.jacrdot1[nv_chain..2 * nv_chain],
+                                &scratch.jacrdot1[2 * nv_chain..3 * nv_chain],
+                                &data.qvel,
+                                nv_chain,
+                                &scratch.chain,
+                            );
+                            jrdv2 = dot_sparse_x3(
+                                &scratch.jacrdot2[..nv_chain],
+                                &scratch.jacrdot2[nv_chain..2 * nv_chain],
+                                &scratch.jacrdot2[2 * nv_chain..3 * nv_chain],
+                                &data.qvel,
+                                nv_chain,
+                                &scratch.chain,
+                            );
+                        }
+                    }
+                } else {
+                    jac_dot(
                         model,
                         data,
-                        Some(&mut jacdot1),
-                        if is_weld { Some(&mut jacrdot1) } else { None },
+                        Some(&mut scratch.jacdot1),
+                        if is_weld {
+                            Some(&mut scratch.jacrdot1)
+                        } else {
+                            None
+                        },
                         &pos1,
                         body1,
-                        nv_chain,
-                        &chain,
-                        false,
                     );
-                    jac_dot_sparse(
+                    jac_dot(
                         model,
                         data,
-                        Some(&mut jacdot2),
-                        if is_weld { Some(&mut jacrdot2) } else { None },
+                        Some(&mut scratch.jacdot2),
+                        if is_weld {
+                            Some(&mut scratch.jacrdot2)
+                        } else {
+                            None
+                        },
                         &pos2,
                         body2,
-                        nv_chain,
-                        &chain,
-                        false,
                     );
 
-                    jdv1 = dot_sparse_x3(
-                        &jacdot1[..nv_chain],
-                        &jacdot1[nv_chain..2 * nv_chain],
-                        &jacdot1[2 * nv_chain..3 * nv_chain],
-                        &data.qvel,
-                        nv_chain,
-                        &chain,
-                    );
-                    jdv2 = dot_sparse_x3(
-                        &jacdot2[..nv_chain],
-                        &jacdot2[nv_chain..2 * nv_chain],
-                        &jacdot2[2 * nv_chain..3 * nv_chain],
-                        &data.qvel,
-                        nv_chain,
-                        &chain,
-                    );
+                    mul_mat_vec(&mut jdv1, &scratch.jacdot1, &data.qvel, 3, nv);
+                    mul_mat_vec(&mut jdv2, &scratch.jacdot2, &data.qvel, 3, nv);
                     if is_weld {
-                        jrdv1 = dot_sparse_x3(
-                            &jacrdot1[..nv_chain],
-                            &jacrdot1[nv_chain..2 * nv_chain],
-                            &jacrdot1[2 * nv_chain..3 * nv_chain],
-                            &data.qvel,
-                            nv_chain,
-                            &chain,
-                        );
-                        jrdv2 = dot_sparse_x3(
-                            &jacrdot2[..nv_chain],
-                            &jacrdot2[nv_chain..2 * nv_chain],
-                            &jacrdot2[2 * nv_chain..3 * nv_chain],
-                            &data.qvel,
-                            nv_chain,
-                            &chain,
-                        );
+                        mul_mat_vec(&mut jrdv1, &scratch.jacrdot1, &data.qvel, 3, nv);
+                        mul_mat_vec(&mut jrdv2, &scratch.jacrdot2, &data.qvel, 3, nv);
                     }
                 }
-            } else {
-                jac_dot(
-                    model,
-                    data,
-                    Some(&mut jacdot1),
-                    if is_weld { Some(&mut jacrdot1) } else { None },
-                    &pos1,
-                    body1,
-                );
-                jac_dot(
-                    model,
-                    data,
-                    Some(&mut jacdot2),
-                    if is_weld { Some(&mut jacrdot2) } else { None },
-                    &pos2,
-                    body2,
-                );
 
-                mul_mat_vec(&mut jdv1, &jacdot1, &data.qvel, 3, nv);
-                mul_mat_vec(&mut jdv2, &jacdot2, &data.qvel, 3, nv);
+                result[row] -= jdv1[0] - jdv2[0];
+                result[row + 1] -= jdv1[1] - jdv2[1];
+                result[row + 2] -= jdv1[2] - jdv2[2];
+                row += 3;
+
                 if is_weld {
-                    mul_mat_vec(&mut jrdv1, &jacrdot1, &data.qvel, 3, nv);
-                    mul_mat_vec(&mut jrdv2, &jacrdot2, &data.qvel, 3, nv);
+                    let eq_data = &model.eq_data[MJ_NEQDATA * eq_id..MJ_NEQDATA * (eq_id + 1)];
+                    let torquescale = eq_data[10];
+                    let is_body = model.eq_objtype[eq_id] == (ObjType::Body as i32);
+
+                    let xq0 = slice4(&data.xquat, 4 * body1);
+                    let xq1 = slice4(&data.xquat, 4 * body2);
+                    let relpose = slice4(eq_data, 6);
+
+                    let (q0, q1, q0r) = if is_body {
+                        (xq0, xq1, mul_quat(&xq0, &relpose))
+                    } else {
+                        let qs0 = mul_quat(&xq0, &slice4(&model.site_quat, 4 * obj1));
+                        let qs1 = mul_quat(&xq1, &slice4(&model.site_quat, 4 * obj2));
+                        (qs0, qs1, qs0)
+                    };
+                    let negq1 = neg_quat(&q1);
+
+                    let omega1 = slice3(&data.cvel, 6 * body1);
+                    let omega2 = slice3(&data.cvel, 6 * body2);
+                    let domega = sub3(&omega1, &omega2);
+
+                    let qdot0 = deriv_quat(&q0, &omega1);
+                    let qdot0r = if is_body {
+                        mul_quat(&qdot0, &relpose)
+                    } else {
+                        qdot0
+                    };
+                    let qdot1 = deriv_quat(&q1, &omega2);
+                    let negqdot1 = neg_quat(&qdot1);
+
+                    let djrdv = sub3(&jrdv1, &jrdv2);
+
+                    let t1a = mul_quat_axis(&negqdot1, &domega);
+                    let t1 = mul_quat(&t1a, &q0r);
+
+                    let t2a = mul_quat_axis(&negq1, &djrdv);
+                    let t2 = mul_quat(&t2a, &q0r);
+
+                    let t3a = mul_quat_axis(&negq1, &domega);
+                    let t3 = mul_quat(&t3a, &qdot0r);
+
+                    result[row] -= (t1[1] + t2[1] + t3[1]) * torquescale / 2.0;
+                    result[row + 1] -= (t1[2] + t2[2] + t3[2]) * torquescale / 2.0;
+                    result[row + 2] -= (t1[3] + t2[3] + t3[3]) * torquescale / 2.0;
+                    row += 3;
+                }
+            } else {
+                while row < ne && data.efc_id[row] == eq_id_i32 {
+                    row += 1;
                 }
             }
-
-            result[row] -= jdv1[0] - jdv2[0];
-            result[row + 1] -= jdv1[1] - jdv2[1];
-            result[row + 2] -= jdv1[2] - jdv2[2];
-            row += 3;
-
-            if is_weld {
-                let eq_data = &model.eq_data[MJ_NEQDATA * eq_id..MJ_NEQDATA * (eq_id + 1)];
-                let torquescale = eq_data[10];
-                let is_body = model.eq_objtype[eq_id] == (ObjType::Body as i32);
-
-                let xq0 = slice4(&data.xquat, 4 * body1);
-                let xq1 = slice4(&data.xquat, 4 * body2);
-                let relpose = slice4(eq_data, 6);
-
-                let (q0, q1, q0r) = if is_body {
-                    (xq0, xq1, mul_quat(&xq0, &relpose))
-                } else {
-                    let qs0 = mul_quat(&xq0, &slice4(&model.site_quat, 4 * obj1));
-                    let qs1 = mul_quat(&xq1, &slice4(&model.site_quat, 4 * obj2));
-                    (qs0, qs1, qs0)
-                };
-                let negq1 = neg_quat(&q1);
-
-                let omega1 = slice3(&data.cvel, 6 * body1);
-                let omega2 = slice3(&data.cvel, 6 * body2);
-                let domega = sub3(&omega1, &omega2);
-
-                let qdot0 = deriv_quat(&q0, &omega1);
-                let qdot0r = if is_body {
-                    mul_quat(&qdot0, &relpose)
-                } else {
-                    qdot0
-                };
-                let qdot1 = deriv_quat(&q1, &omega2);
-                let negqdot1 = neg_quat(&qdot1);
-
-                let djrdv = sub3(&jrdv1, &jrdv2);
-
-                let t1a = mul_quat_axis(&negqdot1, &domega);
-                let t1 = mul_quat(&t1a, &q0r);
-
-                let t2a = mul_quat_axis(&negq1, &djrdv);
-                let t2 = mul_quat(&t2a, &q0r);
-
-                let t3a = mul_quat_axis(&negq1, &domega);
-                let t3 = mul_quat(&t3a, &qdot0r);
-
-                result[row] -= (t1[1] + t2[1] + t3[1]) * torquescale / 2.0;
-                result[row + 1] -= (t1[2] + t2[2] + t3[2]) * torquescale / 2.0;
-                result[row + 2] -= (t1[3] + t2[3] + t3[3]) * torquescale / 2.0;
-                row += 3;
-            }
-        } else {
-            while row < ne && data.efc_id[row] == eq_id_i32 {
-                row += 1;
-            }
         }
-    }
 
-    let _ = data.arena.free_stack(mark);
+        let _ = data.arena.free_stack(mark);
+    });
 }
 
 // ------------------------------ Constraint Instantiation by Type ------------------------------
@@ -916,7 +998,7 @@ fn add_constraint_count(model: &MjModel, size: usize, nv_chain: usize) -> usize 
 
 /// Instantiate active equality constraints (`mj_instantiateEquality`).
 #[allow(clippy::float_cmp)]
-fn instantiate_equality(model: &MjModel, data: &mut MjData) {
+fn instantiate_equality(model: &MjModel, data: &mut MjData, scratch: &mut ConstraintScratch) {
     let sparse = is_sparse(model);
     let nv = mjsize_usize(model.nv);
     let neq = mjsize_usize(model.neq);
@@ -937,11 +1019,13 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
         record_stack_alloc::<i32>(data, nv);
     }
 
-    let mut jac0 = vec![0.0 as Real; 6 * nv];
-    let mut jac1 = vec![0.0 as Real; 6 * nv];
-    let mut jacdif = vec![0.0 as Real; 6 * nv];
-    let mut chain = if sparse { vec![0_i32; nv] } else { Vec::new() };
-    let mut chain2 = if sparse { vec![0_i32; nv] } else { Vec::new() };
+    reuse_zero(&mut scratch.jac0, 6 * nv);
+    reuse_zero(&mut scratch.jac1, 6 * nv);
+    reuse_zero(&mut scratch.jacdif, 6 * nv);
+    if sparse {
+        reuse_zero(&mut scratch.chain, nv);
+        reuse_zero(&mut scratch.chain2, nv);
+    }
 
     for i in 0..neq {
         if !data.eq_active[i] {
@@ -970,7 +1054,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                 cpos[2] = diff[2];
 
                 let chain_opt = if sparse {
-                    Some(chain.as_mut_slice())
+                    Some(scratch.chain.as_mut_slice())
                 } else {
                     None
                 };
@@ -982,16 +1066,19 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     body0,
                     &pos1,
                     &pos0,
-                    Some(&mut jac1),
-                    Some(&mut jac0),
-                    Some(&mut jacdif),
+                    Some(&mut scratch.jac1),
+                    Some(&mut scratch.jac0),
+                    Some(&mut scratch.jacdif),
                     None,
                     None,
                     None,
                     sparse,
                     false,
                 );
-                copy(&mut jac0[..3 * nv_chain], &jacdif[..3 * nv_chain]);
+                copy(
+                    &mut scratch.jac0[..3 * nv_chain],
+                    &scratch.jacdif[..3 * nv_chain],
+                );
                 size = 3;
             }
             Ok(EqualityType::Weld) => {
@@ -1003,13 +1090,13 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
 
                 let torquescale = eq_data[10];
                 let chain_opt = if sparse {
-                    Some(chain.as_mut_slice())
+                    Some(scratch.chain.as_mut_slice())
                 } else {
                     None
                 };
-                let (j0p, j0r) = jac0.split_at_mut(3 * nv);
-                let (j1p, j1r) = jac1.split_at_mut(3 * nv);
-                let (jdp, jdr) = jacdif.split_at_mut(3 * nv);
+                let (j0p, j0r) = scratch.jac0.split_at_mut(3 * nv);
+                let (j1p, j1r) = scratch.jac1.split_at_mut(3 * nv);
+                let (jdp, jdr) = scratch.jacdif.split_at_mut(3 * nv);
                 nv_chain = jac_dif_pair(
                     model,
                     data,
@@ -1027,10 +1114,13 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     sparse,
                     false,
                 );
-                copy(&mut jac0[..3 * nv_chain], &jacdif[..3 * nv_chain]);
                 copy(
-                    &mut jac0[3 * nv_chain..6 * nv_chain],
-                    &jacdif[3 * nv..3 * nv + 3 * nv_chain],
+                    &mut scratch.jac0[..3 * nv_chain],
+                    &scratch.jacdif[..3 * nv_chain],
+                );
+                copy(
+                    &mut scratch.jac0[3 * nv_chain..6 * nv_chain],
+                    &scratch.jacdif[3 * nv..3 * nv + 3 * nv_chain],
                 );
 
                 let (quat, quat1) = if model.eq_objtype[i] == (ObjType::Body as i32) {
@@ -1052,17 +1142,17 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
 
                 for j in 0..nv_chain {
                     let axis = [
-                        jac0[3 * nv_chain + j],
-                        jac0[4 * nv_chain + j],
-                        jac0[5 * nv_chain + j],
+                        scratch.jac0[3 * nv_chain + j],
+                        scratch.jac0[4 * nv_chain + j],
+                        scratch.jac0[5 * nv_chain + j],
                     ];
                     let q2 = mul_quat_axis(&quat1, &axis);
                     let q3 = mul_quat(&q2, &quat);
-                    jac0[3 * nv_chain + j] = q3[1] / 2.0;
-                    jac0[4 * nv_chain + j] = q3[2] / 2.0;
-                    jac0[5 * nv_chain + j] = q3[3] / 2.0;
+                    scratch.jac0[3 * nv_chain + j] = q3[1] / 2.0;
+                    scratch.jac0[4 * nv_chain + j] = q3[2] / 2.0;
+                    scratch.jac0[5 * nv_chain + j] = q3[3] / 2.0;
                 }
-                scl_in_place(&mut jac0[3 * nv_chain..6 * nv_chain], torquescale);
+                scl_in_place(&mut scratch.jac0[3 * nv_chain..6 * nv_chain], torquescale);
                 size = 6;
             }
             Ok(EqualityType::Joint | EqualityType::Tendon) => {
@@ -1074,13 +1164,21 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
 
                 for j in 0..nobj {
                     let obj = idx(ids[j]);
-                    let jac_j = if j == 0 { &mut jac0 } else { &mut jac1 };
+                    let jac_j = if j == 0 {
+                        &mut scratch.jac0
+                    } else {
+                        &mut scratch.jac1
+                    };
                     let nv_j = if j == 0 {
                         &mut nv_chain
                     } else {
                         &mut nv_chain2
                     };
-                    let ch_j = if j == 0 { &mut chain } else { &mut chain2 };
+                    let ch_j = if j == 0 {
+                        &mut scratch.chain
+                    } else {
+                        &mut scratch.chain2
+                    };
 
                     if is_joint {
                         let qadr = idx(model.jnt_qposadr[obj]);
@@ -1155,10 +1253,17 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     cpos[0] = pos[0] - rref[0] - eq_data[0] - poly;
                     if sparse {
                         nv_chain = combine_sparse(
-                            &mut jac0, &jac1, 1.0, -deriv, nv_chain, nv_chain2, &mut chain, &chain2,
+                            &mut scratch.jac0,
+                            &scratch.jac1,
+                            1.0,
+                            -deriv,
+                            nv_chain,
+                            nv_chain2,
+                            &mut scratch.chain,
+                            &scratch.chain2,
                         );
                     } else {
-                        add_to_scl(&mut jac0[..nv], &jac1[..nv], -deriv);
+                        add_to_scl(&mut scratch.jac0[..nv], &scratch.jac1[..nv], -deriv);
                     }
                 } else {
                     cpos[0] = pos[0] - rref[0] - eq_data[0];
@@ -1187,25 +1292,26 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
 
                 record_stack_alloc::<Real>(data, 3 * npe);
                 record_stack_alloc::<Real>(data, 3 * npe);
-                let mut xpos_e = vec![0.0 as Real; 3 * npe];
-                let mut refpos_e = vec![0.0 as Real; 3 * npe];
+                reuse_zero(&mut scratch.flex_xpos_e, 3 * npe);
+                reuse_zero(&mut scratch.flex_refpos_e, 3 * npe);
                 for n in 0..npe {
                     let gn = idx(gindices[n]);
                     let xp = flex_node_pos(model, data, f, gn + nstart);
-                    xpos_e[3 * n] = xp[0];
-                    xpos_e[3 * n + 1] = xp[1];
-                    xpos_e[3 * n + 2] = xp[2];
+                    scratch.flex_xpos_e[3 * n] = xp[0];
+                    scratch.flex_xpos_e[3 * n + 1] = xp[1];
+                    scratch.flex_xpos_e[3 * n + 2] = xp[2];
                     let r0 = slice3(&model.flex_node0, 3 * (gn + nstart));
-                    refpos_e[3 * n] = r0[0];
-                    refpos_e[3 * n + 1] = r0[1];
-                    refpos_e[3 * n + 2] = r0[2];
+                    scratch.flex_refpos_e[3 * n] = r0[0];
+                    scratch.flex_refpos_e[3 * n + 1] = r0[1];
+                    scratch.flex_refpos_e[3 * n + 2] = r0[2];
                 }
 
                 let center = [0.5 as Real, 0.5, 0.5];
                 let mut mat = [0.0 as Real; 9];
-                def_gradient(&mut mat, &center, &xpos_e, order);
+                def_gradient(&mut mat, &center, &scratch.flex_xpos_e, order);
                 for col in 0..3 {
-                    let dc = refpos_e[3 * (npe - 1) + col] - refpos_e[col];
+                    let dc =
+                        scratch.flex_refpos_e[3 * (npe - 1) + col] - scratch.flex_refpos_e[col];
                     if dc > MJ_MINVAL {
                         let inv = 1.0 / dc;
                         mat[col] *= inv;
@@ -1252,62 +1358,47 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     }
                 }
 
-                let elem_nnz: usize;
-                let mut elem_chain: Vec<i32>;
-                let mut elem_node_jac = Vec::new();
-                let mut dsdx = Vec::new();
-                if all_simple {
-                    elem_nnz = 3 * npe;
-                    record_stack_alloc::<i32>(data, elem_nnz);
-                    elem_chain = vec![0_i32; elem_nnz];
+                let elem_nnz = if all_simple {
+                    let nnz = 3 * npe;
+                    record_stack_alloc::<i32>(data, nnz);
+                    reuse_zero(&mut scratch.flex_elem_chain, nnz);
                     for k in 0..npe {
                         let n = order_idx[k];
                         let da = node_da[n];
                         node_slot[n] = 3 * k;
-                        elem_chain[3 * k] = da;
-                        elem_chain[3 * k + 1] = da + 1;
-                        elem_chain[3 * k + 2] = da + 2;
+                        scratch.flex_elem_chain[3 * k] = da;
+                        scratch.flex_elem_chain[3 * k + 1] = da + 1;
+                        scratch.flex_elem_chain[3 * k + 2] = da + 2;
                         if all_eye && !cdof_slide_is_eye(&data.cdof, idx(da)) {
                             all_eye = false;
                         }
                     }
+                    nnz
                 } else {
                     record_stack_alloc::<i32>(data, nv);
-                    elem_chain = vec![0_i32; nv];
-                    let (nnz_c, nj_mat) = cell_node_jac(
-                        model,
-                        data,
-                        f,
-                        npe,
-                        &gindices[..npe],
-                        nv,
-                        &xpos_e,
-                        &mut elem_chain,
-                    );
-                    elem_node_jac = nj_mat;
-                    elem_nnz = nnz_c;
+                    reuse_zero(&mut scratch.flex_elem_chain, nv);
+                    let nnz_c = cell_node_jac(model, data, f, npe, &gindices[..npe], nv, scratch);
                     record_stack_alloc::<Real>(data, 3 * npe);
-                    dsdx = vec![0.0 as Real; 3 * npe];
-                }
+                    reuse_zero(&mut scratch.flex_dsdx, 3 * npe);
+                    nnz_c
+                };
 
                 record_stack_alloc::<Real>(data, elem_nnz);
-                let mut strain_jac = vec![0.0 as Real; elem_nnz];
+                reuse_zero(&mut scratch.flex_strain_jac, elem_nnz);
 
-                let mut dense_jac = if sparse {
-                    Vec::new()
-                } else {
+                if !sparse {
                     record_stack_alloc::<Real>(data, nv);
-                    vec![0.0 as Real; nv]
-                };
+                    reuse_zero(&mut scratch.flex_dense_jac, nv);
+                }
 
                 let ndof_elem = 3 * npe;
                 record_stack_alloc::<Real>(data, ndof_elem);
-                let mut displ_e = vec![0.0 as Real; ndof_elem];
+                reuse_zero(&mut scratch.flex_displ_e, ndof_elem);
                 for n in 0..npe {
-                    let xrot = rot_vec_quat(&slice3(&xpos_e, 3 * n), &elem_quat);
-                    displ_e[3 * n] = xrot[0] - refpos_e[3 * n];
-                    displ_e[3 * n + 1] = xrot[1] - refpos_e[3 * n + 1];
-                    displ_e[3 * n + 2] = xrot[2] - refpos_e[3 * n + 2];
+                    let xrot = rot_vec_quat(&slice3(&scratch.flex_xpos_e, 3 * n), &elem_quat);
+                    scratch.flex_displ_e[3 * n] = xrot[0] - scratch.flex_refpos_e[3 * n];
+                    scratch.flex_displ_e[3 * n + 1] = xrot[1] - scratch.flex_refpos_e[3 * n + 1];
+                    scratch.flex_displ_e[3 * n + 2] = xrot[2] - scratch.flex_refpos_e[3 * n + 2];
                 }
                 let elem_quat_inv = neg_quat(&elem_quat);
 
@@ -1315,7 +1406,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     let eigvec = &k_elem[(1 + eig * ndof_elem)..=((eig + 1) * ndof_elem)];
                     let mut residual: Real = 0.0;
                     for j in 0..ndof_elem {
-                        residual += eigvec[j] * displ_e[j];
+                        residual += eigvec[j] * scratch.flex_displ_e[j];
                     }
                     cpos[0] = residual;
 
@@ -1324,35 +1415,44 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                             for n in 0..npe {
                                 let v = rot_vec_quat(&slice3(eigvec, 3 * n), &elem_quat_inv);
                                 let s = node_slot[n];
-                                strain_jac[s] = v[0];
-                                strain_jac[s + 1] = v[1];
-                                strain_jac[s + 2] = v[2];
+                                scratch.flex_strain_jac[s] = v[0];
+                                scratch.flex_strain_jac[s + 1] = v[1];
+                                scratch.flex_strain_jac[s + 2] = v[2];
                             }
                         } else {
                             for n in 0..npe {
                                 let v = rot_vec_quat(&slice3(eigvec, 3 * n), &elem_quat_inv);
                                 let da = idx(node_da[n]);
                                 let s = node_slot[n];
-                                strain_jac[s] = dot3(&v, &slice3(&data.cdof, 6 * da + 3));
-                                strain_jac[s + 1] = dot3(&v, &slice3(&data.cdof, 6 * (da + 1) + 3));
-                                strain_jac[s + 2] = dot3(&v, &slice3(&data.cdof, 6 * (da + 2) + 3));
+                                scratch.flex_strain_jac[s] =
+                                    dot3(&v, &slice3(&data.cdof, 6 * da + 3));
+                                scratch.flex_strain_jac[s + 1] =
+                                    dot3(&v, &slice3(&data.cdof, 6 * (da + 1) + 3));
+                                scratch.flex_strain_jac[s + 2] =
+                                    dot3(&v, &slice3(&data.cdof, 6 * (da + 2) + 3));
                             }
                         }
                     } else {
                         for n in 0..npe {
                             let v = rot_vec_quat(&slice3(eigvec, 3 * n), &elem_quat_inv);
-                            dsdx[3 * n] = v[0];
-                            dsdx[3 * n + 1] = v[1];
-                            dsdx[3 * n + 2] = v[2];
+                            scratch.flex_dsdx[3 * n] = v[0];
+                            scratch.flex_dsdx[3 * n + 1] = v[1];
+                            scratch.flex_dsdx[3 * n + 2] = v[2];
                         }
-                        cell_strain_jac(npe, elem_nnz, &dsdx, &elem_node_jac, &mut strain_jac);
+                        cell_strain_jac(
+                            npe,
+                            elem_nnz,
+                            &scratch.flex_dsdx,
+                            &scratch.flex_node_jac,
+                            &mut scratch.flex_strain_jac,
+                        );
                     }
 
                     if sparse {
                         add_constraint_row(
                             model,
                             data,
-                            &strain_jac,
+                            &scratch.flex_strain_jac,
                             Some(&cpos[..1]),
                             None,
                             0.0,
@@ -1360,16 +1460,17 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                             ConstraintType::Equality,
                             to_i32(i),
                             elem_nnz,
-                            Some(&elem_chain[..elem_nnz]),
+                            Some(&scratch.flex_elem_chain[..elem_nnz]),
                         );
                     } else {
                         for k in 0..elem_nnz {
-                            dense_jac[idx(elem_chain[k])] = strain_jac[k];
+                            scratch.flex_dense_jac[idx(scratch.flex_elem_chain[k])] =
+                                scratch.flex_strain_jac[k];
                         }
                         add_constraint_row(
                             model,
                             data,
-                            &dense_jac,
+                            &scratch.flex_dense_jac,
                             Some(&cpos[..1]),
                             None,
                             0.0,
@@ -1380,7 +1481,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                             None,
                         );
                         for k in 0..elem_nnz {
-                            dense_jac[idx(elem_chain[k])] = 0.0;
+                            scratch.flex_dense_jac[idx(scratch.flex_elem_chain[k])] = 0.0;
                         }
                     }
                 }
@@ -1399,11 +1500,14 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     if sparse {
                         let nnz_e = idx(model.flexedge_J_rownnz[e]);
                         let adr_e = idx(model.flexedge_J_rowadr[e]);
-                        copy(&mut jac0[..nnz_e], &data.flexedge_J[adr_e..adr_e + nnz_e]);
+                        copy(
+                            &mut scratch.jac0[..nnz_e],
+                            &data.flexedge_J[adr_e..adr_e + nnz_e],
+                        );
                         add_constraint_row(
                             model,
                             data,
-                            &jac0[..nnz_e],
+                            &scratch.jac0[..nnz_e],
                             Some(&cpos[..1]),
                             None,
                             0.0,
@@ -1415,7 +1519,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                         );
                     } else {
                         sparse2dense(
-                            &mut jac0,
+                            &mut scratch.jac0,
                             &data.flexedge_J,
                             1,
                             nv,
@@ -1426,7 +1530,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                         add_constraint_row(
                             model,
                             data,
-                            &jac0[..nv],
+                            &scratch.jac0[..nv],
                             Some(&cpos[..1]),
                             None,
                             0.0,
@@ -1460,7 +1564,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                 cpos[0] = dist - eq_data[0];
 
                 let chain_opt = if sparse {
-                    Some(chain.as_mut_slice())
+                    Some(scratch.chain.as_mut_slice())
                 } else {
                     None
                 };
@@ -1472,9 +1576,9 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     b1,
                     &p2,
                     &p1,
-                    Some(&mut jac1),
-                    Some(&mut jac0),
-                    Some(&mut jacdif),
+                    Some(&mut scratch.jac1),
+                    Some(&mut scratch.jac0),
+                    Some(&mut scratch.jacdif),
                     None,
                     None,
                     None,
@@ -1482,9 +1586,9 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                     false,
                 );
                 for k in 0..nv_chain {
-                    jac0[k] = normal[0] * jacdif[k]
-                        + normal[1] * jacdif[nv_chain + k]
-                        + normal[2] * jacdif[2 * nv_chain + k];
+                    scratch.jac0[k] = normal[0] * scratch.jacdif[k]
+                        + normal[1] * scratch.jacdif[nv_chain + k]
+                        + normal[2] * scratch.jacdif[2 * nv_chain + k];
                 }
                 size = 1;
             }
@@ -1502,7 +1606,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
             add_constraint_row(
                 model,
                 data,
-                &jac0,
+                &scratch.jac0,
                 Some(&cpos[..size]),
                 None,
                 0.0,
@@ -1511,7 +1615,7 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
                 to_i32(i),
                 if sparse { nv_chain } else { 0 },
                 if sparse {
-                    Some(&chain[..nv_chain])
+                    Some(&scratch.chain[..nv_chain])
                 } else {
                     None
                 },
@@ -1535,6 +1639,7 @@ fn instantiate_friction(
     data: &mut MjData,
     count_only: bool,
     mut nnz_out: Option<&mut usize>,
+    scratch: &mut ConstraintScratch,
 ) -> usize {
     let nv = mjsize_usize(model.nv);
     let ntendon = mjsize_usize(model.ntendon);
@@ -1553,12 +1658,8 @@ fn instantiate_friction(
     } else {
         let m = data.arena.mark_stack();
         record_stack_alloc::<Real>(data, nv);
+        reuse_zero(&mut scratch.jac0, nv);
         Some(m)
-    };
-    let mut jac = if count_only {
-        Vec::new()
-    } else {
-        vec![0.0 as Real; nv]
     };
 
     for i in 0..nv {
@@ -1576,11 +1677,11 @@ fn instantiate_friction(
         } else {
             let dof_i32 = to_i32(i);
             if sparse {
-                jac[0] = 1.0;
+                scratch.jac0[0] = 1.0;
                 add_constraint_row(
                     model,
                     data,
-                    &jac[..1],
+                    &scratch.jac0[..1],
                     None,
                     None,
                     model.dof_frictionloss[i],
@@ -1591,12 +1692,12 @@ fn instantiate_friction(
                     Some(&[dof_i32]),
                 );
             } else {
-                zero(&mut jac[..nv]);
-                jac[i] = 1.0;
+                zero(&mut scratch.jac0[..nv]);
+                scratch.jac0[i] = 1.0;
                 add_constraint_row(
                     model,
                     data,
-                    &jac[..nv],
+                    &scratch.jac0[..nv],
                     None,
                     None,
                     model.dof_frictionloss[i],
@@ -1627,11 +1728,14 @@ fn instantiate_friction(
             let efcadr = data.nefc;
             if sparse {
                 let adr_t = idx(model.ten_J_rowadr[i]);
-                copy(&mut jac[..nnz_t], &data.ten_J[adr_t..adr_t + nnz_t]);
+                copy(
+                    &mut scratch.jac0[..nnz_t],
+                    &data.ten_J[adr_t..adr_t + nnz_t],
+                );
                 add_constraint_row(
                     model,
                     data,
-                    &jac[..nnz_t],
+                    &scratch.jac0[..nnz_t],
                     None,
                     None,
                     model.tendon_frictionloss[i],
@@ -1643,7 +1747,7 @@ fn instantiate_friction(
                 );
             } else {
                 sparse2dense(
-                    &mut jac,
+                    &mut scratch.jac0,
                     &data.ten_J,
                     1,
                     nv,
@@ -1654,7 +1758,7 @@ fn instantiate_friction(
                 add_constraint_row(
                     model,
                     data,
-                    &jac[..nv],
+                    &scratch.jac0[..nv],
                     None,
                     None,
                     model.tendon_frictionloss[i],
@@ -1683,6 +1787,7 @@ fn instantiate_limit(
     data: &mut MjData,
     count_only: bool,
     mut nnz_out: Option<&mut usize>,
+    scratch: &mut ConstraintScratch,
 ) -> usize {
     let nv = mjsize_usize(model.nv);
     let njnt = mjsize_usize(model.njnt);
@@ -1702,12 +1807,8 @@ fn instantiate_limit(
     } else {
         let m = data.arena.mark_stack();
         record_stack_alloc::<Real>(data, nv);
+        reuse_zero(&mut scratch.jac0, nv);
         Some(m)
-    };
-    let mut jac = if count_only {
-        Vec::new()
-    } else {
-        vec![0.0 as Real; nv]
     };
 
     for i in 0..njnt {
@@ -1734,12 +1835,12 @@ fn instantiate_limit(
                             **nnz += 1;
                         }
                     } else if sparse {
-                        jac[0] = -side_r;
+                        scratch.jac0[0] = -side_r;
                         let dof = model.jnt_dofadr[i];
                         add_constraint_row(
                             model,
                             data,
-                            &jac[..1],
+                            &scratch.jac0[..1],
                             Some(&[dist]),
                             Some(&[margin]),
                             0.0,
@@ -1750,12 +1851,12 @@ fn instantiate_limit(
                             Some(&[dof]),
                         );
                     } else {
-                        zero(&mut jac[..nv]);
-                        jac[idx(model.jnt_dofadr[i])] = -side_r;
+                        zero(&mut scratch.jac0[..nv]);
+                        scratch.jac0[idx(model.jnt_dofadr[i])] = -side_r;
                         add_constraint_row(
                             model,
                             data,
-                            &jac[..nv],
+                            &scratch.jac0[..nv],
                             Some(&[dist]),
                             Some(&[margin]),
                             0.0,
@@ -1786,13 +1887,13 @@ fn instantiate_limit(
                     let da = model.jnt_dofadr[i];
                     let chain = [da, da + 1, da + 2];
                     let neg = scl3(&angle_axis, -1.0);
-                    jac[0] = neg[0];
-                    jac[1] = neg[1];
-                    jac[2] = neg[2];
+                    scratch.jac0[0] = neg[0];
+                    scratch.jac0[1] = neg[1];
+                    scratch.jac0[2] = neg[2];
                     add_constraint_row(
                         model,
                         data,
-                        &jac[..3],
+                        &scratch.jac0[..3],
                         Some(&[dist]),
                         Some(&[margin]),
                         0.0,
@@ -1803,16 +1904,16 @@ fn instantiate_limit(
                         Some(&chain),
                     );
                 } else {
-                    zero(&mut jac[..nv]);
+                    zero(&mut scratch.jac0[..nv]);
                     let da = idx(model.jnt_dofadr[i]);
                     let neg = scl3(&angle_axis, -1.0);
-                    jac[da] = neg[0];
-                    jac[da + 1] = neg[1];
-                    jac[da + 2] = neg[2];
+                    scratch.jac0[da] = neg[0];
+                    scratch.jac0[da + 1] = neg[1];
+                    scratch.jac0[da + 2] = neg[2];
                     add_constraint_row(
                         model,
                         data,
-                        &jac[..nv],
+                        &scratch.jac0[..nv],
                         Some(&[dist]),
                         Some(&[margin]),
                         0.0,
@@ -1854,14 +1955,14 @@ fn instantiate_limit(
                     if sparse {
                         let adr_t = idx(model.ten_J_rowadr[i]);
                         scl(
-                            &mut jac[..nnz_t],
+                            &mut scratch.jac0[..nnz_t],
                             &data.ten_J[adr_t..adr_t + nnz_t],
                             -side_r,
                         );
                         add_constraint_row(
                             model,
                             data,
-                            &jac[..nnz_t],
+                            &scratch.jac0[..nnz_t],
                             Some(&[dist]),
                             Some(&[margin]),
                             0.0,
@@ -1873,7 +1974,7 @@ fn instantiate_limit(
                         );
                     } else {
                         sparse2dense(
-                            &mut jac,
+                            &mut scratch.jac0,
                             &data.ten_J,
                             1,
                             nv,
@@ -1881,11 +1982,11 @@ fn instantiate_limit(
                             &model.ten_J_rowadr[i..=i],
                             &model.ten_J_colind,
                         );
-                        scl_in_place(&mut jac[..nv], -side_r);
+                        scl_in_place(&mut scratch.jac0[..nv], -side_r);
                         add_constraint_row(
                             model,
                             data,
-                            &jac[..nv],
+                            &scratch.jac0[..nv],
                             Some(&[dist]),
                             Some(&[margin]),
                             0.0,
@@ -2026,9 +2127,8 @@ fn contact_pair_nnz(model: &MjModel, b1: usize, b2: usize) -> usize {
     }
 }
 
-/// Compute contact Jacobian (or count `NV` only when `jacdifp` is `None`) from precomputed bodies
-/// and signed weights (`mj_contactJacobianBodies`).
-pub fn contact_jacobian_bodies(
+/// Scratch-backed implementation of [`contact_jacobian_bodies`] (`mj_contactJacobianBodies`).
+fn contact_jacobian_bodies_impl(
     model: &MjModel,
     data: &mut MjData,
     con: &MjContact,
@@ -2039,32 +2139,38 @@ pub fn contact_jacobian_bodies(
     jacdifp: Option<&mut [Real]>,
     mut jacdifr: Option<&mut [Real]>,
     mut chain: Option<&mut [i32]>,
+    merge: &mut ChainMergeScratch,
 ) -> usize {
     if nb == 0 || no_dofs(model, &bid[..nb]) {
         return 0;
     }
     let Some(jdp) = jacdifp else {
         return if is_sparse(model) {
-            let mut local_chain = Vec::new();
             let ch_ref: &mut [i32] = if let Some(ch) = chain.as_deref_mut() {
                 ch
             } else {
-                local_chain.resize(mjsize_usize(model.nv), 0);
-                &mut local_chain
+                reuse_zero(&mut merge.fallback, mjsize_usize(model.nv));
+                &mut merge.fallback
             };
-            jac_sum_count(model, data, ch_ref, &bid[..nb])
+            jac_sum_count(
+                model,
+                data,
+                ch_ref,
+                &bid[..nb],
+                &mut merge.body_dofs,
+                &mut merge.merged,
+            )
         } else {
             mjsize_usize(model.nv)
         };
     };
 
     let rot = dim > 3 && jacdifr.is_some();
-    let mut local_chain = Vec::new();
     let ch_ref: &mut [i32] = if let Some(ch) = chain {
         ch
     } else {
-        local_chain.resize(mjsize_usize(model.nv), 0);
-        &mut local_chain
+        reuse_zero(&mut merge.fallback, mjsize_usize(model.nv));
+        &mut merge.fallback
     };
     let nv_out = jac_sum(
         model,
@@ -2099,6 +2205,43 @@ pub fn contact_jacobian_bodies(
         }
     }
     nv_out
+}
+
+/// Compute contact Jacobian (or count `NV` only when `jacdifp` is `None`) from precomputed bodies
+/// and signed weights (`mj_contactJacobianBodies`).
+pub fn contact_jacobian_bodies(
+    model: &MjModel,
+    data: &mut MjData,
+    con: &MjContact,
+    dim: usize,
+    nb: usize,
+    bid: &[i32],
+    bweight: &[Real],
+    jacdifp: Option<&mut [Real]>,
+    jacdifr: Option<&mut [Real]>,
+    chain: Option<&mut [i32]>,
+) -> usize {
+    if nb == 0 || no_dofs(model, &bid[..nb]) {
+        return 0;
+    }
+    if jacdifp.is_none() && !is_sparse(model) {
+        return mjsize_usize(model.nv);
+    }
+    with_slot::<ConstraintScratch, _>(data, SLOT_CONSTRAINT, |data, scratch| {
+        contact_jacobian_bodies_impl(
+            model,
+            data,
+            con,
+            dim,
+            nb,
+            bid,
+            bweight,
+            jacdifp,
+            jacdifr,
+            chain,
+            &mut scratch.chain_merge,
+        )
+    })
 }
 
 /// Compute contact Jacobian difference for `con`, returning the number of affected `DoFs`
@@ -2380,16 +2523,6 @@ fn rotate_jac3(res: &mut [Real], frame: &[Real; 9], src: &[Real], nr: usize, nv_
 
 // ------------------------------ Contact Instantiation (Dense, Sparse & Flex) ------------------------------
 
-/// Lazily allocated stack scratch buffers for flex/multi-body contacts (`mjContactScratch`).
-#[derive(Default)]
-struct ContactScratch {
-    allocated: bool,
-    jac: Vec<Real>,
-    jacdifp: Vec<Real>,
-    jacdifr: Vec<Real>,
-    chain: Vec<i32>,
-}
-
 /// General (flex/multi-body) contact instantiation (`instantiateContactGeneral`).
 #[inline(never)]
 fn instantiate_contact_general(
@@ -2398,27 +2531,29 @@ fn instantiate_contact_general(
     conid: usize,
     sparse: bool,
     ispyramid: bool,
-    scratch: &mut ContactScratch,
+    contact_allocated: &mut bool,
+    contact: &mut ContactScratch,
+    chain_merge: &mut ChainMergeScratch,
     mut con_diag: Option<&mut [Real]>,
 ) {
     let con = data.contact[conid];
     let dim = idx(con.dim);
     let nv = mjsize_usize(model.nv);
 
-    if !scratch.allocated {
+    if !*contact_allocated {
         record_stack_alloc::<Real>(data, 6 * nv);
         record_stack_alloc::<Real>(data, 3 * nv);
         record_stack_alloc::<Real>(data, 3 * nv);
         if sparse {
             record_stack_alloc::<i32>(data, nv);
         }
-        scratch.jac = vec![0.0 as Real; 6 * nv];
-        scratch.jacdifp = vec![0.0 as Real; 3 * nv];
-        scratch.jacdifr = vec![0.0 as Real; 3 * nv];
+        reuse_zero(&mut contact.jac, 6 * nv);
+        reuse_zero(&mut contact.jacdifp, 3 * nv);
+        reuse_zero(&mut contact.jacdifr, 3 * nv);
         if sparse {
-            scratch.chain = vec![0_i32; nv];
+            reuse_zero(&mut contact.chain, nv);
         }
-        scratch.allocated = true;
+        *contact_allocated = true;
     }
 
     let mut bid = [0_i32; 2 * MJ_MAX_FLEX_INTERP_W];
@@ -2446,11 +2581,11 @@ fn instantiate_contact_general(
     }
     scl_in_place(&mut bweight[..nb0], -1.0);
     let chain_opt = if sparse {
-        Some(scratch.chain.as_mut_slice())
+        Some(contact.chain.as_mut_slice())
     } else {
         None
     };
-    let nv_out = contact_jacobian_bodies(
+    let nv_out = contact_jacobian_bodies_impl(
         model,
         data,
         &con,
@@ -2458,9 +2593,10 @@ fn instantiate_contact_general(
         nb,
         &bid[..nb],
         &bweight[..nb],
-        Some(&mut scratch.jacdifp),
-        Some(&mut scratch.jacdifr),
+        Some(&mut contact.jacdifp),
+        Some(&mut contact.jacdifr),
         chain_opt,
+        chain_merge,
     );
 
     if nv_out == 0 {
@@ -2471,24 +2607,24 @@ fn instantiate_contact_general(
 
     let tran_rows = if dim > 1 { dim.min(3) } else { 1 };
     rotate_jac3(
-        &mut scratch.jac,
+        &mut contact.jac,
         &con.frame,
-        &scratch.jacdifp,
+        &contact.jacdifp,
         tran_rows,
         nv_out,
     );
     if dim > 3 {
         rotate_jac3(
-            &mut scratch.jac[3 * nv_out..],
+            &mut contact.jac[3 * nv_out..],
             &con.frame,
-            &scratch.jacdifr,
+            &contact.jacdifr,
             dim - 3,
             nv_out,
         );
     }
 
     let chain_slice = if sparse {
-        Some(&scratch.chain[..nv_out])
+        Some(&contact.chain[..nv_out])
     } else {
         None
     };
@@ -2499,7 +2635,7 @@ fn instantiate_contact_general(
         add_constraint_row(
             model,
             data,
-            &scratch.jac[..nv_out],
+            &contact.jac[..nv_out],
             Some(&[con.dist]),
             Some(&[con.includemargin]),
             0.0,
@@ -2515,21 +2651,21 @@ fn instantiate_contact_general(
         for k in 1..dim {
             let fri = con.friction[k - 1];
             add_scl(
-                &mut scratch.jacdifp[..nv_out],
-                &scratch.jac[..nv_out],
-                &scratch.jac[k * nv_out..(k + 1) * nv_out],
+                &mut contact.jacdifp[..nv_out],
+                &contact.jac[..nv_out],
+                &contact.jac[k * nv_out..(k + 1) * nv_out],
                 fri,
             );
             add_scl(
-                &mut scratch.jacdifp[nv_out..2 * nv_out],
-                &scratch.jac[..nv_out],
-                &scratch.jac[k * nv_out..(k + 1) * nv_out],
+                &mut contact.jacdifp[nv_out..2 * nv_out],
+                &contact.jac[..nv_out],
+                &contact.jac[k * nv_out..(k + 1) * nv_out],
                 -fri,
             );
             add_constraint_row(
                 model,
                 data,
-                &scratch.jacdifp[..2 * nv_out],
+                &contact.jacdifp[..2 * nv_out],
                 Some(&cpos),
                 Some(&cmargin),
                 0.0,
@@ -2548,7 +2684,7 @@ fn instantiate_contact_general(
         add_constraint_row(
             model,
             data,
-            &scratch.jac[..dim * nv_out],
+            &contact.jac[..dim * nv_out],
             Some(&cpos[..dim]),
             Some(&cmargin[..dim]),
             0.0,
@@ -2932,6 +3068,8 @@ fn instantiate_contact_sparse(
     data: &mut MjData,
     ispyramid: bool,
     mut con_diag: Option<&mut [Real]>,
+    contact: &mut ContactScratch,
+    chain_merge: &mut ChainMergeScratch,
 ) {
     let ncon = idx(data.ncon);
     let mut nefc = idx(data.nefc);
@@ -2941,7 +3079,7 @@ fn instantiate_contact_sparse(
         0
     };
 
-    let mut scratch = ContactScratch::default();
+    let mut contact_allocated = false;
     let mut scratch_mark = None;
 
     for i in 0..ncon {
@@ -2951,7 +3089,7 @@ fn instantiate_contact_sparse(
         }
 
         let Some(bid) = contact_single_body(model, &con) else {
-            if !scratch.allocated {
+            if !contact_allocated {
                 scratch_mark = Some(data.arena.mark_stack());
             }
             data.nefc = to_i32(nefc);
@@ -2962,7 +3100,9 @@ fn instantiate_contact_sparse(
                 i,
                 true,
                 ispyramid,
-                &mut scratch,
+                &mut contact_allocated,
+                contact,
+                chain_merge,
                 con_diag.as_deref_mut(),
             );
             nefc = idx(data.nefc);
@@ -3067,7 +3207,13 @@ fn instantiate_contact_sparse(
 }
 
 /// Instantiate frictionless and frictional contacts (`instantiateContact`).
-fn instantiate_contact(model: &MjModel, data: &mut MjData, mut con_diag: Option<&mut [Real]>) {
+fn instantiate_contact(
+    model: &MjModel,
+    data: &mut MjData,
+    mut con_diag: Option<&mut [Real]>,
+    contact: &mut ContactScratch,
+    chain_merge: &mut ChainMergeScratch,
+) {
     let ncon = idx(data.ncon);
     if model_disabled(model, DisableFlags::CONTACT) || ncon == 0 || model.nv == 0 {
         return;
@@ -3075,11 +3221,11 @@ fn instantiate_contact(model: &MjModel, data: &mut MjData, mut con_diag: Option<
 
     let ispyramid = is_pyramidal(model);
     if is_sparse(model) {
-        instantiate_contact_sparse(model, data, ispyramid, con_diag);
+        instantiate_contact_sparse(model, data, ispyramid, con_diag, contact, chain_merge);
         return;
     }
 
-    let mut scratch = ContactScratch::default();
+    let mut contact_allocated = false;
     let mut scratch_mark = None;
 
     for i in 0..ncon {
@@ -3100,7 +3246,7 @@ fn instantiate_contact(model: &MjModel, data: &mut MjData, mut con_diag: Option<
             continue;
         }
 
-        if !scratch.allocated {
+        if !contact_allocated {
             scratch_mark = Some(data.arena.mark_stack());
         }
         instantiate_contact_general(
@@ -3109,7 +3255,9 @@ fn instantiate_contact(model: &MjModel, data: &mut MjData, mut con_diag: Option<
             i,
             false,
             ispyramid,
-            &mut scratch,
+            &mut contact_allocated,
+            contact,
+            chain_merge,
             con_diag.as_deref_mut(),
         );
     }
@@ -3815,14 +3963,16 @@ fn accum_diag_ratio4(num: &mut Real, den: &mut Real, vj: V4, vdms: V4, vdm: V4) 
 /// Scale approximate diagonal by per-row diagonal-class metric ratio (`scaleDiagApproxMetric`).
 #[inline(never)]
 #[allow(clippy::float_cmp)]
-fn scale_diag_approx_metric(model: &MjModel, data: &mut MjData) {
+fn scale_diag_approx_metric(model: &MjModel, data: &mut MjData, scratch: &mut ConstraintScratch) {
     let nefc = idx(data.nefc);
     let nv = mjsize_usize(model.nv);
     let mark = data.arena.mark_stack();
     record_stack_alloc::<Real>(data, 2 * nv);
 
-    let mut dm = vec![0.0 as Real; nv];
-    let mut dms = vec![0.0 as Real; nv];
+    reuse_zero(&mut scratch.dm, nv);
+    reuse_zero(&mut scratch.dms, nv);
+    let dm = &mut scratch.dm;
+    let dms = &mut scratch.dms;
     for c in 0..nv {
         let m_diag = data.M[idx(model.M_rowadr[c] + model.M_rownnz[c] - 1)];
         let m_sum = m_diag + data.efm_sdiag[c];
@@ -3925,32 +4075,41 @@ pub fn regularize_constraint(model: &MjModel, data: &mut MjData, flg_ar: bool, f
 
     let dual = is_dual(model);
     let diagexact = model_enabled(model, EnableFlags::DIAGEXACT);
-    if diagexact || (dual && flg_ar) {
-        make_y_numeric(model, data, diagexact);
-    }
-
-    if !diagexact {
-        if flg_diag {
-            diag_approx(model, data, None);
+    with_slot::<ConstraintScratch, _>(data, SLOT_CONSTRAINT, |data, scratch| {
+        if diagexact || (dual && flg_ar) {
+            make_y_numeric(model, data, diagexact, scratch);
         }
-        if is_metric(model) && !data.efm_sdiag.is_empty() {
-            scale_diag_approx_metric(model, data);
+
+        if !diagexact {
+            if flg_diag {
+                diag_approx(model, data, None);
+            }
+            if is_metric(model) && !data.efm_sdiag.is_empty() {
+                scale_diag_approx_metric(model, data, scratch);
+            }
         }
-    }
 
-    make_impedance(model, data);
+        make_impedance(model, data);
 
-    if dual && flg_ar {
-        make_ar_numeric(model, data);
-    }
+        if dual && flg_ar {
+            make_ar_numeric(model, data, scratch);
+        }
 
-    refresh_island_dr(data, nefc);
+        refresh_island_dr(data, nefc);
+    });
 }
 
 // ------------------------------ Constraint Pre-Counting & Y / AR Projection ------------------------------
 
 /// Count non-zero columns of the Jacobian returned by `jac_sum` (`jacSumCount`).
-fn jac_sum_count(model: &MjModel, data: &mut MjData, chain: &mut [i32], body: &[i32]) -> usize {
+fn jac_sum_count(
+    model: &MjModel,
+    data: &mut MjData,
+    chain: &mut [i32],
+    body: &[i32],
+    bodychain: &mut Vec<i32>,
+    tempchain: &mut Vec<i32>,
+) -> usize {
     if body.is_empty() {
         return 0;
     }
@@ -3969,16 +4128,16 @@ fn jac_sum_count(model: &MjModel, data: &mut MjData, chain: &mut [i32], body: &[
     let mark = data.arena.mark_stack();
     record_stack_alloc::<i32>(data, nv);
     record_stack_alloc::<i32>(data, nv);
-    let mut bodychain = vec![0_i32; nv];
-    let mut tempchain = vec![0_i32; nv];
+    reuse_zero(bodychain, nv);
+    reuse_zero(tempchain, nv);
 
     let mut nv_out = body_chain(model, idx(body[0]), chain);
     for &b_raw in &body[1..] {
-        let body_nv = body_chain(model, idx(b_raw), &mut bodychain);
+        let body_nv = body_chain(model, idx(b_raw), bodychain);
         if body_nv == 0 {
             continue;
         }
-        nv_out = merge_sorted(&mut tempchain, &chain[..nv_out], &bodychain[..body_nv]);
+        nv_out = merge_sorted(tempchain, &chain[..nv_out], &bodychain[..body_nv]);
         if nv_out > 0 {
             chain[..nv_out].copy_from_slice(&tempchain[..nv_out]);
         }
@@ -3990,7 +4149,12 @@ fn jac_sum_count(model: &MjModel, data: &mut MjData, chain: &mut [i32], body: &[
 
 /// Pre-count equality constraints and (when `nnz_out` is `Some`) sparse Jacobian nonzeros
 /// (`countEquality`).
-fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut usize>) -> usize {
+fn count_equality(
+    model: &MjModel,
+    data: &mut MjData,
+    mut nnz_out: Option<&mut usize>,
+    scratch: &mut ConstraintScratch,
+) -> usize {
     let mut ne = 0_usize;
     let mut nnze = 0_usize;
     let nv = mjsize_usize(model.nv);
@@ -4009,10 +4173,9 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
         record_stack_alloc::<i32>(data, nv);
         record_stack_alloc::<i32>(data, nv);
         record_stack_alloc::<i32>(data, 125);
+        reuse_zero(&mut scratch.chain, nv);
+        reuse_zero(&mut scratch.chain2, nv);
     }
-    let mut chain = if sparse { vec![0_i32; nv] } else { Vec::new() };
-    let mut chain2 = if sparse { vec![0_i32; nv] } else { Vec::new() };
-    let mut cell_bodies = if sparse { vec![0_i32; 125] } else { Vec::new() };
 
     for i in 0..neq {
         if !data.eq_active[i] {
@@ -4047,7 +4210,7 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                     nv_chain = jac_dif_pair(
                         model,
                         data,
-                        Some(&mut chain),
+                        Some(&mut scratch.chain),
                         idx(id1),
                         idx(id0),
                         &zero3,
@@ -4072,9 +4235,9 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                     for j in 0..nobj {
                         let obj = idx(ids[j]);
                         let (nv_j, ch_j) = if j == 0 {
-                            (&mut nv_chain, &mut chain)
+                            (&mut nv_chain, &mut scratch.chain)
                         } else {
-                            (&mut nv_chain2, &mut chain2)
+                            (&mut nv_chain2, &mut scratch.chain2)
                         };
                         if is_joint {
                             *nv_j = 1;
@@ -4088,7 +4251,10 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                         }
                     }
                     if id1 >= 0 {
-                        nv_chain = combine_sparse_count(&chain[..nv_chain], &chain2[..nv_chain2]);
+                        nv_chain = combine_sparse_count(
+                            &scratch.chain[..nv_chain],
+                            &scratch.chain2[..nv_chain2],
+                        );
                     }
                 }
             }
@@ -4110,7 +4276,7 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                         nv_chain += jac_dif_pair(
                             model,
                             data,
-                            Some(&mut chain),
+                            Some(&mut scratch.chain),
                             b1,
                             b2,
                             &zero3,
@@ -4137,11 +4303,19 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                     flex_strain_cell(model, i, if sparse { Some(&mut gindices) } else { None });
                 size = neig;
                 if sparse {
+                    let mut cell_bodies = [0_i32; 125];
                     let nstart = idx(model.flex_nodeadr[f]);
                     for n in 0..npe {
                         cell_bodies[n] = model.flex_nodebodyid[nstart + idx(gindices[n])];
                     }
-                    let cell_nv = jac_sum_count(model, data, &mut chain, &cell_bodies[..npe]);
+                    let cell_nv = jac_sum_count(
+                        model,
+                        data,
+                        &mut scratch.chain,
+                        &cell_bodies[..npe],
+                        &mut scratch.chain_merge.body_dofs,
+                        &mut scratch.chain_merge.merged,
+                    );
                     nv_chain = size * cell_nv;
                 }
             }
@@ -4159,7 +4333,7 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                     nv_chain = jac_dif_pair(
                         model,
                         data,
-                        Some(&mut chain),
+                        Some(&mut scratch.chain),
                         b2,
                         b1,
                         &zero3,
@@ -4202,7 +4376,12 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
 
 /// Pre-count contact constraints and (when `nnz_out` is `Some`) sparse Jacobian nonzeros
 /// (`countContact`).
-fn count_contact(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut usize>) -> usize {
+fn count_contact(
+    model: &MjModel,
+    data: &mut MjData,
+    mut nnz_out: Option<&mut usize>,
+    scratch: &mut ConstraintScratch,
+) -> usize {
     let mut nnzc = 0_usize;
     let mut nc = 0_usize;
     let ispyramid = is_pyramidal(model);
@@ -4217,7 +4396,6 @@ fn count_contact(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut us
     let has_flex = model.nflex > 0;
     let sparse = nnz_out.is_some();
 
-    let mut chain = Vec::new();
     let mut chain_mark = None;
 
     for i in 0..ncon {
@@ -4281,9 +4459,16 @@ fn count_contact(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut us
                         chain_mark = Some(data.arena.mark_stack());
                         let nv = mjsize_usize(model.nv);
                         record_stack_alloc::<i32>(data, nv);
-                        chain = vec![0_i32; nv];
+                        reuse_zero(&mut scratch.chain, nv);
                     }
-                    nv_con = jac_sum_count(model, data, &mut chain, &bid[..nb]);
+                    nv_con = jac_sum_count(
+                        model,
+                        data,
+                        &mut scratch.chain,
+                        &bid[..nb],
+                        &mut scratch.chain_merge.body_dofs,
+                        &mut scratch.chain_merge.merged,
+                    );
                 }
             }
             if nv_con == 0 {
@@ -4487,142 +4672,157 @@ pub fn make_constraint(model: &MjModel, data: &mut MjData) {
         return;
     }
 
-    let sparse = is_sparse(model);
-    let mut nnz_acc = 0_usize;
-    let ne_alloc = count_equality(model, data, if sparse { Some(&mut nnz_acc) } else { None });
-    let nf_alloc = instantiate_friction(
-        model,
-        data,
-        true,
-        if sparse { Some(&mut nnz_acc) } else { None },
-    );
-    let nl_alloc = instantiate_limit(
-        model,
-        data,
-        true,
-        if sparse { Some(&mut nnz_acc) } else { None },
-    );
-    let nc_alloc = count_contact(model, data, if sparse { Some(&mut nnz_acc) } else { None });
-    let nefc_alloc = ne_alloc + nf_alloc + nl_alloc + nc_alloc;
+    with_slot::<ConstraintScratch, _>(data, SLOT_CONSTRAINT, |data, scratch| {
+        let sparse = is_sparse(model);
+        let mut nnz_acc = 0_usize;
+        let ne_alloc = count_equality(
+            model,
+            data,
+            if sparse { Some(&mut nnz_acc) } else { None },
+            scratch,
+        );
+        let nf_alloc = instantiate_friction(
+            model,
+            data,
+            true,
+            if sparse { Some(&mut nnz_acc) } else { None },
+            scratch,
+        );
+        let nl_alloc = instantiate_limit(
+            model,
+            data,
+            true,
+            if sparse { Some(&mut nnz_acc) } else { None },
+            scratch,
+        );
+        let nc_alloc = count_contact(
+            model,
+            data,
+            if sparse { Some(&mut nnz_acc) } else { None },
+            scratch,
+        );
+        let nefc_alloc = ne_alloc + nf_alloc + nl_alloc + nc_alloc;
 
-    data.nJ = if sparse {
-        to_i32(nnz_acc)
-    } else {
-        to_i32(nefc_alloc * mjsize_usize(model.nv))
-    };
-    data.nefc = to_i32(nefc_alloc);
-
-    if !arena_alloc_efc(model, data) {
-        return;
-    }
-
-    let ntendon = mjsize_usize(model.ntendon);
-    data.tendon_efcadr[..ntendon].fill(-1);
-
-    let need_diag = !is_metric(model) || !model_enabled(model, EnableFlags::DIAGEXACT);
-    let mut con_diag_mark = None;
-    let mut con_diag = Vec::new();
-    if need_diag && model.nflex > 0 && data.ncon > 0 {
-        con_diag_mark = Some(data.arena.mark_stack());
-        let len = 2 * idx(data.ncon);
-        record_stack_alloc::<Real>(data, len);
-        con_diag = vec![0.0 as Real; len];
-    }
-
-    data.nefc = 0;
-    instantiate_equality(model, data);
-    let _ = instantiate_friction(model, data, false, None);
-    let _ = instantiate_limit(model, data, false, None);
-    instantiate_contact(
-        model,
-        data,
-        if con_diag_mark.is_some() {
-            Some(&mut con_diag)
+        data.nJ = if sparse {
+            to_i32(nnz_acc)
         } else {
-            None
-        },
-    );
+            to_i32(nefc_alloc * mjsize_usize(model.nv))
+        };
+        data.nefc = to_i32(nefc_alloc);
 
-    if sparse {
-        assert_eq!(
-            idx(data.ne),
-            ne_alloc,
-            "ne mis-allocation: found ne={} but allocated {ne_alloc}",
-            data.ne
-        );
-        assert_eq!(
-            idx(data.nf),
-            nf_alloc,
-            "nf mis-allocation: found nf={} but allocated {nf_alloc}",
-            data.nf
-        );
-        assert_eq!(
-            idx(data.nl),
-            nl_alloc,
-            "nl mis-allocation: found nl={} but allocated {nl_alloc}",
-            data.nl
-        );
-        assert_eq!(
-            idx(data.nefc),
-            nefc_alloc,
-            "nefc mis-allocation: found nefc={} but allocated {nefc_alloc}",
-            data.nefc
-        );
-        if data.nefc > 0 {
-            let last = idx(data.nefc) - 1;
-            let nj_actual = data.efc_J_rownnz[last] + data.efc_J_rowadr[last];
-            assert_eq!(
-                data.nJ, nj_actual,
-                "constraint Jacobian mis-allocation: found nJ={nj_actual} but allocated {}",
-                data.nJ
-            );
+        if !arena_alloc_efc(model, data) {
+            return;
         }
-    } else {
-        assert!(
-            idx(data.nefc) <= nefc_alloc,
-            "nefc under-allocation: found nefc={} but allocated only {nefc_alloc}",
-            data.nefc
+
+        let ntendon = mjsize_usize(model.ntendon);
+        data.tendon_efcadr[..ntendon].fill(-1);
+
+        let need_diag = !is_metric(model) || !model_enabled(model, EnableFlags::DIAGEXACT);
+        let mut con_diag_mark = None;
+        if need_diag && model.nflex > 0 && data.ncon > 0 {
+            con_diag_mark = Some(data.arena.mark_stack());
+            let len = 2 * idx(data.ncon);
+            record_stack_alloc::<Real>(data, len);
+            reuse_zero(&mut scratch.con_diag, len);
+        }
+
+        data.nefc = 0;
+        instantiate_equality(model, data, scratch);
+        let _ = instantiate_friction(model, data, false, None, scratch);
+        let _ = instantiate_limit(model, data, false, None, scratch);
+        instantiate_contact(
+            model,
+            data,
+            if con_diag_mark.is_some() {
+                Some(&mut scratch.con_diag)
+            } else {
+                None
+            },
+            &mut scratch.contact,
+            &mut scratch.chain_merge,
         );
-    }
 
-    data.maxuse_con = data.maxuse_con.max(data.ncon);
-    data.maxuse_efc = data.maxuse_efc.max(data.nefc);
-
-    if data.nefc > 0 {
         if sparse {
-            let nefc = idx(data.nefc);
-            super_sparse(
-                nefc,
-                &mut data.efc_J_rowsuper,
-                &data.efc_J_rownnz,
-                &data.efc_J_rowadr,
-                &data.efc_J_colind,
+            assert_eq!(
+                idx(data.ne),
+                ne_alloc,
+                "ne mis-allocation: found ne={} but allocated {ne_alloc}",
+                data.ne
+            );
+            assert_eq!(
+                idx(data.nf),
+                nf_alloc,
+                "nf mis-allocation: found nf={} but allocated {nf_alloc}",
+                data.nf
+            );
+            assert_eq!(
+                idx(data.nl),
+                nl_alloc,
+                "nl mis-allocation: found nl={} but allocated {nl_alloc}",
+                data.nl
+            );
+            assert_eq!(
+                idx(data.nefc),
+                nefc_alloc,
+                "nefc mis-allocation: found nefc={} but allocated {nefc_alloc}",
+                data.nefc
+            );
+            if data.nefc > 0 {
+                let last = idx(data.nefc) - 1;
+                let nj_actual = data.efc_J_rownnz[last] + data.efc_J_rowadr[last];
+                assert_eq!(
+                    data.nJ, nj_actual,
+                    "constraint Jacobian mis-allocation: found nJ={nj_actual} but allocated {}",
+                    data.nJ
+                );
+            }
+        } else {
+            assert!(
+                idx(data.nefc) <= nefc_alloc,
+                "nefc under-allocation: found nefc={} but allocated only {nefc_alloc}",
+                data.nefc
             );
         }
 
-        if need_diag {
-            diag_approx(
-                model,
-                data,
-                if con_diag_mark.is_some() {
-                    Some(&con_diag)
-                } else {
-                    None
-                },
-            );
-        }
-        if !is_metric(model) {
-            make_impedance(model, data);
-        }
-    }
+        data.maxuse_con = data.maxuse_con.max(data.ncon);
+        data.maxuse_efc = data.maxuse_efc.max(data.nefc);
 
-    if let Some(mark) = con_diag_mark {
-        let _ = data.arena.free_stack(mark);
-    }
+        if data.nefc > 0 {
+            if sparse {
+                let nefc = idx(data.nefc);
+                super_sparse(
+                    nefc,
+                    &mut data.efc_J_rowsuper,
+                    &data.efc_J_rownnz,
+                    &data.efc_J_rowadr,
+                    &data.efc_J_colind,
+                );
+            }
+
+            if need_diag {
+                diag_approx(
+                    model,
+                    data,
+                    if con_diag_mark.is_some() {
+                        Some(&scratch.con_diag)
+                    } else {
+                        None
+                    },
+                );
+            }
+            if !is_metric(model) {
+                make_impedance(model, data);
+            }
+        }
+
+        if let Some(mark) = con_diag_mark {
+            let _ = data.arena.free_stack(mark);
+        }
+    });
 }
 
 /// Symbolic phase of `Y = J * M^{-1/2}` (`makeYSymbolic`).
-fn make_y_symbolic(model: &MjModel, data: &mut MjData) {
+fn make_y_symbolic(model: &MjModel, data: &mut MjData, scratch: &mut ConstraintScratch) {
     let nefc = idx(data.nefc);
     let nv = mjsize_usize(model.nv);
 
@@ -4638,7 +4838,7 @@ fn make_y_symbolic(model: &MjModel, data: &mut MjData) {
 
         let mark = data.arena.mark_stack();
         record_stack_alloc::<i32>(data, nv);
-        let mut marker = vec![0_i32; nv];
+        reuse_zero(&mut scratch.marker, nv);
         let ny = count_y(
             &mut data.efc_Y_rownnz,
             &mut data.efc_Y_rowadr,
@@ -4650,7 +4850,7 @@ fn make_y_symbolic(model: &MjModel, data: &mut MjData) {
             &model.M_rownnz,
             &model.M_rowadr,
             &model.M_colind,
-            &mut marker,
+            &mut scratch.marker,
         );
         let _ = data.arena.free_stack(mark);
         data.nY = to_i32(ny);
@@ -4693,7 +4893,12 @@ fn make_y_symbolic(model: &MjModel, data: &mut MjData) {
 }
 
 /// Numeric phase of `Y = J * M^{-1/2}` (`makeYNumeric`).
-fn make_y_numeric(model: &MjModel, data: &mut MjData, flg_diagexact: bool) {
+fn make_y_numeric(
+    model: &MjModel,
+    data: &mut MjData,
+    flg_diagexact: bool,
+    scratch: &mut ConstraintScratch,
+) {
     let nefc = idx(data.nefc);
     let nv = mjsize_usize(model.nv);
     let sparse = is_sparse(model);
@@ -4704,13 +4909,13 @@ fn make_y_numeric(model: &MjModel, data: &mut MjData, flg_diagexact: bool) {
 
     let mark = data.arena.mark_stack();
     record_stack_alloc::<Real>(data, nv);
-    let mut sqrt_inv_d = vec![0.0 as Real; nv];
+    reuse_zero(&mut scratch.sqrt_inv_d, nv);
     let use_qh = eff_use_qh(data);
     {
         let factor = if use_qh { &data.qH } else { &data.qLD };
         for i in 0..nv {
             let diag = idx(model.M_rowadr[i] + model.M_rownnz[i] - 1);
-            sqrt_inv_d[i] = 1.0 / factor[diag].sqrt();
+            scratch.sqrt_inv_d[i] = 1.0 / factor[diag].sqrt();
         }
     }
 
@@ -4740,7 +4945,7 @@ fn make_y_numeric(model: &MjModel, data: &mut MjData, flg_diagexact: bool) {
             &model.M_rownnz,
             &model.M_rowadr,
             &model.M_colind,
-            &sqrt_inv_d,
+            &scratch.sqrt_inv_d,
         );
         if flg_diagexact {
             for i in 0..nefc {
@@ -4754,7 +4959,7 @@ fn make_y_numeric(model: &MjModel, data: &mut MjData, flg_diagexact: bool) {
         solve_m2_impl(
             &mut data.efc_Y,
             &data.efc_J,
-            &sqrt_inv_d,
+            &scratch.sqrt_inv_d,
             factor,
             nv,
             nefc,
@@ -4775,7 +4980,7 @@ fn make_y_numeric(model: &MjModel, data: &mut MjData, flg_diagexact: bool) {
 }
 
 /// Symbolic phase of `AR = Y * Y' + diag(R)` (`makeARSymbolic`).
-fn make_ar_symbolic(model: &MjModel, data: &mut MjData) {
+fn make_ar_symbolic(model: &MjModel, data: &mut MjData, scratch: &mut ConstraintScratch) {
     let nefc = idx(data.nefc);
     let nv = mjsize_usize(model.nv);
 
@@ -4787,19 +4992,19 @@ fn make_ar_symbolic(model: &MjModel, data: &mut MjData) {
         record_stack_alloc::<i32>(data, ny);
         record_stack_alloc::<i32>(data, nv);
 
-        let mut yt_rownnz = vec![0_i32; nv];
-        let mut yt_rowadr = vec![0_i32; nv];
-        let mut yt_colind = vec![0_i32; ny];
-        let mut yt_rowsuper = vec![0_i32; nv];
+        reuse_zero(&mut scratch.yt_rownnz, nv);
+        reuse_zero(&mut scratch.yt_rowadr, nv);
+        reuse_zero(&mut scratch.yt_colind, ny);
+        reuse_zero(&mut scratch.yt_rowsuper, nv);
         transpose_sparse(
             None,
             &[],
             nefc,
             nv,
-            Some(&mut yt_rownnz),
-            &mut yt_rowadr,
-            &mut yt_colind,
-            Some(&mut yt_rowsuper),
+            Some(&mut scratch.yt_rownnz),
+            &mut scratch.yt_rowadr,
+            &mut scratch.yt_colind,
+            Some(&mut scratch.yt_rowsuper),
             &data.efc_Y_rownnz,
             &data.efc_Y_rowadr,
             &data.efc_Y_colind,
@@ -4817,18 +5022,18 @@ fn make_ar_symbolic(model: &MjModel, data: &mut MjData) {
         data.efc_AR_rowadr.resize(nefc, 0);
 
         record_stack_alloc::<i32>(data, nefc);
-        let mut diagind = vec![0_i32; nefc];
+        reuse_zero(&mut scratch.diagind, nefc);
         let na = sqr_mat_td_sparse_symbolic(
             &mut data.efc_AR_rownnz,
             &mut data.efc_AR_rowadr,
             None,
-            Some(&mut diagind),
+            Some(&mut scratch.diagind),
             nv,
             nefc,
-            &yt_rownnz,
-            &yt_rowadr,
-            &yt_colind,
-            Some(&yt_rowsuper),
+            &scratch.yt_rownnz,
+            &scratch.yt_rowadr,
+            &scratch.yt_colind,
+            Some(&scratch.yt_rowsuper),
             &data.efc_Y_rownnz,
             &data.efc_Y_rowadr,
             &data.efc_Y_colind,
@@ -4851,13 +5056,13 @@ fn make_ar_symbolic(model: &MjModel, data: &mut MjData) {
             &mut data.efc_AR_rownnz,
             &mut data.efc_AR_rowadr,
             Some(&mut data.efc_AR_colind),
-            Some(&mut diagind),
+            Some(&mut scratch.diagind),
             nv,
             nefc,
-            &yt_rownnz,
-            &yt_rowadr,
-            &yt_colind,
-            Some(&yt_rowsuper),
+            &scratch.yt_rownnz,
+            &scratch.yt_rowadr,
+            &scratch.yt_colind,
+            Some(&scratch.yt_rowsuper),
             &data.efc_Y_rownnz,
             &data.efc_Y_rowadr,
             &data.efc_Y_colind,
@@ -4879,7 +5084,7 @@ fn make_ar_symbolic(model: &MjModel, data: &mut MjData) {
 }
 
 /// Numeric phase of `AR = Y * Y' + diag(R)` (`makeARNumeric`).
-fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
+fn make_ar_numeric(model: &MjModel, data: &mut MjData, scratch: &mut ConstraintScratch) {
     let nefc = idx(data.nefc);
     let nv = mjsize_usize(model.nv);
     let sparse = is_sparse(model);
@@ -4897,18 +5102,18 @@ fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
         record_stack_alloc::<i32>(data, ny);
         record_stack_alloc::<Real>(data, ny);
 
-        let mut yt_rownnz = vec![0_i32; nv];
-        let mut yt_rowadr = vec![0_i32; nv];
-        let mut yt_colind = vec![0_i32; ny];
-        let mut yt = vec![0.0 as Real; ny];
+        reuse_zero(&mut scratch.yt_rownnz, nv);
+        reuse_zero(&mut scratch.yt_rowadr, nv);
+        reuse_zero(&mut scratch.yt_colind, ny);
+        reuse_zero(&mut scratch.yt, ny);
         transpose_sparse(
-            Some(&mut yt),
+            Some(&mut scratch.yt),
             &data.efc_Y,
             nefc,
             nv,
-            Some(&mut yt_rownnz),
-            &mut yt_rowadr,
-            &mut yt_colind,
+            Some(&mut scratch.yt_rownnz),
+            &mut scratch.yt_rowadr,
+            &mut scratch.yt_colind,
             None,
             &data.efc_Y_rownnz,
             &data.efc_Y_rowadr,
@@ -4917,7 +5122,7 @@ fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
         );
 
         record_stack_alloc::<i32>(data, nefc);
-        let mut diagind = vec![0_i32; nefc];
+        reuse_zero(&mut scratch.diagind, nefc);
         for i in 0..nefc {
             let mut adr = idx(data.efc_AR_rowadr[i]);
             let end = adr + idx(data.efc_AR_rownnz[i]);
@@ -4925,7 +5130,7 @@ fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
             while adr < end && data.efc_AR_colind[adr] < i_i32 {
                 adr += 1;
             }
-            diagind[i] = to_i32(adr);
+            scratch.diagind[i] = to_i32(adr);
         }
 
         sqr_mat_td_sparse_numeric(
@@ -4934,11 +5139,11 @@ fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
             &data.efc_AR_rownnz,
             &data.efc_AR_rowadr,
             &data.efc_AR_colind,
-            Some(&diagind),
-            &yt,
-            &yt_rownnz,
-            &yt_rowadr,
-            &yt_colind,
+            Some(&scratch.diagind),
+            &scratch.yt,
+            &scratch.yt_rownnz,
+            &scratch.yt_rowadr,
+            &scratch.yt_colind,
             &data.efc_Y,
             &data.efc_Y_rownnz,
             &data.efc_Y_rowadr,
@@ -4949,13 +5154,13 @@ fn make_ar_numeric(model: &MjModel, data: &mut MjData) {
         );
 
         for i in 0..nefc {
-            data.efc_AR[idx(diagind[i])] += data.efc_R[i];
+            data.efc_AR[idx(scratch.diagind[i])] += data.efc_R[i];
         }
     } else {
         record_stack_alloc::<Real>(data, nv * nefc);
-        let mut yt = vec![0.0 as Real; nv * nefc];
-        transpose(&mut yt, &data.efc_Y, nefc, nv);
-        sqr_mat_td(&mut data.efc_AR, &yt, None, nv, nefc);
+        reuse_zero(&mut scratch.yt, nv * nefc);
+        transpose(&mut scratch.yt, &data.efc_Y, nefc, nv);
+        sqr_mat_td(&mut data.efc_AR, &scratch.yt, None, nv, nefc);
         for r in 0..nefc {
             data.efc_AR[r * (nefc + 1)] += data.efc_R[r];
         }
@@ -4974,35 +5179,36 @@ pub fn project_constraint(model: &MjModel, data: &mut MjData) {
 
     let dual = is_dual(model);
     let diagexact = model_enabled(model, EnableFlags::DIAGEXACT);
-
-    if is_metric(model) {
-        if dual || diagexact {
-            make_y_symbolic(model, data);
-            if dual && data.nefc > 0 {
-                make_ar_symbolic(model, data);
-            }
-        }
+    if !dual && !diagexact {
         return;
     }
 
-    if dual || diagexact {
-        make_y_symbolic(model, data);
-        if data.nefc > 0 {
-            make_y_numeric(model, data, diagexact);
+    with_slot::<ConstraintScratch, _>(data, SLOT_CONSTRAINT, |data, scratch| {
+        if is_metric(model) {
+            make_y_symbolic(model, data, scratch);
+            if dual && data.nefc > 0 {
+                make_ar_symbolic(model, data, scratch);
+            }
+            return;
         }
-    }
 
-    if diagexact && data.nefc > 0 {
-        make_impedance(model, data);
-        refresh_island_dr(data, idx(data.nefc));
-    }
-
-    if dual && data.nefc > 0 {
-        make_ar_symbolic(model, data);
+        make_y_symbolic(model, data, scratch);
         if data.nefc > 0 {
-            make_ar_numeric(model, data);
+            make_y_numeric(model, data, diagexact, scratch);
         }
-    }
+
+        if diagexact && data.nefc > 0 {
+            make_impedance(model, data);
+            refresh_island_dr(data, idx(data.nefc));
+        }
+
+        if dual && data.nefc > 0 {
+            make_ar_symbolic(model, data, scratch);
+            if data.nefc > 0 {
+                make_ar_numeric(model, data, scratch);
+            }
+        }
+    });
 }
 
 /// Add relative contact surface velocity to contact rows of `efc_vel` (`addSurfaceVel`).

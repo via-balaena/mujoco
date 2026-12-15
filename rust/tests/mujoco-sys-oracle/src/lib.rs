@@ -1,7 +1,9 @@
 //! Safe RAII test-only wrapper around the in-tree C MuJoCo 4.1+ oracle (`build/lib/libmujoco`).
 #![allow(clippy::similar_names)]
 
+mod alloc_counter;
 mod batch;
+pub use alloc_counter::{AllocDelta, AllocSnapshot, CountingAlloc};
 pub use batch::OracleBatch;
 
 use core::fmt;

@@ -24,6 +24,7 @@ use crate::math::{
     add_scl3, add_to_scl3, add_to3, dist3, dot3, mju_clip, mju_max, mju_min, mul_mat_t_mat3,
     mul_mat_t_vec3, mul_mat_vec3, norm3, normalize3, scl3, sub3, zero3,
 };
+use crate::scratch::{SLOT_GJK, with_slot};
 use crate::spatial::cross;
 
 /// Maximum raw surface seeds collected per collision pair (`kMaxSdfSeeds`).
@@ -857,6 +858,13 @@ struct SdfSeed {
     h_local: Real,
     side: usize,
     elem: i32,
+}
+
+/// Reusable per-`MjData` seed and polish candidate buffers for SDF narrowphase collision.
+#[derive(Default)]
+struct SdfScratch {
+    raw: Vec<SdfSeed>,
+    cand: Vec<SdfSeed>,
 }
 
 /// Bounded seed accumulator with `O(1)` rejection of shallower entries once full (`SdfSeedBuf`).
@@ -2559,76 +2567,95 @@ fn collide_sdf_pair(
     let tol = contact_tol(sg1.rbound, sg2.rbound);
     let mut r_merge = mju_max(tol, f64_to_real(0.03) * r_ref);
 
-    let mut raw = vec![SdfSeed::default(); MAX_SDF_SEEDS];
-    let half_cap = MAX_SDF_SEEDS / 2;
-
-    // Reserve half the raw seed pool per side so one side cannot crowd out the other.
-    let n1 = {
-        let mut buf1 = SdfSeedBuf::new(&mut raw[..half_cap]);
-        seed_geom_against_target(
-            model, data, &sg1, &sg2, r_ref, margin, n_polish, false, &mut buf1,
-        );
-        buf1.count
-    };
-    let n2 = {
-        let mut buf2 = SdfSeedBuf::new(&mut raw[n1..n1 + half_cap]);
-        seed_geom_against_target(
-            model, data, &sg2, &sg1, r_ref, margin, n_polish, true, &mut buf2,
-        );
-        buf2.count
-    };
-    let nraw = n1 + n2;
-    if nraw == 0 {
-        return 0;
-    }
-
-    let mut best_i = 0_usize;
-    for i in 1..nraw {
-        if raw[i].dist < raw[best_i].dist {
-            best_i = i;
+    with_slot::<SdfScratch, _>(data, SLOT_GJK, |data, sc| {
+        if sc.raw.len() < MAX_SDF_SEEDS {
+            sc.raw.resize(MAX_SDF_SEEDS, SdfSeed::default());
         }
-    }
-    let w_tan = mju_min(
-        min_tangent_half_width(&sg1, &raw[best_i].normal),
-        min_tangent_half_width(&sg2, &raw[best_i].normal),
-    );
-    if w_tan < MJ_MAXVAL {
-        r_merge = mju_max(tol, mju_min(r_merge, f64_to_real(0.8) * w_tan));
-    }
+        let half_cap = MAX_SDF_SEEDS / 2;
 
-    if n_polish == 0 {
-        return reduce_and_emit(con, None, &raw[..nraw], margin, tol, r_merge, MJ_MAXCONPAIR);
-    }
-
-    let mut cand = vec![SdfSeed::default(); MAX_SDF_CAND];
-    let ncand =
-        select_polish_candidates(&mut raw[..nraw], margin, r_merge, MJ_MAXCONPAIR, &mut cand);
-    let mut nactive = 0_usize;
-    for k in 0..ncand {
-        let mut sc = cand[k];
-        let is_side2 = sc.side != 0;
-        let (src, dst) = if is_side2 { (&sg2, &sg1) } else { (&sg1, &sg2) };
-        polish_seed(
-            model, data, src, dst, is_side2, r_ref, margin, n_polish, &mut sc,
-        );
-        if !is_bad(sc.dist) && sc.dist < margin {
-            cand[nactive] = sc;
-            nactive += 1;
+        // Reserve half the raw seed pool per side so one side cannot crowd out the other.
+        let n1 = {
+            let mut buf1 = SdfSeedBuf::new(&mut sc.raw[..half_cap]);
+            seed_geom_against_target(
+                model, data, &sg1, &sg2, r_ref, margin, n_polish, false, &mut buf1,
+            );
+            buf1.count
+        };
+        let n2 = {
+            let mut buf2 = SdfSeedBuf::new(&mut sc.raw[n1..n1 + half_cap]);
+            seed_geom_against_target(
+                model, data, &sg2, &sg1, r_ref, margin, n_polish, true, &mut buf2,
+            );
+            buf2.count
+        };
+        let nraw = n1 + n2;
+        if nraw == 0 {
+            return 0;
         }
-    }
-    if nactive == 0 {
-        0
-    } else {
-        reduce_and_emit(
-            con,
-            None,
-            &cand[..nactive],
+
+        let mut best_i = 0_usize;
+        for i in 1..nraw {
+            if sc.raw[i].dist < sc.raw[best_i].dist {
+                best_i = i;
+            }
+        }
+        let w_tan = mju_min(
+            min_tangent_half_width(&sg1, &sc.raw[best_i].normal),
+            min_tangent_half_width(&sg2, &sc.raw[best_i].normal),
+        );
+        if w_tan < MJ_MAXVAL {
+            r_merge = mju_max(tol, mju_min(r_merge, f64_to_real(0.8) * w_tan));
+        }
+
+        if n_polish == 0 {
+            return reduce_and_emit(
+                con,
+                None,
+                &sc.raw[..nraw],
+                margin,
+                tol,
+                r_merge,
+                MJ_MAXCONPAIR,
+            );
+        }
+
+        if sc.cand.len() < MAX_SDF_CAND {
+            sc.cand.resize(MAX_SDF_CAND, SdfSeed::default());
+        }
+        let ncand = select_polish_candidates(
+            &mut sc.raw[..nraw],
             margin,
-            tol,
             r_merge,
             MJ_MAXCONPAIR,
-        )
-    }
+            &mut sc.cand[..MAX_SDF_CAND],
+        );
+        let mut nactive = 0_usize;
+        for k in 0..ncand {
+            let mut seed = sc.cand[k];
+            let is_side2 = seed.side != 0;
+            let (src, dst) = if is_side2 { (&sg2, &sg1) } else { (&sg1, &sg2) };
+            polish_seed(
+                model, data, src, dst, is_side2, r_ref, margin, n_polish, &mut seed,
+            );
+            if !is_bad(seed.dist) && seed.dist < margin {
+                sc.cand[nactive] = seed;
+                nactive += 1;
+            }
+        }
+        if nactive == 0 {
+            0
+        } else {
+            reduce_and_emit(
+                con,
+                None,
+                &sc.cand[..nactive],
+                margin,
+                tol,
+                r_merge,
+                MJ_MAXCONPAIR,
+            )
+        }
+    })
 }
 
 /// Test a heightfield geom `g1` and an SDF geom `g2` for collision (`mjc_HFieldSDF`).
@@ -2905,120 +2932,131 @@ pub fn flex_sdf(
     let tol = contact_tol(sg.rbound, flex_r);
     let mut r_merge = mju_max(tol, f64_to_real(0.03) * r_ref);
 
-    let mut raw = vec![SdfSeed::default(); MAX_SDF_SEEDS];
-    let nraw = {
-        let mut buf = SdfSeedBuf::new(&mut raw);
-        if let Ok(bvhadr) = usize::try_from(bvhadr_i32) {
-            let world_pos = [0.0 as Real; 3];
-            let world_mat: [Real; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-            let cull = init_box_cull(&world_pos, &world_mat, &sg, mju_max(0.0, margin));
+    with_slot::<SdfScratch, _>(data, SLOT_GJK, |data, sc| {
+        if sc.raw.len() < MAX_SDF_SEEDS {
+            sc.raw.resize(MAX_SDF_SEEDS, SdfSeed::default());
+        }
+        let nraw = {
+            let mut buf = SdfSeedBuf::new(&mut sc.raw[..MAX_SDF_SEEDS]);
+            if let Ok(bvhadr) = usize::try_from(bvhadr_i32) {
+                let world_pos = [0.0 as Real; 3];
+                let world_mat: [Real; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                let cull = init_box_cull(&world_pos, &world_mat, &sg, mju_max(0.0, margin));
 
-            let nbvhstatic = mjsize_usize(model.nbvhstatic);
-            let dyn_base = 6 * bvhadr.saturating_sub(nbvhstatic);
-            let mark_bvh = model.vis.global.bvactive != 0;
+                let nbvhstatic = mjsize_usize(model.nbvhstatic);
+                let dyn_base = 6 * bvhadr.saturating_sub(nbvhstatic);
+                let mark_bvh = model.vis.global.bvactive != 0;
 
-            let mut stk = [0_usize; MAX_TREE_STACK];
-            let mut sp = 1_usize;
-            stk[0] = 0;
+                let mut stk = [0_usize; MAX_TREE_STACK];
+                let mut sp = 1_usize;
+                stk[0] = 0;
 
-            while sp > 0 {
-                sp -= 1;
-                let u = stk[sp];
-                let node_box = slice6(&data.bvh_aabb_dyn, dyn_base + 6 * u);
-                if !box_cull_overlaps(&cull, &node_box) {
-                    continue;
-                }
+                while sp > 0 {
+                    sp -= 1;
+                    let u = stk[sp];
+                    let node_box = slice6(&data.bvh_aabb_dyn, dyn_base + 6 * u);
+                    if !box_cull_overlaps(&cull, &node_box) {
+                        continue;
+                    }
 
-                let elemid_i32 = model.bvh_nodeid[bvhadr + u];
-                if let Ok(elem_u) = usize::try_from(elemid_i32) {
-                    let active = eval_flex_elem(
-                        model, data, &sg, f, dim, elem_u, r_ref, margin, n_polish, &mut buf,
-                    );
-                    if mark_bvh && active {
+                    let elemid_i32 = model.bvh_nodeid[bvhadr + u];
+                    if let Ok(elem_u) = usize::try_from(elemid_i32) {
+                        let active = eval_flex_elem(
+                            model, data, &sg, f, dim, elem_u, r_ref, margin, n_polish, &mut buf,
+                        );
+                        if mark_bvh && active {
+                            data.bvh_active[bvhadr + u] = true;
+                        }
+                        continue;
+                    }
+
+                    if mark_bvh {
                         data.bvh_active[bvhadr + u] = true;
                     }
-                    continue;
+                    let c0 = model.bvh_child[2 * (bvhadr + u)];
+                    let c1 = model.bvh_child[2 * (bvhadr + u) + 1];
+                    if let Ok(c0u) = usize::try_from(c0)
+                        && sp < MAX_TREE_STACK
+                    {
+                        stk[sp] = c0u;
+                        sp += 1;
+                    }
+                    if let Ok(c1u) = usize::try_from(c1)
+                        && sp < MAX_TREE_STACK
+                    {
+                        stk[sp] = c1u;
+                        sp += 1;
+                    }
                 }
-
-                if mark_bvh {
-                    data.bvh_active[bvhadr + u] = true;
-                }
-                let c0 = model.bvh_child[2 * (bvhadr + u)];
-                let c1 = model.bvh_child[2 * (bvhadr + u) + 1];
-                if let Ok(c0u) = usize::try_from(c0)
-                    && sp < MAX_TREE_STACK
-                {
-                    stk[sp] = c0u;
-                    sp += 1;
-                }
-                if let Ok(c1u) = usize::try_from(c1)
-                    && sp < MAX_TREE_STACK
-                {
-                    stk[sp] = c1u;
-                    sp += 1;
+            } else {
+                let elemnum = idx(model.flex_elemnum[f]);
+                for e in 0..elemnum {
+                    let _ = eval_flex_elem(
+                        model, data, &sg, f, dim, e, r_ref, margin, n_polish, &mut buf,
+                    );
                 }
             }
-        } else {
-            let elemnum = idx(model.flex_elemnum[f]);
-            for e in 0..elemnum {
-                let _ = eval_flex_elem(
-                    model, data, &sg, f, dim, e, r_ref, margin, n_polish, &mut buf,
-                );
+            buf.count
+        };
+
+        if nraw == 0 {
+            return 0;
+        }
+
+        let mut best_i = 0_usize;
+        for i in 1..nraw {
+            if sc.raw[i].dist < sc.raw[best_i].dist {
+                best_i = i;
             }
         }
-        buf.count
-    };
-
-    if nraw == 0 {
-        return 0;
-    }
-
-    let mut best_i = 0_usize;
-    for i in 1..nraw {
-        if raw[i].dist < raw[best_i].dist {
-            best_i = i;
+        let w_tan = min_tangent_half_width(&sg, &sc.raw[best_i].normal);
+        if w_tan < MJ_MAXVAL {
+            r_merge = mju_max(tol, mju_min(r_merge, f64_to_real(0.8) * w_tan));
         }
-    }
-    let w_tan = min_tangent_half_width(&sg, &raw[best_i].normal);
-    if w_tan < MJ_MAXVAL {
-        r_merge = mju_max(tol, mju_min(r_merge, f64_to_real(0.8) * w_tan));
-    }
 
-    if n_polish == 0 {
-        return reduce_and_emit(
-            con,
-            Some(elem),
-            &raw[..nraw],
+        if n_polish == 0 {
+            return reduce_and_emit(
+                con,
+                Some(elem),
+                &sc.raw[..nraw],
+                margin,
+                tol,
+                r_merge,
+                MJ_MAXCONPAIR,
+            );
+        }
+
+        if sc.cand.len() < MAX_SDF_CAND {
+            sc.cand.resize(MAX_SDF_CAND, SdfSeed::default());
+        }
+        let ncand = select_polish_candidates(
+            &mut sc.raw[..nraw],
             margin,
-            tol,
             r_merge,
             MJ_MAXCONPAIR,
+            &mut sc.cand[..MAX_SDF_CAND],
         );
-    }
-
-    let mut cand = vec![SdfSeed::default(); MAX_SDF_CAND];
-    let ncand =
-        select_polish_candidates(&mut raw[..nraw], margin, r_merge, MJ_MAXCONPAIR, &mut cand);
-    let mut nactive = 0_usize;
-    for k in 0..ncand {
-        let mut sc = cand[k];
-        polish_flex_seed(model, data, &sg, f, dim, n_polish, r_ref, &mut sc);
-        if !is_bad(sc.dist) && sc.dist < margin {
-            cand[nactive] = sc;
-            nactive += 1;
+        let mut nactive = 0_usize;
+        for k in 0..ncand {
+            let mut seed = sc.cand[k];
+            polish_flex_seed(model, data, &sg, f, dim, n_polish, r_ref, &mut seed);
+            if !is_bad(seed.dist) && seed.dist < margin {
+                sc.cand[nactive] = seed;
+                nactive += 1;
+            }
         }
-    }
-    if nactive == 0 {
-        0
-    } else {
-        reduce_and_emit(
-            con,
-            Some(elem),
-            &cand[..nactive],
-            margin,
-            tol,
-            r_merge,
-            MJ_MAXCONPAIR,
-        )
-    }
+        if nactive == 0 {
+            0
+        } else {
+            reduce_and_emit(
+                con,
+                Some(elem),
+                &sc.cand[..nactive],
+                margin,
+                tol,
+                r_merge,
+                MJ_MAXCONPAIR,
+            )
+        }
+    })
 }

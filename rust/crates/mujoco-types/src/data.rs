@@ -11,6 +11,55 @@ use crate::scalar::{MJ_MINAWAKE, MJ_NIMP, MJ_NISLAND, MJ_NREF, MJ_NSOLVER, MjSiz
 /// Fully awake `tree_asleep` countdown (`-(1 + mjMINAWAKE) = -11`).
 pub const MJ_TREE_AWAKE: i32 = -(1 + MJ_MINAWAKE);
 
+/// Number of independent per-subsystem scratch slots stored on [`MjDataScratch`].
+pub const MJ_NSCRATCH_SLOTS: usize = 13;
+
+/// Ephemeral per-subsystem reusable scratch cache carried by [`MjData`].
+///
+/// Cloning produces an empty cache (transient scratch is never duplicated), `serde` skips it,
+/// and [`PartialEq`] ignores it so simulation state semantics are unaffected.
+#[derive(Default)]
+pub struct MjDataScratch {
+    slots: [Option<Box<dyn core::any::Any + Send + Sync>>; MJ_NSCRATCH_SLOTS],
+}
+
+impl MjDataScratch {
+    /// Take the cached scratch value in `slot`, lazily allocating `T::default()` on first use.
+    #[inline]
+    pub fn take_slot<T: Default + Send + Sync + 'static>(&mut self, slot: usize) -> Box<T> {
+        if let Some(boxed) = self.slots[slot].take()
+            && let Ok(typed) = boxed.downcast::<T>()
+        {
+            return typed;
+        }
+        Box::new(T::default())
+    }
+
+    /// Return a previously taken scratch value to `slot` without heap allocation.
+    #[inline]
+    pub fn put_slot<T: Send + Sync + 'static>(&mut self, slot: usize, val: Box<T>) {
+        self.slots[slot] = Some(val);
+    }
+}
+
+impl Clone for MjDataScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for MjDataScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MjDataScratch(..)")
+    }
+}
+
+impl PartialEq for MjDataScratch {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[inline]
 fn mjsize_to_usize(n: MjSize) -> usize {
     usize::try_from(n.max(0)).unwrap_or(0)
@@ -303,6 +352,10 @@ macro_rules! define_mjdata_struct {
 
             /// Compilation signature copied from [`MjModel::signature`] (`signature`).
             pub signature: u64,
+
+            /// Ephemeral per-subsystem scratch cache for zero-allocation steady-state stepping.
+            #[cfg_attr(feature = "serde", serde(skip))]
+            pub scratch: MjDataScratch,
         }
 
         impl MjData {
@@ -400,6 +453,7 @@ macro_rules! define_mjdata_struct {
                         $afield: Vec::new(),
                     )+
                     signature: model.signature,
+                    scratch: MjDataScratch::default(),
                 };
                 data.nbuffer = nbuffer;
                 data.plugin.copy_from_slice(&model.plugin);

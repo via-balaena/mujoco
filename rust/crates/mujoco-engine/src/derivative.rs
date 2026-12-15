@@ -30,16 +30,17 @@ use crate::core_util::{
     MJ_MAX_FLEX_INTERP_W, MJ_ROD_HINGE_SIZE, MJ_SHELL_BEND_SIZE, actuator_damping, body_chain,
     cdof_slide_is_eye, contact_body_weight, dcmotor_resistance, dcmotor_slots,
     eff_flex_contact_possible, eff_flex_damping, eff_flex_possible, flex_cage_edge_num,
-    flex_cage_elem_num, flex_dphi, flex_gather, flex_gather_state, flex_has_stiffness,
-    flex_node_gather, flex_node_scatter, flex_phi, flex_scatter, flex_simple, geom_semi_axes,
-    is_free_body, is_sparse, is_zero, jac_body_com, jac_geom, jac_sparse, model_disabled,
-    model_enabled, object_velocity, read_fluid_geom_interaction, rod_has_twist, tendon_cable,
-    x_poly_force,
+    flex_cage_elem_num, flex_dphi, flex_gather_state, flex_gather_with_scratch, flex_has_stiffness,
+    flex_node_gather, flex_node_scatter, flex_phi, flex_scatter_with_scratch, flex_simple,
+    geom_semi_axes, is_free_body, is_sparse, is_zero, jac_body_com, jac_geom, jac_sparse,
+    model_disabled, model_enabled, object_velocity, read_fluid_geom_interaction, rod_has_twist,
+    tendon_cable, x_poly_force,
 };
 use crate::flex_util::{
-    dihedral_angle_grad, flex_cage_edge_len0, flex_cage_hessian, flex_cage_hessian_mul,
-    flex_cage_topo_model, flex_hessian, flex_hessian_mul, rod_chain, rod_hinge, rod_hinge_vert,
-    rod_hinge_weights, rod_pair, rod_pair_prm, rod_pair_weights, rod_single_kb0, shell_bend_patch,
+    FlexCageTopoScratch, RodChainWork, dihedral_angle_grad, flex_cage_edge_len0, flex_cage_hessian,
+    flex_cage_hessian_mul, flex_cage_topo_model_into, flex_hessian, flex_hessian_mul,
+    rod_chain_with_scratch, rod_hinge, rod_hinge_vert, rod_hinge_weights, rod_pair, rod_pair_prm,
+    rod_pair_weights, rod_single_kb0, shell_bend_patch,
 };
 use crate::forward::next_activation;
 use crate::math::{
@@ -47,6 +48,7 @@ use crate::math::{
     mul_mat_mat3, mul_mat_t_mat, mul_mat_t_mat3, mul_mat_vec, mul_mat_vec3, norm3, normalize3, scl,
     scl_in_place, sub_from, sub_from3, sub3, symmetrize, transpose,
 };
+use crate::scratch::{SLOT_DERIV, reuse_cap, reuse_fill, reuse_slice, reuse_zero, with_slot};
 use crate::sleep::actuator_sleep_state;
 use crate::sparse::add_to_scl_sparse_inc;
 use crate::spatial::{
@@ -72,6 +74,120 @@ const DCMOTOR_SAT_FORCE: u8 = 1;
 const DCMOTOR_SAT_VOLT: u8 = 2;
 /// `DC` motor current slew `dimax` saturation bitflag (`DCMOTOR_SAT_DIMAX`).
 const DCMOTOR_SAT_DIMAX: u8 = 4;
+
+#[derive(Default)]
+struct RneScratch {
+    dcvel: Vec<Real>,
+    dcdofdot: Vec<Real>,
+    dcacc: Vec<Real>,
+    dcfrcbody: Vec<Real>,
+    tmp_frc: Vec<Real>,
+    row: Vec<Real>,
+}
+
+#[derive(Default)]
+struct GyroScratch {
+    cand: Vec<bool>,
+    rem_adr: Vec<usize>,
+    rem_tree: Vec<usize>,
+}
+
+#[derive(Default)]
+struct InterpScratch {
+    xpos: Vec<Real>,
+    xpos_c: Vec<Real>,
+    k_rot_cell: Vec<Real>,
+    fast_tmp: Vec<Real>,
+    j_rownnz: Vec<i32>,
+    j_rowadr: Vec<i32>,
+    j_val: Vec<Real>,
+    j_colind: Vec<i32>,
+    chain_colind: Vec<i32>,
+    blk_jac: Vec<Real>,
+    jv_buf: Vec<Real>,
+    bjv_buf: Vec<Real>,
+}
+
+#[derive(Default)]
+struct FlexMulScratch {
+    cage_topo: FlexCageTopoScratch,
+    xpos: Vec<Real>,
+    rest: Vec<Real>,
+    diag: Vec<Real>,
+    offdiag: Vec<Real>,
+    wvec: Vec<Real>,
+    wres: Vec<Real>,
+    gdotv: Vec<Real>,
+    tau: Vec<Real>,
+    node_buf: Vec<Real>,
+    rod_w: Vec<Real>,
+    rod_work: RodChainWork,
+}
+
+#[derive(Default)]
+struct StiffPatternScratch {
+    active: Vec<bool>,
+    interp_proc: Vec<bool>,
+    bodyslot: Vec<i32>,
+    vslot: Vec<i32>,
+    nslot: Vec<i32>,
+    vdof: Vec<usize>,
+    slotbody: Vec<usize>,
+    ncand: Vec<usize>,
+    mark: Vec<i32>,
+    cadr: Vec<usize>,
+    cand: Vec<i32>,
+    nadr: Vec<usize>,
+    neigh: Vec<i32>,
+    local_rowadr: Vec<i32>,
+    slot_eye: Vec<bool>,
+    badr: Vec<usize>,
+    bchain: Vec<i32>,
+    rbadr: Vec<usize>,
+    rbcur: Vec<usize>,
+    rbody: Vec<usize>,
+    cmark: Vec<i32>,
+}
+
+#[derive(Default)]
+struct StiffValScratch {
+    cage_topo: FlexCageTopoScratch,
+    xpos: Vec<Real>,
+    rest: Vec<Real>,
+    cage_dh: Vec<Real>,
+    cage_oh: Vec<Real>,
+    grads: Vec<[[Real; 3]; 4]>,
+    valid: Vec<bool>,
+    rod_w: Vec<Real>,
+    rod_work: RodChainWork,
+    tmp_bj: Vec<Real>,
+    cpos: Vec<i32>,
+    vjadr: Vec<i32>,
+    vjac: Vec<Real>,
+    njadr: Vec<i32>,
+    njac: Vec<Real>,
+    colpos: Vec<usize>,
+    tmp_all: Vec<Real>,
+}
+
+#[derive(Default)]
+struct FluidScratch {
+    j_mat: Vec<Real>,
+    tmp: Vec<Real>,
+    colind: Vec<i32>,
+    row: Vec<Real>,
+}
+
+#[derive(Default)]
+struct DerivScratch {
+    rne: RneScratch,
+    gyro: GyroScratch,
+    interp: InterpScratch,
+    flex_mul: FlexMulScratch,
+    stiff_pat: StiffPatternScratch,
+    stiff_val: StiffValScratch,
+    fluid: FluidScratch,
+}
 
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -507,37 +623,35 @@ fn com_vel_vel_dense(model: &MjModel, data: &MjData, dcvel: &mut [Real], dcdofdo
 }
 
 /// Subtract dense `d(qfrc_bias) / d(qvel)` from `data.qDeriv` (`mjd_rne_vel_dense`).
-pub fn rne_vel_dense(model: &MjModel, data: &mut MjData) {
+fn rne_vel_dense_with_scratch(model: &MjModel, data: &mut MjData, sc: &mut RneScratch) {
     let nv = mjsize_usize(model.nv);
     let nbody = mjsize_usize(model.nbody);
-    if nv == 0 {
-        return;
-    }
     let stride = 6 * nv;
 
-    let mut dcvel = vec![0.0 as Real; nbody * stride];
-    let mut dcdofdot = vec![0.0 as Real; nv * stride];
-    let mut dcacc = vec![0.0 as Real; nbody * stride];
-    let mut dcfrcbody = vec![0.0 as Real; nbody * stride];
-    let mut tmp_frc = vec![0.0 as Real; stride];
-    let mut row = vec![0.0 as Real; nv];
+    reuse_zero(&mut sc.dcvel, nbody * stride);
+    reuse_zero(&mut sc.dcdofdot, nv * stride);
+    reuse_zero(&mut sc.dcacc, nbody * stride);
+    reuse_zero(&mut sc.dcfrcbody, nbody * stride);
+    reuse_zero(&mut sc.tmp_frc, stride);
+    reuse_zero(&mut sc.row, nv);
 
-    com_vel_vel_dense(model, data, &mut dcvel, &mut dcdofdot);
+    com_vel_vel_dense(model, data, &mut sc.dcvel, &mut sc.dcdofdot);
 
     for i in 1..nbody {
         let parent = idx(model.body_parentid[i]);
-        dcacc.copy_within(parent * stride..(parent + 1) * stride, i * stride);
+        sc.dcacc
+            .copy_within(parent * stride..(parent + 1) * stride, i * stride);
 
         let dof_num = idx(model.body_dofnum[i]);
         if dof_num > 0 {
             let dof_start = idx(model.body_dofadr[i]);
             for j in dof_start..dof_start + dof_num {
                 for k in 0..6 {
-                    dcacc[i * stride + k * nv + j] += data.cdof_dot[j * 6 + k];
+                    sc.dcacc[i * stride + k * nv + j] += data.cdof_dot[j * 6 + k];
                 }
                 add_to_scl(
-                    &mut dcacc[i * stride..(i + 1) * stride],
-                    &dcdofdot[j * stride..(j + 1) * stride],
+                    &mut sc.dcacc[i * stride..(i + 1) * stride],
+                    &sc.dcdofdot[j * stride..(j + 1) * stride],
                     data.qvel[j],
                 );
             }
@@ -547,9 +661,9 @@ pub fn rne_vel_dense(model: &MjModel, data: &mut MjData) {
         let cvel_i = slice6(&data.cvel, 6 * i);
         let dmul = mul_inert_vec_vel(&cinert_i);
         mul_mat_mat(
-            &mut dcfrcbody[i * stride..(i + 1) * stride],
+            &mut sc.dcfrcbody[i * stride..(i + 1) * stride],
             &dmul,
-            &dcacc[i * stride..(i + 1) * stride],
+            &sc.dcacc[i * stride..(i + 1) * stride],
             6,
             6,
             nv,
@@ -563,23 +677,23 @@ pub fn rne_vel_dense(model: &MjModel, data: &mut MjData) {
         add_to(&mut mat, &mat2);
 
         mul_mat_mat(
-            &mut tmp_frc,
+            &mut sc.tmp_frc,
             &mat,
-            &dcvel[i * stride..(i + 1) * stride],
+            &sc.dcvel[i * stride..(i + 1) * stride],
             6,
             6,
             nv,
         );
-        add_to(&mut dcfrcbody[i * stride..(i + 1) * stride], &tmp_frc);
+        add_to(&mut sc.dcfrcbody[i * stride..(i + 1) * stride], &sc.tmp_frc);
     }
 
-    dcfrcbody[..stride].fill(0.0);
+    sc.dcfrcbody[..stride].fill(0.0);
 
     for i in (1..nbody).rev() {
         let parent = idx(model.body_parentid[i]);
         if parent != 0 {
             for k in 0..stride {
-                dcfrcbody[parent * stride + k] += dcfrcbody[i * stride + k];
+                sc.dcfrcbody[parent * stride + k] += sc.dcfrcbody[i * stride + k];
             }
         }
     }
@@ -590,12 +704,26 @@ pub fn rne_vel_dense(model: &MjModel, data: &mut MjData) {
         let end = start + idx(model.D_rownnz[i]);
         for k in 0..6 {
             let base = (body_i * 6 + k) * nv;
-            scl(&mut row, &dcfrcbody[base..base + nv], data.cdof[i * 6 + k]);
+            scl(
+                &mut sc.row,
+                &sc.dcfrcbody[base..base + nv],
+                data.cdof[i * 6 + k],
+            );
             for adr in start..end {
-                data.qDeriv[adr] -= row[idx(model.D_colind[adr])];
+                data.qDeriv[adr] -= sc.row[idx(model.D_colind[adr])];
             }
         }
     }
+}
+
+/// Subtract dense `d(qfrc_bias) / d(qvel)` from `data.qDeriv` (`mjd_rne_vel_dense`).
+pub fn rne_vel_dense(model: &MjModel, data: &mut MjData) {
+    if mjsize_usize(model.nv) == 0 {
+        return;
+    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        rne_vel_dense_with_scratch(model, data, &mut sc.rne);
+    });
 }
 
 // ------------------------- Sparse RNE velocity derivatives -------------------------
@@ -782,7 +910,7 @@ fn com_vel_vel(model: &MjModel, data: &MjData, dcvel: &mut [Real], dcdofdot: &mu
 }
 
 /// Subtract sparse `d(qfrc_bias) / d(qvel)` from `data.qDeriv` (`mjd_rne_vel`).
-fn rne_vel(model: &MjModel, data: &mut MjData) {
+fn rne_vel(model: &MjModel, data: &mut MjData, sc: &mut RneScratch) {
     let mnv = mjsize_usize(model.nv);
     if mnv == 0 {
         return;
@@ -809,14 +937,14 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
         mnv
     };
 
-    let mut dcdofdot = vec![0.0 as Real; 6 * n_d];
-    let mut dcvel = vec![0.0 as Real; 6 * n_b];
-    let mut dcacc = vec![0.0 as Real; 6 * n_b];
-    let mut dcfrcbody = vec![0.0 as Real; 6 * n_b];
-    let mut tmp_b = vec![0.0 as Real; 6 * mnv];
-    let mut row = vec![0.0 as Real; mnv];
+    reuse_zero(&mut sc.dcdofdot, 6 * n_d);
+    reuse_zero(&mut sc.dcvel, 6 * n_b);
+    reuse_zero(&mut sc.dcacc, 6 * n_b);
+    reuse_zero(&mut sc.dcfrcbody, 6 * n_b);
+    reuse_zero(&mut sc.tmp_frc, 6 * mnv);
+    reuse_zero(&mut sc.row, mnv);
 
-    com_vel_vel(model, data, &mut dcvel, &mut dcdofdot);
+    com_vel_vel(model, data, &mut sc.dcvel, &mut sc.dcdofdot);
 
     let mut mat1 = [0.0 as Real; 36];
     let mut mat2 = [0.0 as Real; 36];
@@ -828,7 +956,7 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
             b
         };
 
-        copy_from_parent(model, &mut dcacc, i);
+        copy_from_parent(model, &mut sc.dcacc, i);
 
         let badr_i = idx(model.B_rowadr[i]);
         let bnnz_i = idx(model.B_rownnz[i]);
@@ -843,12 +971,15 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
                 };
                 let jadr = next_madr - (idx(model.dof_Madr[j]) + 1);
                 let dst = 6 * (badr_i + jadr);
-                add_to(&mut dcacc[dst..dst + 6], &data.cdof_dot[6 * j..6 * (j + 1)]);
+                add_to(
+                    &mut sc.dcacc[dst..dst + 6],
+                    &data.cdof_dot[6 * j..6 * (j + 1)],
+                );
 
                 let dadr_j = idx(model.D_rowadr[j]);
                 add_to_scl(
-                    &mut dcacc[6 * badr_i..6 * (badr_i + bnnz_i)],
-                    &dcdofdot[6 * dadr_j..6 * (dadr_j + bnnz_i)],
+                    &mut sc.dcacc[6 * badr_i..6 * (badr_i + bnnz_i)],
+                    &sc.dcdofdot[6 * dadr_j..6 * (dadr_j + bnnz_i)],
                     data.qvel[j],
                 );
             }
@@ -859,8 +990,8 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
         let dmul = mul_inert_vec_vel(&cinert_i);
         transpose(&mut mat1, &dmul, 6, 6);
         mul_mat_mat(
-            &mut dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
-            &dcacc[6 * badr_i..6 * (badr_i + bnnz_i)],
+            &mut sc.dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
+            &sc.dcacc[6 * badr_i..6 * (badr_i + bnnz_i)],
             &mat1,
             bnnz_i,
             6,
@@ -875,21 +1006,21 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
 
         transpose(&mut mat1, &mat, 6, 6);
         mul_mat_mat(
-            &mut tmp_b[..6 * bnnz_i],
-            &dcvel[6 * badr_i..6 * (badr_i + bnnz_i)],
+            &mut sc.tmp_frc[..6 * bnnz_i],
+            &sc.dcvel[6 * badr_i..6 * (badr_i + bnnz_i)],
             &mat1,
             bnnz_i,
             6,
             6,
         );
         add_to(
-            &mut dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
-            &tmp_b[..6 * bnnz_i],
+            &mut sc.dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
+            &sc.tmp_frc[..6 * bnnz_i],
         );
     }
 
     let bnnz_0 = idx(model.B_rownnz[0]);
-    dcfrcbody[..6 * bnnz_0].fill(0.0);
+    sc.dcfrcbody[..6 * bnnz_0].fill(0.0);
 
     for b in (1..nparent).rev() {
         let i = if sleep_filter {
@@ -897,7 +1028,7 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
         } else {
             b
         };
-        add_to_parent(model, &mut dcfrcbody, i);
+        add_to_parent(model, &mut sc.dcfrcbody, i);
     }
 
     for v in 0..nv {
@@ -911,13 +1042,13 @@ fn rne_vel(model: &MjModel, data: &mut MjData) {
         let bnnz_i = idx(model.B_rownnz[i]);
         let dadr_j = idx(model.D_rowadr[j]);
         mul_mat_vec(
-            &mut row[..bnnz_i],
-            &dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
+            &mut sc.row[..bnnz_i],
+            &sc.dcfrcbody[6 * badr_i..6 * (badr_i + bnnz_i)],
             &data.cdof[6 * j..6 * (j + 1)],
             bnnz_i,
             6,
         );
-        sub_from(&mut data.qDeriv[dadr_j..dadr_j + bnnz_i], &row[..bnnz_i]);
+        sub_from(&mut data.qDeriv[dadr_j..dadr_j + bnnz_i], &sc.row[..bnnz_i]);
     }
 }
 
@@ -1091,43 +1222,18 @@ pub fn free_mhat(
     true
 }
 
-/// Collect awake free rigid subtrees whose `6` `DoFs` are completely decoupled from constraints,
-/// flex `CSR` / matrix-free operators, tendon/actuator effective-metric terms, and passive flex
-/// contacts under `Discrete`, writing joint indices into `jnts` and returning the count
-/// (`mjd_freeGyroJoints`).
-pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) -> usize {
+fn free_gyro_joints_with_scratch(
+    model: &MjModel,
+    data: &MjData,
+    jnts: &mut [usize],
+    ncand: usize,
+    sc: &mut GyroScratch,
+) -> usize {
     let ntree = mjsize_usize(model.ntree);
-    if ntree == 0 {
-        return 0;
-    }
-
-    let njnt = mjsize_usize(model.njnt);
-    let mut ncand = 0_usize;
-    for j in 0..njnt {
-        if model.jnt_type[j] != (JointType::Free as i32)
-            || !is_free_body(model, idx(model.jnt_bodyid[j]))
-        {
-            continue;
-        }
-        let adr = idx(model.jnt_dofadr[j]);
-        if data.tree_awake[idx(model.dof_treeid[adr])] == 0 {
-            continue;
-        }
-        if data.nefmK != 0 && (0..6).any(|r| data.efm_K_rownnz[adr + r] != 0) {
-            continue;
-        }
-        jnts[ncand] = j;
-        ncand += 1;
-    }
-
-    if ncand == 0 {
-        return 0;
-    }
-
-    let mut cand = vec![false; ntree];
+    reuse_fill(&mut sc.cand, ntree, false);
     for &j in &jnts[..ncand] {
         let tree = idx(model.dof_treeid[idx(model.jnt_dofadr[j])]);
-        cand[tree] = true;
+        sc.cand[tree] = true;
     }
     let mut nrem = ncand;
 
@@ -1161,8 +1267,8 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
                 let tree_raw = model.body_treeid[idx(b_raw)];
                 if tree_raw >= 0 {
                     let tree = idx(tree_raw);
-                    if cand[tree] {
-                        cand[tree] = false;
+                    if sc.cand[tree] {
+                        sc.cand[tree] = false;
                         nrem -= 1;
                         if nrem == 0 {
                             break;
@@ -1184,8 +1290,8 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
                 let end = start + idx(data.efc_J_rownnz[i]);
                 for &col in &data.efc_J_colind[start..end] {
                     let tree = idx(model.dof_treeid[idx(col)]);
-                    if cand[tree] {
-                        cand[tree] = false;
+                    if sc.cand[tree] {
+                        sc.cand[tree] = false;
                         nrem -= 1;
                         if nrem == 0 {
                             break;
@@ -1199,23 +1305,23 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
             }
         } else {
             let nv = mjsize_usize(model.nv);
-            let mut rem_adr: Vec<usize> = Vec::with_capacity(nrem);
-            let mut rem_tree: Vec<usize> = Vec::with_capacity(nrem);
+            reuse_cap(&mut sc.rem_adr, nrem);
+            reuse_cap(&mut sc.rem_tree, nrem);
             for &j in &jnts[..ncand] {
                 let adr = idx(model.jnt_dofadr[j]);
                 let tree = idx(model.dof_treeid[adr]);
-                if cand[tree] {
-                    rem_adr.push(adr);
-                    rem_tree.push(tree);
+                if sc.cand[tree] {
+                    sc.rem_adr.push(adr);
+                    sc.rem_tree.push(tree);
                 }
             }
-            let mut nrem_dense = rem_adr.len();
+            let mut nrem_dense = sc.rem_adr.len();
             let mut i = 0_usize;
             while i < nefc && nrem_dense > 0 {
                 let row = &data.efc_J[nv * i..nv * (i + 1)];
                 let mut k = 0_usize;
                 while k < nrem_dense {
-                    let a = rem_adr[k];
+                    let a = sc.rem_adr[k];
                     let blk = &row[a..a + 6];
                     if blk[0] != 0.0
                         || blk[1] != 0.0
@@ -1224,11 +1330,11 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
                         || blk[4] != 0.0
                         || blk[5] != 0.0
                     {
-                        cand[rem_tree[k]] = false;
+                        sc.cand[sc.rem_tree[k]] = false;
                         nrem -= 1;
                         nrem_dense -= 1;
-                        rem_adr[k] = rem_adr[nrem_dense];
-                        rem_tree[k] = rem_tree[nrem_dense];
+                        sc.rem_adr[k] = sc.rem_adr[nrem_dense];
+                        sc.rem_tree[k] = sc.rem_tree[nrem_dense];
                     } else {
                         k += 1;
                     }
@@ -1252,8 +1358,8 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
         let end = start + idx(model.ten_J_rownnz[i]);
         for &col in &model.ten_J_colind[start..end] {
             let tree = idx(model.dof_treeid[idx(col)]);
-            if cand[tree] {
-                cand[tree] = false;
+            if sc.cand[tree] {
+                sc.cand[tree] = false;
                 nrem -= 1;
                 if nrem == 0 {
                     break;
@@ -1280,8 +1386,8 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
             let end = start + idx(data.moment_rownnz[r]);
             for &col in &data.moment_colind[start..end] {
                 let tree = idx(model.dof_treeid[idx(col)]);
-                if cand[tree] {
-                    cand[tree] = false;
+                if sc.cand[tree] {
+                    sc.cand[tree] = false;
                     nrem -= 1;
                     if nrem == 0 {
                         break;
@@ -1305,8 +1411,8 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
             }
             for &col in &data.efm_con_ind[ci_start..ci_start + nnz] {
                 let tree = idx(model.dof_treeid[idx(col)]);
-                if cand[tree] {
-                    cand[tree] = false;
+                if sc.cand[tree] {
+                    sc.cand[tree] = false;
                     nrem -= 1;
                     if nrem == 0 {
                         break;
@@ -1321,7 +1427,7 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
         for k in 0..ncand {
             let j = jnts[k];
             let tree = idx(model.dof_treeid[idx(model.jnt_dofadr[j])]);
-            if cand[tree] {
+            if sc.cand[tree] {
                 jnts[nout] = j;
                 nout += 1;
             }
@@ -1330,16 +1436,61 @@ pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) 
     nout
 }
 
+/// Collect awake free rigid subtrees whose `6` `DoFs` are completely decoupled from constraints,
+/// flex `CSR` / matrix-free operators, tendon/actuator effective-metric terms, and passive flex
+/// contacts under `Discrete`, writing joint indices into `jnts` and returning the count
+/// (`mjd_freeGyroJoints`).
+pub fn free_gyro_joints(model: &MjModel, data: &mut MjData, jnts: &mut [usize]) -> usize {
+    let ntree = mjsize_usize(model.ntree);
+    if ntree == 0 {
+        return 0;
+    }
+
+    let njnt = mjsize_usize(model.njnt);
+    let mut ncand = 0_usize;
+    for j in 0..njnt {
+        if model.jnt_type[j] != (JointType::Free as i32)
+            || !is_free_body(model, idx(model.jnt_bodyid[j]))
+        {
+            continue;
+        }
+        let adr = idx(model.jnt_dofadr[j]);
+        if data.tree_awake[idx(model.dof_treeid[adr])] == 0 {
+            continue;
+        }
+        if data.nefmK != 0 && (0..6).any(|r| data.efm_K_rownnz[adr + r] != 0) {
+            continue;
+        }
+        jnts[ncand] = j;
+        ncand += 1;
+    }
+
+    if ncand == 0 {
+        return 0;
+    }
+
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        free_gyro_joints_with_scratch(model, data, jnts, ncand, &mut sc.gyro)
+    })
+}
+
 // --------------------- Utility functions for (d force / d vel) Jacobians ---------------------
 
 /// Accumulate dense `J^T * B * J` (`J` is `n x nv`, `B` is `n x n`) into `res` in `D` sparsity
 /// layout (`addJTBJ`).
-fn add_jtbj(model: &MjModel, res: &mut [Real], j_mat: &[Real], b_mat: &[Real], n: usize) {
+fn add_jtbj(
+    model: &MjModel,
+    res: &mut [Real],
+    j_mat: &[Real],
+    b_mat: &[Real],
+    n: usize,
+    row: &mut Vec<Real>,
+) {
     let nv = mjsize_usize(model.nv);
     if nv == 0 {
         return;
     }
-    let mut row = vec![0.0 as Real; nv];
+    reuse_zero(row, nv);
 
     for i in 0..n {
         for j in 0..n {
@@ -1351,7 +1502,7 @@ fn add_jtbj(model: &MjModel, res: &mut [Real], j_mat: &[Real], b_mat: &[Real], n
             for k in 0..nv {
                 let jik = j_mat[i * nv + k];
                 if jik != 0.0 {
-                    scl(&mut row, j_row_j, jik * bij);
+                    scl(row, j_row_j, jik * bij);
                     let rowadr_k = idx(model.D_rowadr[k]);
                     let rownnz_k = idx(model.D_rownnz[k]);
                     for s in 0..rownnz_k {
@@ -1911,7 +2062,7 @@ fn flex_cell_node_indices(
 #[allow(clippy::float_cmp)]
 fn flex_interp_kernel(
     model: &MjModel,
-    data: &mut MjData,
+    data: &MjData,
     mut res: Option<&mut [Real]>,
     vec: Option<&[Real]>,
     s1: Real,
@@ -1920,6 +2071,7 @@ fn flex_interp_kernel(
     mut k_rot_out: Option<&mut [Real]>,
     first: usize,
     last: usize,
+    sc: &mut InterpScratch,
 ) {
     let nflex = mjsize_usize(model.nflex);
     let end_flex = last.min(nflex);
@@ -1935,26 +2087,15 @@ fn flex_interp_kernel(
     let max_dim_c = 3 * max_npe;
     let want_res = res.is_some();
 
-    let mut xpos: Vec<Real> = Vec::new();
-    let mut xpos_c: Vec<Real> = if k_rot_cache.is_none() {
-        vec![0.0; 3 * max_npe]
-    } else {
-        Vec::new()
-    };
-    let mut k_rot_cell: Vec<Real> = Vec::new();
-    let mut fast_tmp: Vec<Real> = if want_res {
-        vec![0.0; max_dim_c]
-    } else {
-        Vec::new()
-    };
-    let mut j_rownnz: Vec<i32> = Vec::new();
-    let mut j_rowadr: Vec<i32> = Vec::new();
-    let mut j_val: Vec<Real> = Vec::new();
-    let mut j_colind: Vec<i32> = Vec::new();
-    let mut chain_colind: Vec<i32> = Vec::new();
-    let mut blk_jac: Vec<Real> = Vec::new();
-    let mut jv_buf: Vec<Real> = Vec::new();
-    let mut bjv_buf: Vec<Real> = Vec::new();
+    if k_rot_cache.is_none() {
+        reuse_zero(&mut sc.xpos_c, 3 * max_npe);
+    }
+    if want_res {
+        reuse_zero(&mut sc.fast_tmp, max_dim_c);
+    }
+    let mut xpos_ready = false;
+    let mut k_rot_cell_ready = false;
+    let mut jac_ready = false;
 
     for f in first..end_flex {
         if !flex_interp_processed(model, f) {
@@ -2007,28 +2148,31 @@ fn flex_interp_kernel(
         }
 
         if k_rot_cache.is_none() || (want_res && !use_fast_path) {
-            if xpos.is_empty() {
-                xpos.resize(3 * max_nodenum, 0.0);
+            if !xpos_ready {
+                reuse_zero(&mut sc.xpos, 3 * max_nodenum);
+                xpos_ready = true;
             }
-            flex_gather_state(model, data, f, &mut xpos, None);
+            flex_gather_state(model, data, f, &mut sc.xpos, None);
         }
 
         if want_res
             && ((k_rot_cache.is_none() && k_rot_out.is_none()) || !use_fast_path)
-            && k_rot_cell.is_empty()
+            && !k_rot_cell_ready
         {
-            k_rot_cell.resize(max_dim_c * max_dim_c, 0.0);
+            reuse_zero(&mut sc.k_rot_cell, max_dim_c * max_dim_c);
+            k_rot_cell_ready = true;
         }
 
-        if want_res && !use_fast_path && j_val.is_empty() {
-            j_rownnz.resize(max_dim_c, 0);
-            j_rowadr.resize(max_dim_c, 0);
-            j_val.resize(max_dim_c * nv.max(1), 0.0);
-            j_colind.resize(max_dim_c * nv.max(1), 0);
-            chain_colind.resize(nv.max(1), 0);
-            blk_jac.resize(3 * nv.max(1), 0.0);
-            jv_buf.resize(max_dim_c, 0.0);
-            bjv_buf.resize(max_dim_c, 0.0);
+        if want_res && !use_fast_path && !jac_ready {
+            reuse_zero(&mut sc.j_rownnz, max_dim_c);
+            reuse_zero(&mut sc.j_rowadr, max_dim_c);
+            reuse_zero(&mut sc.j_val, max_dim_c * nv.max(1));
+            reuse_zero(&mut sc.j_colind, max_dim_c * nv.max(1));
+            reuse_zero(&mut sc.chain_colind, nv.max(1));
+            reuse_zero(&mut sc.blk_jac, 3 * nv.max(1));
+            reuse_zero(&mut sc.jv_buf, max_dim_c);
+            reuse_zero(&mut sc.bjv_buf, max_dim_c);
+            jac_ready = true;
         }
 
         let xpos0 = &model.flex_node0[3 * nadr..3 * (nadr + nodenum_f)];
@@ -2057,9 +2201,9 @@ fn flex_interp_kernel(
                     ci,
                     cj,
                     ck,
-                    &xpos,
+                    &sc.xpos,
                     xpos0,
-                    &mut xpos_c,
+                    &mut sc.xpos_c,
                     if want_res { Some(&mut gindices) } else { None },
                 );
                 if let Some(ref mut k_out) = k_rot_out {
@@ -2070,10 +2214,11 @@ fn flex_interp_kernel(
                         npe,
                     );
                 } else {
-                    if k_rot_cell.is_empty() {
-                        k_rot_cell.resize(max_dim_c * max_dim_c, 0.0);
+                    if !k_rot_cell_ready {
+                        reuse_zero(&mut sc.k_rot_cell, max_dim_c * max_dim_c);
+                        k_rot_cell_ready = true;
                     }
-                    flex_rotate_elem_k(&mut k_rot_cell[..elem_mat_len], k_elem, &quat, npe);
+                    flex_rotate_elem_k(&mut sc.k_rot_cell[..elem_mat_len], k_elem, &quat, npe);
                 }
             }
 
@@ -2087,27 +2232,27 @@ fn flex_interp_kernel(
                 } else if let Some(ref k_out) = k_rot_out {
                     &k_out[krot_adr..krot_adr + elem_mat_len]
                 } else {
-                    &k_rot_cell[..elem_mat_len]
+                    &sc.k_rot_cell[..elem_mat_len]
                 };
 
                 for n in 0..npe {
                     let b = idx(model.body_weldid[idx(bodyid[gindices[n]])]);
                     if model.body_dofnum[b] == 0 {
-                        fast_tmp[3 * n] = 0.0;
-                        fast_tmp[3 * n + 1] = 0.0;
-                        fast_tmp[3 * n + 2] = 0.0;
+                        sc.fast_tmp[3 * n] = 0.0;
+                        sc.fast_tmp[3 * n + 1] = 0.0;
+                        sc.fast_tmp[3 * n + 2] = 0.0;
                     } else if all_eye {
                         let da = idx(model.body_dofadr[b]);
-                        fast_tmp[3 * n..3 * n + 3].copy_from_slice(&vec_in[da..da + 3]);
+                        sc.fast_tmp[3 * n..3 * n + 3].copy_from_slice(&vec_in[da..da + 3]);
                     } else {
                         let da = idx(model.body_dofadr[b]);
                         let c0 = &data.cdof[6 * da + 3..6 * da + 6];
                         let c1 = &data.cdof[6 * (da + 1) + 3..6 * (da + 1) + 6];
                         let c2 = &data.cdof[6 * (da + 2) + 3..6 * (da + 2) + 6];
                         let (v0, v1, v2) = (vec_in[da], vec_in[da + 1], vec_in[da + 2]);
-                        fast_tmp[3 * n] = (c0[0] * v0 + c1[0] * v1) + c2[0] * v2;
-                        fast_tmp[3 * n + 1] = (c0[1] * v0 + c1[1] * v1) + c2[1] * v2;
-                        fast_tmp[3 * n + 2] = (c0[2] * v0 + c1[2] * v1) + c2[2] * v2;
+                        sc.fast_tmp[3 * n] = (c0[0] * v0 + c1[0] * v1) + c2[0] * v2;
+                        sc.fast_tmp[3 * n + 1] = (c0[1] * v0 + c1[1] * v1) + c2[1] * v2;
+                        sc.fast_tmp[3 * n + 2] = (c0[2] * v0 + c1[2] * v1) + c2[2] * v2;
                     }
                 }
                 for a in 0..npe {
@@ -2121,7 +2266,7 @@ fn flex_interp_kernel(
                     let r2 = &kmat[(3 * a + 2) * dim_e..(3 * a + 3) * dim_e];
                     let mut row = [0.0 as Real; 3];
                     for k in 0..dim_e {
-                        let vk = fast_tmp[k];
+                        let vk = sc.fast_tmp[k];
                         row[0] += (scale * r0[k]) * vk;
                         row[1] += (scale * r1[k]) * vk;
                         row[2] += (scale * r2[k]) * vk;
@@ -2142,49 +2287,49 @@ fn flex_interp_kernel(
                     if scale == 1.0 {
                         src
                     } else {
-                        scl(&mut k_rot_cell[..elem_mat_len], src, scale);
-                        &k_rot_cell[..elem_mat_len]
+                        scl(&mut sc.k_rot_cell[..elem_mat_len], src, scale);
+                        &sc.k_rot_cell[..elem_mat_len]
                     }
                 } else if let Some(ref k_out) = k_rot_out {
                     let src = &k_out[krot_adr..krot_adr + elem_mat_len];
                     if scale == 1.0 {
                         src
                     } else {
-                        scl(&mut k_rot_cell[..elem_mat_len], src, scale);
-                        &k_rot_cell[..elem_mat_len]
+                        scl(&mut sc.k_rot_cell[..elem_mat_len], src, scale);
+                        &sc.k_rot_cell[..elem_mat_len]
                     }
                 } else {
                     if scale != 1.0 {
-                        scl_in_place(&mut k_rot_cell[..elem_mat_len], scale);
+                        scl_in_place(&mut sc.k_rot_cell[..elem_mat_len], scale);
                     }
-                    &k_rot_cell[..elem_mat_len]
+                    &sc.k_rot_cell[..elem_mat_len]
                 };
 
                 let mut current_adr = 0_usize;
                 for n in 0..npe {
                     let gn = gindices[n];
                     let bid = idx(bodyid[gn]);
-                    let chain_nnz = body_chain(model, bid, &mut chain_colind);
-                    let pt = slice3(&xpos, 3 * gn);
+                    let chain_nnz = body_chain(model, bid, &mut sc.chain_colind);
+                    let pt = slice3(&sc.xpos, 3 * gn);
                     jac_sparse(
                         model,
                         data,
-                        Some(&mut blk_jac[..3 * chain_nnz]),
+                        Some(&mut sc.blk_jac[..3 * chain_nnz]),
                         None,
                         &pt,
                         bid,
                         chain_nnz,
-                        &chain_colind[..chain_nnz],
+                        &sc.chain_colind[..chain_nnz],
                         false,
                     );
 
                     for r in 0..3 {
                         let row_idx = 3 * n + r;
-                        j_rownnz[row_idx] = to_i32(chain_nnz);
-                        j_rowadr[row_idx] = to_i32(current_adr);
+                        sc.j_rownnz[row_idx] = to_i32(chain_nnz);
+                        sc.j_rowadr[row_idx] = to_i32(current_adr);
                         for col_i in 0..chain_nnz {
-                            j_colind[current_adr] = chain_colind[col_i];
-                            j_val[current_adr] = blk_jac[r * chain_nnz + col_i];
+                            sc.j_colind[current_adr] = sc.chain_colind[col_i];
+                            sc.j_val[current_adr] = sc.blk_jac[r * chain_nnz + col_i];
                             current_adr += 1;
                         }
                     }
@@ -2193,14 +2338,14 @@ fn flex_interp_kernel(
                 add_jtbj_mul_sparse(
                     res_out,
                     vec_in,
-                    &j_rownnz[..dim_e],
-                    &j_rowadr[..dim_e],
-                    &j_colind[..current_adr],
-                    &j_val[..current_adr],
+                    &sc.j_rownnz[..dim_e],
+                    &sc.j_rowadr[..dim_e],
+                    &sc.j_colind[..current_adr],
+                    &sc.j_val[..current_adr],
                     kgen,
                     dim_e,
-                    &mut jv_buf,
-                    &mut bjv_buf,
+                    &mut sc.jv_buf,
+                    &mut sc.bjv_buf,
                 );
             }
         }
@@ -2220,18 +2365,21 @@ pub fn flex_interp_mul_range(
     first: usize,
     last: usize,
 ) {
-    flex_interp_kernel(
-        model,
-        data,
-        Some(res),
-        Some(vec),
-        s1,
-        s2,
-        k_rot_cache,
-        None,
-        first,
-        last,
-    );
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        flex_interp_kernel(
+            model,
+            data,
+            Some(res),
+            Some(vec),
+            s1,
+            s2,
+            k_rot_cache,
+            None,
+            first,
+            last,
+            &mut sc.interp,
+        );
+    });
 }
 
 /// Accumulate `res += (s1 + s2 * damping) * J^T * K_rot * J * vec` across all volumetric
@@ -2245,15 +2393,14 @@ pub fn flex_interp_mul(
     s2: Real,
     k_rot_cache: Option<&[Real]>,
 ) {
-    flex_interp_kernel(
+    flex_interp_mul_range(
         model,
         data,
-        Some(res),
-        Some(vec),
+        res,
+        vec,
         s1,
         s2,
         k_rot_cache,
-        None,
         0,
         mjsize_usize(model.nflex),
     );
@@ -2262,31 +2409,33 @@ pub fn flex_interp_mul(
 /// Precompute unscaled corotated element stiffness blocks `K_rot` for all volumetric interpolated
 /// flexes into `k_rot_out` (`mjd_flexInterp_cacheKrot`).
 pub fn flex_interp_cache_krot(model: &MjModel, data: &mut MjData, k_rot_out: &mut [Real]) {
-    flex_interp_kernel(
-        model,
-        data,
-        None,
-        None,
-        1.0,
-        0.0,
-        None,
-        Some(k_rot_out),
-        0,
-        mjsize_usize(model.nflex),
-    );
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        flex_interp_kernel(
+            model,
+            data,
+            None,
+            None,
+            1.0,
+            0.0,
+            None,
+            Some(k_rot_out),
+            0,
+            mjsize_usize(model.nflex),
+            &mut sc.interp,
+        );
+    });
 }
 
-/// Accumulate `res += (s1 + s2 * damping) * K_bend * vec` for standard 2D shell and shrink-wrapped
-/// cage flexes in `[first, last)` (`mjd_flexBend_mulRange`).
-pub fn flex_bend_mul_range(
+fn flex_bend_mul_range_with_scratch(
     model: &MjModel,
-    data: &mut MjData,
+    data: &MjData,
     res: &mut [Real],
     vec: &[Real],
     s1: Real,
     s2: Real,
     first: usize,
     last: usize,
+    sc: &mut FlexMulScratch,
 ) {
     let nflex = mjsize_usize(model.nflex);
     let end_flex = last.min(nflex);
@@ -2320,9 +2469,13 @@ pub fn flex_bend_mul_range(
         };
         let m_base = &model.flex_bending[bendingadr + edgenum..];
 
-        let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
-        let (fedge, fflap, eedges): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo {
-            (&topo.edge, &topo.edgeflap, &topo.elemedge)
+        let has_cage_topo = is_cage && flex_cage_topo_model_into(model, f, true, &mut sc.cage_topo);
+        let (fedge, fflap, eedges): (&[i32], &[i32], &[i32]) = if has_cage_topo {
+            (
+                &sc.cage_topo.topo.edge,
+                &sc.cage_topo.topo.edgeflap,
+                &sc.cage_topo.topo.elemedge,
+            )
         } else {
             let eadr = idx(model.flex_edgeadr[f]);
             let eeadr = idx(model.flex_elemedgeadr[f]);
@@ -2333,25 +2486,24 @@ pub fn flex_bend_mul_range(
             )
         };
 
-        let mut cage_xpos: Vec<Real> = Vec::new();
         let xpos: &[Real] = if is_cage {
-            cage_xpos.resize(3 * vertnum, 0.0);
-            flex_gather_state(model, data, f, &mut cage_xpos, None);
-            &cage_xpos
+            reuse_zero(&mut sc.xpos, 3 * vertnum);
+            flex_gather_state(model, data, f, &mut sc.xpos, None);
+            &sc.xpos
         } else {
             let vadr = idx(model.flex_vertadr[f]);
             &data.flexvert_xpos[3 * vadr..3 * (vadr + vertnum)]
         };
 
-        let mut wvec = vec![0.0 as Real; 3 * vertnum];
-        let mut wres = vec![0.0 as Real; 3 * vertnum];
-        let mut gdotv = vec![0.0 as Real; edgenum];
-        let mut tau = vec![0.0 as Real; edgenum];
+        reuse_zero(&mut sc.wvec, 3 * vertnum);
+        reuse_zero(&mut sc.wres, 3 * vertnum);
+        reuse_zero(&mut sc.gdotv, edgenum);
+        reuse_zero(&mut sc.tau, edgenum);
 
         if is_cage {
-            flex_node_gather(model, data, f, &mut wvec, vec);
+            flex_node_gather(model, data, f, &mut sc.wvec, vec);
         } else {
-            flex_gather(model, data, f, &mut wvec, vec);
+            flex_gather_with_scratch(model, data, f, &mut sc.wvec, vec, &mut sc.node_buf);
         }
 
         for e in 0..edgenum {
@@ -2378,9 +2530,9 @@ pub fn flex_bend_mul_range(
             }
             let mut gv: Real = 0.0;
             for i in 0..4 {
-                gv += dot3(&grad[i], &slice3(&wvec, 3 * v[i]));
+                gv += dot3(&grad[i], &slice3(&sc.wvec, 3 * v[i]));
             }
-            gdotv[e] = gv;
+            sc.gdotv[e] = gv;
         }
 
         for t in 0..elemnum {
@@ -2388,14 +2540,14 @@ pub fn flex_bend_mul_range(
             let e0 = idx(eedges[3 * t]);
             let e1 = idx(eedges[3 * t + 1]);
             let e2 = idx(eedges[3 * t + 2]);
-            let (q0, q1, q2) = (gdotv[e0], gdotv[e1], gdotv[e2]);
-            tau[e0] += (mt[0] * q0 + mt[1] * q1) + mt[2] * q2;
-            tau[e1] += (mt[1] * q0 + mt[3] * q1) + mt[4] * q2;
-            tau[e2] += (mt[2] * q0 + mt[4] * q1) + mt[5] * q2;
+            let (q0, q1, q2) = (sc.gdotv[e0], sc.gdotv[e1], sc.gdotv[e2]);
+            sc.tau[e0] += (mt[0] * q0 + mt[1] * q1) + mt[2] * q2;
+            sc.tau[e1] += (mt[1] * q0 + mt[3] * q1) + mt[4] * q2;
+            sc.tau[e2] += (mt[2] * q0 + mt[4] * q1) + mt[5] * q2;
         }
 
         for e in 0..edgenum {
-            let te = tau[e];
+            let te = sc.tau[e];
             if te == 0.0 || fflap[2 * e + 1] == -1 {
                 continue;
             }
@@ -2419,18 +2571,45 @@ pub fn flex_bend_mul_range(
             }
             for i in 0..4 {
                 let base = 3 * v[i];
-                wres[base] += grad[i][0] * te;
-                wres[base + 1] += grad[i][1] * te;
-                wres[base + 2] += grad[i][2] * te;
+                sc.wres[base] += grad[i][0] * te;
+                sc.wres[base + 1] += grad[i][1] * te;
+                sc.wres[base + 2] += grad[i][2] * te;
             }
         }
 
         if is_cage {
-            flex_node_scatter(model, data, f, res, &wres, scale);
+            flex_node_scatter(model, data, f, res, &sc.wres, scale);
         } else {
-            flex_scatter(model, data, f, res, &wres, scale);
+            flex_scatter_with_scratch(model, data, f, res, &sc.wres, scale, &mut sc.node_buf);
         }
     }
+}
+
+/// Accumulate `res += (s1 + s2 * damping) * K_bend * vec` for standard 2D shell and shrink-wrapped
+/// cage flexes in `[first, last)` (`mjd_flexBend_mulRange`).
+pub fn flex_bend_mul_range(
+    model: &MjModel,
+    data: &mut MjData,
+    res: &mut [Real],
+    vec: &[Real],
+    s1: Real,
+    s2: Real,
+    first: usize,
+    last: usize,
+) {
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        flex_bend_mul_range_with_scratch(
+            model,
+            data,
+            res,
+            vec,
+            s1,
+            s2,
+            first,
+            last,
+            &mut sc.flex_mul,
+        );
+    });
 }
 
 /// Precompute dihedral gradients for all interior edges of a 2D shell or shrink-wrapped cage
@@ -2535,27 +2714,29 @@ pub fn flex_bend_mul(
 }
 
 /// Evaluate `Wk` and `Wd` (`9 * nhinge` each, concatenated into `18 * nhinge`) for all hinges of
-/// a 1D `DER` rod chain, returning `None` if flex `f` is not handled by `rod_chain`
+/// a 1D `DER` rod chain into `w`, returning `false` if flex `f` is not handled by `rod_chain`
 /// (`rodChainWeights`).
-fn rod_chain_weights(
+fn rod_chain_weights_into(
     model: &MjModel,
     data: &MjData,
     f: usize,
     s1: Real,
     s2: Real,
-) -> Option<Vec<Real>> {
+    w: &mut Vec<Real>,
+    work: &mut RodChainWork,
+) -> bool {
     let badr = idx(model.flex_bendingadr[f]);
     let b = &model.flex_bending[badr..];
     let nhinge_i = real_to_i32(b[0]);
     if nhinge_i <= 0 || b[1 + 3] >= 0.0 {
-        return None;
+        return false;
     }
     let nhinge = idx(nhinge_i);
-    let mut w = vec![0.0 as Real; 18 * nhinge];
+    reuse_zero(w, 18 * nhinge);
     let (wk_part, wd_part) = w.split_at_mut(9 * nhinge);
     let want_wk = s1 != 0.0;
     let want_wd = s2 != 0.0 && eff_flex_damping(model, f) != 0.0;
-    let handled = rod_chain(
+    rod_chain_with_scratch(
         model,
         data,
         f,
@@ -2566,8 +2747,8 @@ fn rod_chain_weights(
         if want_wd { Some(wd_part) } else { None },
         None,
         None,
-    );
-    handled.then_some(w)
+        work,
+    )
 }
 
 /// Evaluate Jacobian `j_out` (`nvrt x 3*nvrt`) and weight `w_out = s1*Wk + s2*damping*Wd` of 1D
@@ -2774,6 +2955,7 @@ fn flex_rod_mul(
     vec: &[Real],
     s1: Real,
     s2: Real,
+    sc: &mut FlexMulScratch,
 ) {
     let nvert = idx(model.flex_vertnum[f]);
     let badr = idx(model.flex_bendingadr[f]);
@@ -2783,29 +2965,20 @@ fn flex_rod_mul(
     }
     let nhinge = idx(nhinge_i);
 
-    let mut wvec = vec![0.0 as Real; 3 * nvert];
-    let mut wres = vec![0.0 as Real; 3 * nvert];
-    flex_gather(model, data, f, &mut wvec, vec);
+    reuse_zero(&mut sc.wvec, 3 * nvert);
+    reuse_zero(&mut sc.wres, 3 * nvert);
+    flex_gather_with_scratch(model, data, f, &mut sc.wvec, vec, &mut sc.node_buf);
 
-    let chain = rod_chain_weights(model, data, f, s1, s2);
-    let has_twist = chain.is_some() || rod_has_twist(model, f);
+    let has_chain = rod_chain_weights_into(model, data, f, s1, s2, &mut sc.rod_w, &mut sc.rod_work);
+    let chain = has_chain.then_some(sc.rod_w.as_slice());
+    let has_twist = has_chain || rod_has_twist(model, f);
 
     for h in 0..nhinge {
         let mut v = [0_usize; 4];
         let mut j_mat = [0.0 as Real; 48];
         let mut w_mat = [0.0 as Real; 16];
         let Some(n) = rod_hinge_weight(
-            model,
-            data,
-            f,
-            h,
-            s1,
-            s2,
-            chain.as_deref(),
-            has_twist,
-            &mut v,
-            &mut j_mat,
-            &mut w_mat,
+            model, data, f, h, s1, s2, chain, has_twist, &mut v, &mut j_mat, &mut w_mat,
         ) else {
             continue;
         };
@@ -2814,7 +2987,10 @@ fn flex_rod_mul(
         let mut w = [0.0 as Real; 4];
         for r in 0..n {
             for i in 0..n {
-                u[r] += dot3(&slice3(&j_mat, 3 * n * r + 3 * i), &slice3(&wvec, 3 * v[i]));
+                u[r] += dot3(
+                    &slice3(&j_mat, 3 * n * r + 3 * i),
+                    &slice3(&sc.wvec, 3 * v[i]),
+                );
             }
         }
         mul_mat_vec(&mut w[..n], &w_mat[..n * n], &u[..n], n, n);
@@ -2825,28 +3001,28 @@ fn flex_rod_mul(
                 for r in 0..n {
                     sum += j_mat[3 * n * r + 3 * i + c] * w[r];
                 }
-                wres[3 * v[i] + c] += sum;
+                sc.wres[3 * v[i] + c] += sum;
             }
         }
 
         let mut j_psi = [0.0 as Real; 9];
-        let wt = rod_hinge_torsion_row(model, data, f, h, s1, s2, chain.is_some(), &mut j_psi);
+        let wt = rod_hinge_torsion_row(model, data, f, h, s1, s2, has_chain, &mut j_psi);
         if wt > 0.0 {
             let mut dot_val: Real = 0.0;
             for i in 0..3 {
-                dot_val += dot3(&slice3(&j_psi, 3 * i), &slice3(&wvec, 3 * v[i]));
+                dot_val += dot3(&slice3(&j_psi, 3 * i), &slice3(&sc.wvec, 3 * v[i]));
             }
             dot_val *= wt;
             for i in 0..3 {
                 let base = 3 * v[i];
-                wres[base] += j_psi[3 * i] * dot_val;
-                wres[base + 1] += j_psi[3 * i + 1] * dot_val;
-                wres[base + 2] += j_psi[3 * i + 2] * dot_val;
+                sc.wres[base] += j_psi[3 * i] * dot_val;
+                sc.wres[base + 1] += j_psi[3 * i + 1] * dot_val;
+                sc.wres[base + 2] += j_psi[3 * i + 2] * dot_val;
             }
         }
     }
 
-    flex_scatter(model, data, f, res, &wres, 1.0);
+    flex_scatter_with_scratch(model, data, f, res, &sc.wres, 1.0, &mut sc.node_buf);
 }
 
 /// True when flex `f` carries 1D rod bending stiffness (`flexRod_active`).
@@ -2855,9 +3031,7 @@ fn flex_rod_active(model: &MjModel, f: usize) -> bool {
     model.flex_dim[f] == 1 && !model.flex_rigid[f] && model.flex_bendingadr[f] >= 0
 }
 
-/// Accumulate `res += (s1 + s2 * damping) * K_stretch * vec` for standard and shrink-wrapped cage
-/// flexes (and 1D rod bending) in `[first, last)` (`mjd_flexStretch_mulRange`).
-pub fn flex_stretch_mul_range(
+fn flex_stretch_mul_range_with_scratch(
     model: &MjModel,
     data: &mut MjData,
     res: &mut [Real],
@@ -2866,12 +3040,13 @@ pub fn flex_stretch_mul_range(
     s2: Real,
     first: usize,
     last: usize,
+    sc: &mut FlexMulScratch,
 ) {
     let nflex = mjsize_usize(model.nflex);
     let end_flex = last.min(nflex);
     for f in first..end_flex {
         if flex_rod_active(model, f) {
-            flex_rod_mul(model, data, f, res, vec, s1, s2);
+            flex_rod_mul(model, data, f, res, vec, s1, s2, sc);
             continue;
         }
 
@@ -2892,32 +3067,76 @@ pub fn flex_stretch_mul_range(
         if is_cage {
             let nnode = idx(model.flex_nodenum[f]);
             let ncg = flex_cage_edge_num(model, f);
-            let topo = flex_cage_topo_model(model, f, true);
-            let mut rest = vec![0.0 as Real; ncg];
-            flex_cage_edge_len0(model, f, &topo.edge, ncg, &mut rest);
-            let mut xpos = vec![0.0 as Real; 3 * nnode];
-            let mut diag = vec![0.0 as Real; 6 * nnode];
-            let mut offdiag = vec![0.0 as Real; 9 * ncg];
-            let mut wvec = vec![0.0 as Real; 3 * nnode];
-            let mut wres = vec![0.0 as Real; 3 * nnode];
-            flex_gather_state(model, data, f, &mut xpos, None);
-            flex_node_gather(model, data, f, &mut wvec, vec);
-            flex_cage_hessian(model, data, f, &xpos, &topo, &rest, &mut diag, &mut offdiag);
-            flex_cage_hessian_mul(
-                model, f, &topo.edge, ncg, &diag, &offdiag, &mut wres, &wvec, scale,
+            let _ = flex_cage_topo_model_into(model, f, true, &mut sc.cage_topo);
+            reuse_zero(&mut sc.rest, ncg);
+            flex_cage_edge_len0(model, f, &sc.cage_topo.topo.edge, ncg, &mut sc.rest);
+            reuse_zero(&mut sc.xpos, 3 * nnode);
+            reuse_zero(&mut sc.diag, 6 * nnode);
+            reuse_zero(&mut sc.offdiag, 9 * ncg);
+            reuse_zero(&mut sc.wvec, 3 * nnode);
+            reuse_zero(&mut sc.wres, 3 * nnode);
+            flex_gather_state(model, data, f, &mut sc.xpos, None);
+            flex_node_gather(model, data, f, &mut sc.wvec, vec);
+            flex_cage_hessian(
+                model,
+                data,
+                f,
+                &sc.xpos,
+                &sc.cage_topo.topo,
+                &sc.rest,
+                &mut sc.diag,
+                &mut sc.offdiag,
             );
-            flex_node_scatter(model, data, f, res, &wres, 1.0);
+            flex_cage_hessian_mul(
+                model,
+                f,
+                &sc.cage_topo.topo.edge,
+                ncg,
+                &sc.diag,
+                &sc.offdiag,
+                &mut sc.wres,
+                &sc.wvec,
+                scale,
+            );
+            flex_node_scatter(model, data, f, res, &sc.wres, 1.0);
             continue;
         }
 
         let nvert = idx(model.flex_vertnum[f]);
-        let mut wvec = vec![0.0 as Real; 3 * nvert];
-        let mut wres = vec![0.0 as Real; 3 * nvert];
-        flex_gather(model, data, f, &mut wvec, vec);
+        reuse_zero(&mut sc.wvec, 3 * nvert);
+        reuse_zero(&mut sc.wres, 3 * nvert);
+        flex_gather_with_scratch(model, data, f, &mut sc.wvec, vec, &mut sc.node_buf);
         flex_hessian(model, data, f);
-        flex_hessian_mul(model, data, f, &mut wres, &wvec, scale);
-        flex_scatter(model, data, f, res, &wres, 1.0);
+        flex_hessian_mul(model, data, f, &mut sc.wres, &sc.wvec, scale);
+        flex_scatter_with_scratch(model, data, f, res, &sc.wres, 1.0, &mut sc.node_buf);
     }
+}
+
+/// Accumulate `res += (s1 + s2 * damping) * K_stretch * vec` for standard and shrink-wrapped cage
+/// flexes (and 1D rod bending) in `[first, last)` (`mjd_flexStretch_mulRange`).
+pub fn flex_stretch_mul_range(
+    model: &MjModel,
+    data: &mut MjData,
+    res: &mut [Real],
+    vec: &[Real],
+    s1: Real,
+    s2: Real,
+    first: usize,
+    last: usize,
+) {
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        flex_stretch_mul_range_with_scratch(
+            model,
+            data,
+            res,
+            vec,
+            s1,
+            s2,
+            first,
+            last,
+            &mut sc.flex_mul,
+        );
+    });
 }
 
 /// Accumulate `res += (s1 + s2 * damping) * K_stretch * vec` across all standard and
@@ -3600,31 +3819,37 @@ fn flex_stiff_assemble_simple(
     flg_bend: bool,
     flg_stretch: bool,
     krot: Option<&[Real]>,
+    pat: &mut StiffPatternScratch,
+    val_sc: &mut StiffValScratch,
 ) -> Option<usize> {
     let nv = mjsize_usize(model.nv);
     let nflex = mjsize_usize(model.nflex);
     let nbody = mjsize_usize(model.nbody);
 
-    let mut active = vec![false; nflex];
-    let mut interp_proc = vec![false; if krot.is_some() { nflex } else { 0 }];
+    reuse_fill(&mut pat.active, nflex, false);
+    reuse_fill(
+        &mut pat.interp_proc,
+        if krot.is_some() { nflex } else { 0 },
+        false,
+    );
     let mut any_std = false;
     let mut any_cage = false;
     for f in 0..nflex {
-        active[f] = flex_stiff_active(model, f, flg_bend, flg_stretch);
-        if active[f] && model.flex_interp[f] == 0 {
+        pat.active[f] = flex_stiff_active(model, f, flg_bend, flg_stretch);
+        if pat.active[f] && model.flex_interp[f] == 0 {
             any_std = true;
         }
-        if active[f] && model.flex_interp[f] < 0 {
+        if pat.active[f] && model.flex_interp[f] < 0 {
             any_cage = true;
         }
         if krot.is_some() {
-            interp_proc[f] = flex_interp_processed(model, f);
+            pat.interp_proc[f] = flex_interp_processed(model, f);
         }
     }
 
-    let mut bodyslot = vec![-1_i32; nbody];
+    reuse_fill(&mut pat.bodyslot, nbody, -1);
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         if model.flex_interp[f] < 0 {
@@ -3634,7 +3859,7 @@ fn flex_stiff_assemble_simple(
                 if raw_b >= 0 {
                     let b = idx(model.body_weldid[idx(raw_b)]);
                     if model.body_dofnum[b] == 3 {
-                        bodyslot[b] = 1;
+                        pat.bodyslot[b] = 1;
                     }
                 }
             }
@@ -3646,7 +3871,7 @@ fn flex_stiff_assemble_simple(
             if raw_b >= 0 {
                 let b = idx(model.body_weldid[idx(raw_b)]);
                 if model.body_dofnum[b] == 3 {
-                    bodyslot[b] = 1;
+                    pat.bodyslot[b] = 1;
                 }
             }
         }
@@ -3654,7 +3879,7 @@ fn flex_stiff_assemble_simple(
 
     if krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let nstart = idx(model.flex_nodeadr[f]);
@@ -3663,7 +3888,7 @@ fn flex_stiff_assemble_simple(
                 if raw_b >= 0 {
                     let b = idx(model.body_weldid[idx(raw_b)]);
                     if model.body_dofnum[b] == 3 {
-                        bodyslot[b] = 1;
+                        pat.bodyslot[b] = 1;
                     }
                 }
             }
@@ -3671,7 +3896,7 @@ fn flex_stiff_assemble_simple(
     }
 
     let mut nvert = 0_usize;
-    for slot in &mut bodyslot {
+    for slot in &mut pat.bodyslot {
         if *slot > 0 {
             *slot = to_i32(nvert);
             nvert += 1;
@@ -3691,52 +3916,50 @@ fn flex_stiff_assemble_simple(
     }
 
     let nflexvert = mjsize_usize(model.nflexvert);
-    let mut vslot: Vec<i32> = Vec::new();
     if any_std {
-        vslot.resize(nflexvert, -1);
+        reuse_fill(&mut pat.vslot, nflexvert, -1);
         for i in 0..nflexvert {
             let b = model.flex_vertbodyid[i];
             if b >= 0 {
-                vslot[i] = bodyslot[idx(model.body_weldid[idx(b)])];
+                pat.vslot[i] = pat.bodyslot[idx(model.body_weldid[idx(b)])];
             }
         }
     }
 
     let nflexnode = mjsize_usize(model.nflexnode);
-    let mut nslot: Vec<i32> = Vec::new();
     if krot.is_some() || any_cage {
-        nslot.resize(nflexnode, -1);
+        reuse_fill(&mut pat.nslot, nflexnode, -1);
         for i in 0..nflexnode {
             let b = model.flex_nodebodyid[i];
             if b >= 0 {
-                nslot[i] = bodyslot[idx(model.body_weldid[idx(b)])];
+                pat.nslot[i] = pat.bodyslot[idx(model.body_weldid[idx(b)])];
             }
         }
     }
 
-    let mut vdof = vec![0_usize; nvert];
-    let mut slotbody = vec![0_usize; nvert];
-    for (b, &s_raw) in bodyslot.iter().enumerate() {
+    reuse_zero(&mut pat.vdof, nvert);
+    reuse_zero(&mut pat.slotbody, nvert);
+    for (b, &s_raw) in pat.bodyslot.iter().enumerate() {
         if s_raw >= 0 {
             let s = idx(s_raw);
-            slotbody[s] = b;
-            vdof[s] = idx(model.body_dofadr[b]);
+            pat.slotbody[s] = b;
+            pat.vdof[s] = idx(model.body_dofadr[b]);
         }
     }
 
-    let mut ncand = vec![0_usize; nvert];
-    let mut mark = vec![-1_i32; nvert];
+    reuse_zero(&mut pat.ncand, nvert);
+    reuse_fill(&mut pat.mark, nvert, -1);
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         let is_cage = model.flex_interp[f] < 0;
         let dim = if is_cage { 2 } else { idx(model.flex_dim[f]) };
         let nvrt = dim + 1;
         let fslot: &[i32] = if is_cage {
-            &nslot[idx(model.flex_nodeadr[f])..]
+            &pat.nslot[idx(model.flex_nodeadr[f])..]
         } else {
-            &vslot[idx(model.flex_vertadr[f])..]
+            &pat.vslot[idx(model.flex_vertadr[f])..]
         };
 
         if flex_rod_active(model, f) {
@@ -3748,7 +3971,7 @@ fn flex_stiff_assemble_simple(
                 for i in 0..nr {
                     let si = fslot[idx(real_to_i32(hinge[i]))];
                     if si >= 0 {
-                        ncand[idx(si)] += nr;
+                        pat.ncand[idx(si)] += nr;
                     }
                 }
             }
@@ -3757,8 +3980,9 @@ fn flex_stiff_assemble_simple(
 
         let need_bend = flg_bend && dim == 2 && model.flex_bendingadr[f] >= 0;
         let need_stretch = flg_stretch && flex_has_stiffness(model, f);
-        let cage_topo = (is_cage && (need_bend || need_stretch))
-            .then(|| flex_cage_topo_model(model, f, need_bend));
+        let has_cage_topo = is_cage
+            && (need_bend || need_stretch)
+            && flex_cage_topo_model_into(model, f, need_bend, &mut val_sc.cage_topo);
 
         if need_bend {
             let nt = if is_cage {
@@ -3766,9 +3990,12 @@ fn flex_stiff_assemble_simple(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo
-            {
-                (&topo.elem, &topo.elemedge, &topo.edgeflap)
+            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if has_cage_topo {
+                (
+                    &val_sc.cage_topo.topo.elem,
+                    &val_sc.cage_topo.topo.elemedge,
+                    &val_sc.cage_topo.topo.edgeflap,
+                )
             } else {
                 (
                     &model.flex_elem[idx(model.flex_elemdataadr[f])..],
@@ -3787,20 +4014,20 @@ fn flex_stiff_assemble_simple(
                 for &pv in &patch[..np] {
                     let si = fslot[idx(pv)];
                     if si >= 0 {
-                        ncand[idx(si)] += np;
+                        pat.ncand[idx(si)] += np;
                     }
                 }
             }
         }
 
         if need_stretch {
-            if let Some(ref topo) = cage_topo {
+            if has_cage_topo {
                 let nelem = flex_cage_elem_num(model, f);
                 for t in 0..nelem {
                     for i in 0..nvrt {
-                        let si = fslot[idx(topo.elem[3 * t + i])];
+                        let si = fslot[idx(val_sc.cage_topo.topo.elem[3 * t + i])];
                         if si >= 0 {
-                            ncand[idx(si)] += nvrt;
+                            pat.ncand[idx(si)] += nvrt;
                         }
                     }
                 }
@@ -3811,17 +4038,17 @@ fn flex_stiff_assemble_simple(
                 for e in 0..ne_f {
                     let sa = fslot[idx(fedge[2 * e])];
                     let sb = fslot[idx(fedge[2 * e + 1])];
-                    if sa >= 0 && mark[idx(sa)] != f_tag {
-                        mark[idx(sa)] = f_tag;
-                        ncand[idx(sa)] += 1;
+                    if sa >= 0 && pat.mark[idx(sa)] != f_tag {
+                        pat.mark[idx(sa)] = f_tag;
+                        pat.ncand[idx(sa)] += 1;
                     }
-                    if sb >= 0 && mark[idx(sb)] != f_tag {
-                        mark[idx(sb)] = f_tag;
-                        ncand[idx(sb)] += 1;
+                    if sb >= 0 && pat.mark[idx(sb)] != f_tag {
+                        pat.mark[idx(sb)] = f_tag;
+                        pat.ncand[idx(sb)] += 1;
                     }
                     if sa >= 0 && sb >= 0 && sa != sb {
-                        ncand[idx(sa)] += 1;
-                        ncand[idx(sb)] += 1;
+                        pat.ncand[idx(sa)] += 1;
+                        pat.ncand[idx(sb)] += 1;
                     }
                 }
             }
@@ -3830,7 +4057,7 @@ fn flex_stiff_assemble_simple(
 
     if krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let order_u = idx(model.flex_interp[f]);
@@ -3851,33 +4078,33 @@ fn flex_stiff_assemble_simple(
                 }
                 flex_cell_node_indices(&mut gindices, order_u, cy, cz, ny_g, nz_g, fe);
                 for &gn in &gindices[..npe] {
-                    let si = nslot[na + gn];
+                    let si = pat.nslot[na + gn];
                     if si >= 0 {
-                        ncand[idx(si)] += npe;
+                        pat.ncand[idx(si)] += npe;
                     }
                 }
             }
         }
     }
 
-    let mut cadr = vec![0_usize; nvert + 1];
+    reuse_zero(&mut pat.cadr, nvert + 1);
     for s in 0..nvert {
-        cadr[s + 1] = cadr[s] + ncand[s];
+        pat.cadr[s + 1] = pat.cadr[s] + pat.ncand[s];
     }
-    let mut cand = vec![0_i32; cadr[nvert].max(1)];
-    ncand.fill(0);
+    reuse_zero(&mut pat.cand, pat.cadr[nvert].max(1));
+    pat.ncand.fill(0);
 
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         let is_cage = model.flex_interp[f] < 0;
         let dim = if is_cage { 2 } else { idx(model.flex_dim[f]) };
         let nvrt = dim + 1;
         let fslot: &[i32] = if is_cage {
-            &nslot[idx(model.flex_nodeadr[f])..]
+            &pat.nslot[idx(model.flex_nodeadr[f])..]
         } else {
-            &vslot[idx(model.flex_vertadr[f])..]
+            &pat.vslot[idx(model.flex_vertadr[f])..]
         };
 
         if flex_rod_active(model, f) {
@@ -3895,8 +4122,8 @@ fn flex_stiff_assemble_simple(
                     for j in 0..nr {
                         let sj = fslot[idx(real_to_i32(hinge[j]))];
                         if sj >= 0 {
-                            cand[cadr[si_u] + ncand[si_u]] = sj;
-                            ncand[si_u] += 1;
+                            pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                            pat.ncand[si_u] += 1;
                         }
                     }
                 }
@@ -3906,8 +4133,9 @@ fn flex_stiff_assemble_simple(
 
         let need_bend = flg_bend && dim == 2 && model.flex_bendingadr[f] >= 0;
         let need_stretch = flg_stretch && flex_has_stiffness(model, f);
-        let cage_topo = (is_cage && (need_bend || need_stretch))
-            .then(|| flex_cage_topo_model(model, f, need_bend));
+        let has_cage_topo = is_cage
+            && (need_bend || need_stretch)
+            && flex_cage_topo_model_into(model, f, need_bend, &mut val_sc.cage_topo);
 
         if need_bend {
             let nt = if is_cage {
@@ -3915,9 +4143,12 @@ fn flex_stiff_assemble_simple(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo
-            {
-                (&topo.elem, &topo.elemedge, &topo.edgeflap)
+            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if has_cage_topo {
+                (
+                    &val_sc.cage_topo.topo.elem,
+                    &val_sc.cage_topo.topo.elemedge,
+                    &val_sc.cage_topo.topo.edgeflap,
+                )
             } else {
                 (
                     &model.flex_elem[idx(model.flex_elemdataadr[f])..],
@@ -3944,18 +4175,18 @@ fn flex_stiff_assemble_simple(
                 }
                 for &si_raw in &ps[..na] {
                     let si = idx(si_raw);
-                    let dst_start = cadr[si] + ncand[si];
-                    cand[dst_start..dst_start + na].copy_from_slice(&ps[..na]);
-                    ncand[si] += na;
+                    let dst_start = pat.cadr[si] + pat.ncand[si];
+                    pat.cand[dst_start..dst_start + na].copy_from_slice(&ps[..na]);
+                    pat.ncand[si] += na;
                 }
             }
         }
 
         if need_stretch {
-            if let Some(ref topo) = cage_topo {
+            if has_cage_topo {
                 let nelem = flex_cage_elem_num(model, f);
                 for t in 0..nelem {
-                    let vert = &topo.elem[3 * t..3 * t + 3];
+                    let vert = &val_sc.cage_topo.topo.elem[3 * t..3 * t + 3];
                     for i in 0..nvrt {
                         let si = fslot[idx(vert[i])];
                         if si < 0 {
@@ -3965,8 +4196,8 @@ fn flex_stiff_assemble_simple(
                         for j in 0..nvrt {
                             let sj = fslot[idx(vert[j])];
                             if sj >= 0 {
-                                cand[cadr[si_u] + ncand[si_u]] = sj;
-                                ncand[si_u] += 1;
+                                pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                                pat.ncand[si_u] += 1;
                             }
                         }
                     }
@@ -3978,25 +4209,25 @@ fn flex_stiff_assemble_simple(
                 for e in 0..ne_f {
                     let sa = fslot[idx(fedge[2 * e])];
                     let sb = fslot[idx(fedge[2 * e + 1])];
-                    if sa >= 0 && mark[idx(sa)] != tag {
+                    if sa >= 0 && pat.mark[idx(sa)] != tag {
                         let sa_u = idx(sa);
-                        mark[sa_u] = tag;
-                        cand[cadr[sa_u] + ncand[sa_u]] = sa;
-                        ncand[sa_u] += 1;
+                        pat.mark[sa_u] = tag;
+                        pat.cand[pat.cadr[sa_u] + pat.ncand[sa_u]] = sa;
+                        pat.ncand[sa_u] += 1;
                     }
-                    if sb >= 0 && mark[idx(sb)] != tag {
+                    if sb >= 0 && pat.mark[idx(sb)] != tag {
                         let sb_u = idx(sb);
-                        mark[sb_u] = tag;
-                        cand[cadr[sb_u] + ncand[sb_u]] = sb;
-                        ncand[sb_u] += 1;
+                        pat.mark[sb_u] = tag;
+                        pat.cand[pat.cadr[sb_u] + pat.ncand[sb_u]] = sb;
+                        pat.ncand[sb_u] += 1;
                     }
                     if sa >= 0 && sb >= 0 && sa != sb {
                         let sa_u = idx(sa);
                         let sb_u = idx(sb);
-                        cand[cadr[sa_u] + ncand[sa_u]] = sb;
-                        ncand[sa_u] += 1;
-                        cand[cadr[sb_u] + ncand[sb_u]] = sa;
-                        ncand[sb_u] += 1;
+                        pat.cand[pat.cadr[sa_u] + pat.ncand[sa_u]] = sb;
+                        pat.ncand[sa_u] += 1;
+                        pat.cand[pat.cadr[sb_u] + pat.ncand[sb_u]] = sa;
+                        pat.ncand[sb_u] += 1;
                     }
                 }
             }
@@ -4005,7 +4236,7 @@ fn flex_stiff_assemble_simple(
 
     if krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let order_u = idx(model.flex_interp[f]);
@@ -4026,16 +4257,16 @@ fn flex_stiff_assemble_simple(
                 }
                 flex_cell_node_indices(&mut gindices, order_u, cy, cz, ny_g, nz_g, fe);
                 for i in 0..npe {
-                    let si = nslot[na + gindices[i]];
+                    let si = pat.nslot[na + gindices[i]];
                     if si < 0 {
                         continue;
                     }
                     let si_u = idx(si);
                     for j in 0..npe {
-                        let sj = nslot[na + gindices[j]];
+                        let sj = pat.nslot[na + gindices[j]];
                         if sj >= 0 {
-                            cand[cadr[si_u] + ncand[si_u]] = sj;
-                            ncand[si_u] += 1;
+                            pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                            pat.ncand[si_u] += 1;
                         }
                     }
                 }
@@ -4043,23 +4274,23 @@ fn flex_stiff_assemble_simple(
         }
     }
 
-    let mut nadr = vec![0_usize; nvert + 1];
-    let mut neigh = vec![0_i32; cadr[nvert].max(1)];
-    mark.fill(-1);
+    reuse_zero(&mut pat.nadr, nvert + 1);
+    reuse_zero(&mut pat.neigh, pat.cadr[nvert].max(1));
+    pat.mark.fill(-1);
     for s in 0..nvert {
         let s_tag = to_i32(s);
-        let c = &cand[cadr[s]..cadr[s] + ncand[s]];
-        let row_start = nadr[s];
+        let c = &pat.cand[pat.cadr[s]..pat.cadr[s] + pat.ncand[s]];
+        let row_start = pat.nadr[s];
         let mut nn = 0_usize;
         for &v in c {
             let vu = idx(v);
-            if mark[vu] != s_tag {
-                mark[vu] = s_tag;
-                neigh[row_start + nn] = v;
+            if pat.mark[vu] != s_tag {
+                pat.mark[vu] = s_tag;
+                pat.neigh[row_start + nn] = v;
                 nn += 1;
             }
         }
-        let nb_row = &mut neigh[row_start..row_start + nn];
+        let nb_row = &mut pat.neigh[row_start..row_start + nn];
         for i in 1..nn {
             let key = nb_row[i];
             let mut j = i;
@@ -4069,20 +4300,19 @@ fn flex_stiff_assemble_simple(
             }
             nb_row[j] = key;
         }
-        nadr[s + 1] = row_start + nn;
+        pat.nadr[s + 1] = row_start + nn;
     }
 
     rownnz[..nv].fill(0);
     let mut nnz = 0_usize;
     for s in 0..nvert {
-        let nn = nadr[s + 1] - nadr[s];
+        let nn = pat.nadr[s + 1] - pat.nadr[s];
         let row_entries = to_i32(3 * nn);
         for k in 0..3 {
-            rownnz[vdof[s] + k] = row_entries;
+            rownnz[pat.vdof[s] + k] = row_entries;
         }
         nnz += 9 * nn;
     }
-    let mut local_rowadr: Vec<i32> = Vec::new();
     let rowadr_ref: &[i32] = if let Some(ref mut ra) = rowadr {
         if nv > 0 {
             ra[0] = 0;
@@ -4092,11 +4322,11 @@ fn flex_stiff_assemble_simple(
         }
         &ra[..nv]
     } else {
-        local_rowadr.resize(nv, 0);
+        reuse_zero(&mut pat.local_rowadr, nv);
         for i in 1..nv {
-            local_rowadr[i] = local_rowadr[i - 1] + rownnz[i - 1];
+            pat.local_rowadr[i] = pat.local_rowadr[i - 1] + rownnz[i - 1];
         }
-        &local_rowadr
+        &pat.local_rowadr[..nv]
     };
 
     let (colind_slice, val_opt): (&mut [i32], Option<&mut [Real]>) = match out {
@@ -4138,17 +4368,17 @@ fn flex_stiff_assemble_simple(
     };
 
     for s in 0..nvert {
-        let nn = nadr[s + 1] - nadr[s];
+        let nn = pat.nadr[s + 1] - pat.nadr[s];
         if nn == 0 {
             continue;
         }
-        let d0 = vdof[s];
+        let d0 = pat.vdof[s];
         let a0 = idx(rowadr_ref[d0]);
         let a1 = idx(rowadr_ref[d0 + 1]);
         let a2 = idx(rowadr_ref[d0 + 2]);
-        let nb_row = &neigh[nadr[s]..nadr[s + 1]];
+        let nb_row = &pat.neigh[pat.nadr[s]..pat.nadr[s + 1]];
         for (j, &nb_s) in nb_row.iter().enumerate() {
-            let cd = to_i32(vdof[idx(nb_s)]);
+            let cd = to_i32(pat.vdof[idx(nb_s)]);
             colind_slice[a0 + 3 * j] = cd;
             colind_slice[a0 + 3 * j + 1] = cd + 1;
             colind_slice[a0 + 3 * j + 2] = cd + 2;
@@ -4162,14 +4392,14 @@ fn flex_stiff_assemble_simple(
     };
     val_slice[..nnz].fill(0.0);
 
-    let mut slot_eye = vec![false; nvert];
+    reuse_fill(&mut pat.slot_eye, nvert, false);
     for s in 0..nvert {
-        slot_eye[s] = cdof_slide_is_eye(&data.cdof, vdof[s]);
+        pat.slot_eye[s] = cdof_slide_is_eye(&data.cdof, pat.vdof[s]);
     }
     let eye_mat: [Real; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         let scale = s1 + s2 * eff_flex_damping(model, f);
@@ -4179,42 +4409,42 @@ fn flex_stiff_assemble_simple(
 
         if flex_rod_active(model, f) {
             let va = idx(model.flex_vertadr[f]);
-            let chain = rod_chain_weights(model, data, f, s1, s2);
-            let has_twist = chain.is_some() || rod_has_twist(model, f);
+            let has_chain = rod_chain_weights_into(
+                model,
+                data,
+                f,
+                s1,
+                s2,
+                &mut val_sc.rod_w,
+                &mut val_sc.rod_work,
+            );
+            let chain = has_chain.then_some(val_sc.rod_w.as_slice());
+            let has_twist = has_chain || rod_has_twist(model, f);
             let nhinge = idx(real_to_i32(model.flex_bending[idx(model.flex_bendingadr[f])]).max(0));
             for h in 0..nhinge {
                 let mut v = [0_usize; 4];
                 let mut k_mat = [0.0 as Real; 144];
                 let Some(nr) = rod_hinge_stiffness(
-                    model,
-                    data,
-                    f,
-                    h,
-                    s1,
-                    s2,
-                    chain.as_deref(),
-                    has_twist,
-                    &mut v,
-                    &mut k_mat,
+                    model, data, f, h, s1, s2, chain, has_twist, &mut v, &mut k_mat,
                 ) else {
                     continue;
                 };
                 let ndof = 3 * nr;
                 for i in 0..nr {
-                    let si_raw = vslot[va + v[i]];
+                    let si_raw = pat.vslot[va + v[i]];
                     if si_raw < 0 {
                         continue;
                     }
                     let si = idx(si_raw);
-                    let dsi = vdof[si];
-                    let bi = slotbody[si];
-                    let eye_i = slot_eye[si];
+                    let dsi = pat.vdof[si];
+                    let bi = pat.slotbody[si];
+                    let eye_i = pat.slot_eye[si];
                     let r0 = idx(rowadr_ref[dsi]);
                     let r1 = idx(rowadr_ref[dsi + 1]);
                     let r2 = idx(rowadr_ref[dsi + 2]);
                     let ri = slice9(&data.xmat, 9 * bi);
                     for j in i..nr {
-                        let sj_raw = vslot[va + v[j]];
+                        let sj_raw = pat.vslot[va + v[j]];
                         if sj_raw < 0 {
                             continue;
                         }
@@ -4225,14 +4455,14 @@ fn flex_stiff_assemble_simple(
                                 &k_mat[ndof * (3 * i + r) + 3 * j..ndof * (3 * i + r) + 3 * j + 3],
                             );
                         }
-                        let src = if eye_i && slot_eye[sj] {
+                        let src = if eye_i && pat.slot_eye[sj] {
                             block
                         } else {
-                            let rj = slice9(&data.xmat, 9 * slotbody[sj]);
+                            let rj = slice9(&data.xmat, 9 * pat.slotbody[sj]);
                             let tmp = mul_mat_mat3(&block, &rj);
                             mul_mat_t_mat3(&ri, &tmp)
                         };
-                        let p3 = 3 * flex_stiff_find_block(&neigh, &nadr, si, sj_raw);
+                        let p3 = 3 * flex_stiff_find_block(&pat.neigh, &pat.nadr, si, sj_raw);
                         flex_add_rot_block_3x3(
                             val_slice,
                             r0 + p3,
@@ -4246,8 +4476,8 @@ fn flex_stiff_assemble_simple(
                             false,
                         );
                         if j > i {
-                            let dsj = vdof[sj];
-                            let q3 = 3 * flex_stiff_find_block(&neigh, &nadr, sj, si_raw);
+                            let dsj = pat.vdof[sj];
+                            let q3 = 3 * flex_stiff_find_block(&pat.neigh, &pat.nadr, sj, si_raw);
                             flex_add_rot_block_3x3(
                                 val_slice,
                                 idx(rowadr_ref[dsj]) + q3,
@@ -4269,9 +4499,9 @@ fn flex_stiff_assemble_simple(
 
         let is_cage = model.flex_interp[f] < 0;
         let fslot: &[i32] = if is_cage {
-            &nslot[idx(model.flex_nodeadr[f])..]
+            &pat.nslot[idx(model.flex_nodeadr[f])..]
         } else {
-            &vslot[idx(model.flex_vertadr[f])..]
+            &pat.vslot[idx(model.flex_vertadr[f])..]
         };
 
         if flg_bend && (is_cage || model.flex_dim[f] == 2) && model.flex_bendingadr[f] >= 0 {
@@ -4287,8 +4517,8 @@ fn flex_stiff_assemble_simple(
             };
             let m_base = &model.flex_bending[idx(model.flex_bendingadr[f]) + ne..];
 
-            let cage_topo = is_cage.then(|| flex_cage_topo_model(model, f, true));
-            let mut cage_xpos: Vec<Real> = Vec::new();
+            let has_cage_topo =
+                is_cage && flex_cage_topo_model_into(model, f, true, &mut val_sc.cage_topo);
             #[allow(clippy::type_complexity)]
             let (elems, eedges, fedge, fflap, xpos): (
                 &[i32],
@@ -4296,15 +4526,15 @@ fn flex_stiff_assemble_simple(
                 &[i32],
                 &[i32],
                 &[Real],
-            ) = if let Some(ref topo) = cage_topo {
-                cage_xpos.resize(3 * idx(model.flex_nodenum[f]), 0.0);
-                flex_gather_state(model, data, f, &mut cage_xpos, None);
+            ) = if has_cage_topo {
+                reuse_zero(&mut val_sc.xpos, 3 * idx(model.flex_nodenum[f]));
+                flex_gather_state(model, data, f, &mut val_sc.xpos, None);
                 (
-                    &topo.elem,
-                    &topo.elemedge,
-                    &topo.edge,
-                    &topo.edgeflap,
-                    &cage_xpos,
+                    &val_sc.cage_topo.topo.elem,
+                    &val_sc.cage_topo.topo.elemedge,
+                    &val_sc.cage_topo.topo.edge,
+                    &val_sc.cage_topo.topo.edgeflap,
+                    &val_sc.xpos,
                 )
             } else {
                 let eadr = idx(model.flex_edgeadr[f]);
@@ -4318,9 +4548,9 @@ fn flex_stiff_assemble_simple(
                 )
             };
 
-            let mut grads = vec![[[0.0 as Real; 3]; 4]; ne];
-            let mut valid = vec![false; ne];
-            shell_bend_edge_grads(xpos, ne, fedge, fflap, &mut grads, &mut valid);
+            reuse_zero(&mut val_sc.grads, ne);
+            reuse_fill(&mut val_sc.valid, ne, false);
+            shell_bend_edge_grads(xpos, ne, fedge, fflap, &mut val_sc.grads, &mut val_sc.valid);
 
             for t in 0..elemnum {
                 let mut patch = [0_i32; 6];
@@ -4331,8 +4561,8 @@ fn flex_stiff_assemble_simple(
                     &slice3_i32(eedges, 3 * t),
                     fedge,
                     fflap,
-                    &grads,
-                    &valid,
+                    &val_sc.grads,
+                    &val_sc.valid,
                     &m_base[MJ_SHELL_BEND_SIZE * t..MJ_SHELL_BEND_SIZE * (t + 1)],
                     &mut patch,
                     &mut g_mat,
@@ -4367,7 +4597,7 @@ fn flex_stiff_assemble_simple(
                 let mut p3 = [[0_usize; 6]; 6];
                 for u in 0..na {
                     let su = idx(aslot[u]);
-                    let nb = &neigh[nadr[su]..nadr[su + 1]];
+                    let nb = &pat.neigh[pat.nadr[su]..pat.nadr[su + 1]];
                     let mut pos = 0_usize;
                     for v in 0..na {
                         let sj = aslot[v];
@@ -4381,12 +4611,12 @@ fn flex_stiff_assemble_simple(
                 for u in 0..na {
                     let i = act[u];
                     let si = idx(aslot[u]);
-                    let dsi = vdof[si];
+                    let dsi = pat.vdof[si];
                     if rownnz[dsi] == 0 {
                         continue;
                     }
-                    let bi = slotbody[si];
-                    let eye_i = slot_eye[si];
+                    let bi = pat.slotbody[si];
+                    let eye_i = pat.slot_eye[si];
                     let r0 = idx(rowadr_ref[dsi]);
                     let r1 = idx(rowadr_ref[dsi + 1]);
                     let r2 = idx(rowadr_ref[dsi + 2]);
@@ -4404,10 +4634,10 @@ fn flex_stiff_assemble_simple(
                             block[3 * r + 2] = (g0 * mg_mat[0][j][2] + g1 * mg_mat[1][j][2])
                                 + g2 * mg_mat[2][j][2];
                         }
-                        let src = if eye_i && slot_eye[sj] {
+                        let src = if eye_i && pat.slot_eye[sj] {
                             block
                         } else {
-                            let rj = slice9(&data.xmat, 9 * slotbody[sj]);
+                            let rj = slice9(&data.xmat, 9 * pat.slotbody[sj]);
                             let tmp = mul_mat_mat3(&block, &rj);
                             mul_mat_t_mat3(&ri, &tmp)
                         };
@@ -4425,7 +4655,7 @@ fn flex_stiff_assemble_simple(
                             false,
                         );
                         if v > u {
-                            let dsj = vdof[sj];
+                            let dsj = pat.vdof[sj];
                             let pvu = p3[v][u];
                             flex_add_rot_block_3x3(
                                 val_slice,
@@ -4456,44 +4686,51 @@ fn flex_stiff_assemble_simple(
             } else {
                 idx(model.flex_edgenum[f])
             };
-            let mut cage_dh: Vec<Real> = Vec::new();
-            let mut cage_oh: Vec<Real> = Vec::new();
-            let cage_topo = if is_cage {
-                let topo = flex_cage_topo_model(model, f, true);
-                let mut rest = vec![0.0 as Real; ne_f];
-                flex_cage_edge_len0(model, f, &topo.edge, ne_f, &mut rest);
-                let mut xpos = vec![0.0 as Real; 3 * nv_f];
-                cage_dh.resize(6 * nv_f, 0.0);
-                cage_oh.resize(9 * ne_f, 0.0);
-                flex_gather_state(model, data, f, &mut xpos, None);
+            let has_cage_topo = if is_cage {
+                let ok = flex_cage_topo_model_into(model, f, true, &mut val_sc.cage_topo);
+                reuse_zero(&mut val_sc.rest, ne_f);
+                flex_cage_edge_len0(
+                    model,
+                    f,
+                    &val_sc.cage_topo.topo.edge,
+                    ne_f,
+                    &mut val_sc.rest,
+                );
+                reuse_zero(&mut val_sc.xpos, 3 * nv_f);
+                reuse_zero(&mut val_sc.cage_dh, 6 * nv_f);
+                reuse_zero(&mut val_sc.cage_oh, 9 * ne_f);
+                flex_gather_state(model, data, f, &mut val_sc.xpos, None);
                 flex_cage_hessian(
                     model,
                     data,
                     f,
-                    &xpos,
-                    &topo,
-                    &rest,
-                    &mut cage_dh,
-                    &mut cage_oh,
+                    &val_sc.xpos,
+                    &val_sc.cage_topo.topo,
+                    &val_sc.rest,
+                    &mut val_sc.cage_dh,
+                    &mut val_sc.cage_oh,
                 );
-                Some(topo)
+                ok
             } else {
                 flex_hessian(model, data, f);
-                None
+                false
             };
 
-            let (fedge, diag_h, off_h): (&[i32], &[Real], &[Real]) =
-                if let Some(ref topo) = cage_topo {
-                    (&topo.edge, &cage_dh, &cage_oh)
-                } else {
-                    let vadr = idx(model.flex_vertadr[f]);
-                    let eadr = idx(model.flex_edgeadr[f]);
-                    (
-                        &model.flex_edge[2 * eadr..2 * (eadr + ne_f)],
-                        &data.flexvert_hessian[6 * vadr..6 * (vadr + nv_f)],
-                        &data.flexedge_hessian[9 * eadr..9 * (eadr + ne_f)],
-                    )
-                };
+            let (fedge, diag_h, off_h): (&[i32], &[Real], &[Real]) = if has_cage_topo {
+                (
+                    &val_sc.cage_topo.topo.edge,
+                    &val_sc.cage_dh,
+                    &val_sc.cage_oh,
+                )
+            } else {
+                let vadr = idx(model.flex_vertadr[f]);
+                let eadr = idx(model.flex_edgeadr[f]);
+                (
+                    &model.flex_edge[2 * eadr..2 * (eadr + ne_f)],
+                    &data.flexvert_hessian[6 * vadr..6 * (vadr + nv_f)],
+                    &data.flexedge_hessian[9 * eadr..9 * (eadr + ne_f)],
+                )
+            };
 
             for vi in 0..nv_f {
                 let si_raw = fslot[vi];
@@ -4501,14 +4738,14 @@ fn flex_stiff_assemble_simple(
                     continue;
                 }
                 let si = idx(si_raw);
-                let dsi = vdof[si];
+                let dsi = pat.vdof[si];
                 if rownnz[dsi] == 0 {
                     continue;
                 }
                 let h = &diag_h[6 * vi..6 * (vi + 1)];
-                let p3 = 3 * flex_stiff_find_block(&neigh, &nadr, si, si_raw);
+                let p3 = 3 * flex_stiff_find_block(&pat.neigh, &pat.nadr, si, si_raw);
                 let block: [Real; 9] = [h[0], h[1], h[2], h[1], h[3], h[4], h[2], h[4], h[5]];
-                let r_mat = slice9(&data.xmat, 9 * slotbody[si]);
+                let r_mat = slice9(&data.xmat, 9 * pat.slotbody[si]);
                 flex_add_rot_block_3x3(
                     val_slice,
                     idx(rowadr_ref[dsi]) + p3,
@@ -4517,7 +4754,7 @@ fn flex_stiff_assemble_simple(
                     &block,
                     &r_mat,
                     &r_mat,
-                    slot_eye[si],
+                    pat.slot_eye[si],
                     scale,
                     false,
                 );
@@ -4532,12 +4769,12 @@ fn flex_stiff_assemble_simple(
                 let sa = idx(sa_raw);
                 let sb = idx(sb_raw);
                 let h = slice9(off_h, 9 * e);
-                let eye = slot_eye[sa] && slot_eye[sb];
-                let ra = slice9(&data.xmat, 9 * slotbody[sa]);
-                let rb = slice9(&data.xmat, 9 * slotbody[sb]);
-                let da = vdof[sa];
+                let eye = pat.slot_eye[sa] && pat.slot_eye[sb];
+                let ra = slice9(&data.xmat, 9 * pat.slotbody[sa]);
+                let rb = slice9(&data.xmat, 9 * pat.slotbody[sb]);
+                let da = pat.vdof[sa];
                 if rownnz[da] != 0 {
-                    let p3 = 3 * flex_stiff_find_block(&neigh, &nadr, sa, sb_raw);
+                    let p3 = 3 * flex_stiff_find_block(&pat.neigh, &pat.nadr, sa, sb_raw);
                     flex_add_rot_block_3x3(
                         val_slice,
                         idx(rowadr_ref[da]) + p3,
@@ -4551,9 +4788,9 @@ fn flex_stiff_assemble_simple(
                         false,
                     );
                 }
-                let db = vdof[sb];
+                let db = pat.vdof[sb];
                 if rownnz[db] != 0 {
-                    let p3 = 3 * flex_stiff_find_block(&neigh, &nadr, sb, sa_raw);
+                    let p3 = 3 * flex_stiff_find_block(&pat.neigh, &pat.nadr, sb, sa_raw);
                     flex_add_rot_block_3x3(
                         val_slice,
                         idx(rowadr_ref[db]) + p3,
@@ -4573,7 +4810,7 @@ fn flex_stiff_assemble_simple(
 
     if let Some(krot_cache) = krot {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let iscale = -(s1 + s2 * eff_flex_damping(model, f));
@@ -4601,8 +4838,19 @@ fn flex_stiff_assemble_simple(
                 let kb =
                     &krot_cache[stiff_adr + fe * elem_stride..stiff_adr + (fe + 1) * elem_stride];
                 flex_scatter_interp_elem_simple(
-                    data, val_slice, rowadr_ref, &nadr, &neigh, &vdof, &slot_eye, &nslot, kb,
-                    iscale, npe, &gindices, na,
+                    data,
+                    val_slice,
+                    rowadr_ref,
+                    &pat.nadr,
+                    &pat.neigh,
+                    &pat.vdof,
+                    &pat.slot_eye,
+                    &pat.nslot,
+                    kb,
+                    iscale,
+                    npe,
+                    &gindices,
+                    na,
                 );
             }
         }
@@ -4627,18 +4875,22 @@ pub fn flex_stiff_assemble(
     flg_stretch: bool,
     krot: Option<&[Real]>,
 ) -> usize {
-    flex_stiff_assemble_simple(
-        model,
-        data,
-        rownnz,
-        rowadr,
-        StiffCsrOut::Caller { colind, val },
-        s1,
-        s2,
-        flg_bend,
-        flg_stretch,
-        krot,
-    )
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        flex_stiff_assemble_simple(
+            model,
+            data,
+            rownnz,
+            rowadr,
+            StiffCsrOut::Caller { colind, val },
+            s1,
+            s2,
+            flg_bend,
+            flg_stretch,
+            krot,
+            &mut sc.stiff_pat,
+            &mut sc.stiff_val,
+        )
+    })
     .unwrap_or(0)
 }
 
@@ -4884,16 +5136,15 @@ fn flex_stiff_values_general(
     badr: &[usize],
     bchain: &[i32],
     max_chain: usize,
+    sc: &mut StiffValScratch,
 ) {
     let nflex = mjsize_usize(model.nflex);
     let nflexvert = mjsize_usize(model.nflexvert);
-    let mut tmp_bj = vec![0.0 as Real; 3 * max_chain];
-    let mut cpos = vec![0_i32; max_chain];
+    reuse_zero(&mut sc.tmp_bj, 3 * max_chain);
+    reuse_zero(&mut sc.cpos, max_chain);
 
-    let mut vjadr: Vec<i32> = Vec::new();
-    let mut vjac: Vec<Real> = Vec::new();
     if let Some(vs) = vslot {
-        vjadr.resize(nflexvert, -1);
+        reuse_fill(&mut sc.vjadr, nflexvert, -1);
         let mut total_vchain = 0_usize;
         for f in 0..nflex {
             if !active[f]
@@ -4909,24 +5160,24 @@ fn flex_stiff_values_general(
                 let si_raw = vs[gv];
                 if si_raw >= 0 {
                     let si = idx(si_raw);
-                    vjadr[gv] = to_i32(total_vchain);
+                    sc.vjadr[gv] = to_i32(total_vchain);
                     total_vchain += badr[si + 1] - badr[si];
                 }
             }
         }
-        vjac.resize((3 * total_vchain).max(1), 0.0);
+        reuse_zero(&mut sc.vjac, (3 * total_vchain).max(1));
         for gv in 0..nflexvert {
-            if vjadr[gv] < 0 {
+            if sc.vjadr[gv] < 0 {
                 continue;
             }
             let si = idx(vs[gv]);
             let li = badr[si + 1] - badr[si];
-            let jstart = 3 * idx(vjadr[gv]);
+            let jstart = 3 * idx(sc.vjadr[gv]);
             let pt = slice3(&data.flexvert_xpos, 3 * gv);
             jac_sparse(
                 model,
                 data,
-                Some(&mut vjac[jstart..jstart + 3 * li]),
+                Some(&mut sc.vjac[jstart..jstart + 3 * li]),
                 None,
                 &pt,
                 idx(model.flex_vertbodyid[gv]),
@@ -4956,23 +5207,16 @@ fn flex_stiff_values_general(
             let Some(vs) = vslot else {
                 continue;
             };
-            let chain = rod_chain_weights(model, data, f, s1, s2);
-            let has_twist = chain.is_some() || rod_has_twist(model, f);
+            let has_chain =
+                rod_chain_weights_into(model, data, f, s1, s2, &mut sc.rod_w, &mut sc.rod_work);
+            let chain = has_chain.then_some(sc.rod_w.as_slice());
+            let has_twist = has_chain || rod_has_twist(model, f);
             let nhinge = idx(real_to_i32(model.flex_bending[idx(model.flex_bendingadr[f])]).max(0));
             for h in 0..nhinge {
                 let mut v = [0_usize; 4];
                 let mut k_mat = [0.0 as Real; 144];
                 let Some(nr) = rod_hinge_stiffness(
-                    model,
-                    data,
-                    f,
-                    h,
-                    s1,
-                    s2,
-                    chain.as_deref(),
-                    has_twist,
-                    &mut v,
-                    &mut k_mat,
+                    model, data, f, h, s1, s2, chain, has_twist, &mut v, &mut k_mat,
                 ) else {
                     continue;
                 };
@@ -4980,25 +5224,25 @@ fn flex_stiff_values_general(
                 for i in 0..nr {
                     let gvi = va + v[i];
                     let si_raw = vs[gvi];
-                    if si_raw < 0 || vjadr[gvi] < 0 {
+                    if si_raw < 0 || sc.vjadr[gvi] < 0 {
                         continue;
                     }
                     let si = idx(si_raw);
                     let li = badr[si + 1] - badr[si];
                     let ci = &bchain[badr[si]..badr[si + 1]];
-                    let ji_start = 3 * idx(vjadr[gvi]);
-                    let ji = &vjac[ji_start..ji_start + 3 * li];
+                    let ji_start = 3 * idx(sc.vjadr[gvi]);
+                    let ji = &sc.vjac[ji_start..ji_start + 3 * li];
                     for j in 0..nr {
                         let gvj = va + v[j];
                         let sj_raw = vs[gvj];
-                        if sj_raw < 0 || vjadr[gvj] < 0 {
+                        if sj_raw < 0 || sc.vjadr[gvj] < 0 {
                             continue;
                         }
                         let sj = idx(sj_raw);
                         let lj = badr[sj + 1] - badr[sj];
                         let cj = &bchain[badr[sj]..badr[sj + 1]];
-                        let jj_start = 3 * idx(vjadr[gvj]);
-                        let jj = &vjac[jj_start..jj_start + 3 * lj];
+                        let jj_start = 3 * idx(sc.vjadr[gvj]);
+                        let jj = &sc.vjac[jj_start..jj_start + 3 * lj];
                         let mut block = [0.0 as Real; 9];
                         for r in 0..3 {
                             block[3 * r..3 * r + 3].copy_from_slice(
@@ -5018,8 +5262,8 @@ fn flex_stiff_values_general(
                             lj,
                             jj,
                             &block,
-                            &mut tmp_bj,
-                            &mut cpos,
+                            &mut sc.tmp_bj,
+                            &mut sc.cpos,
                         );
                     }
                 }
@@ -5039,41 +5283,39 @@ fn flex_stiff_values_general(
             &vs[va..]
         };
 
-        let mut xpos_cage: Vec<Real> = Vec::new();
-        let mut njadr_c: Vec<i32> = Vec::new();
-        let mut njac_c: Vec<Real> = Vec::new();
-        let cage_topo = if is_cage {
+        let has_cage_topo = if is_cage {
             let nodenum = idx(model.flex_nodenum[f]);
             let need_bend = flg_bend && model.flex_bendingadr[f] >= 0;
             let need_stretch = flg_stretch && flex_has_stiffness(model, f);
-            let topo = (need_bend || need_stretch).then(|| flex_cage_topo_model(model, f, true));
-            xpos_cage.resize((3 * nodenum).max(1), 0.0);
-            flex_gather_state(model, data, f, &mut xpos_cage, None);
-            njadr_c.resize(nodenum.max(1), -1);
+            let topo_ok = (need_bend || need_stretch)
+                && flex_cage_topo_model_into(model, f, true, &mut sc.cage_topo);
+            reuse_zero(&mut sc.xpos, (3 * nodenum).max(1));
+            flex_gather_state(model, data, f, &mut sc.xpos, None);
+            reuse_fill(&mut sc.njadr, nodenum.max(1), -1);
             let mut total_nchain = 0_usize;
             for ln in 0..nodenum {
                 let si_raw = fslot[ln];
                 if si_raw >= 0 {
                     let si = idx(si_raw);
                     if nadr[si] < nadr[si + 1] {
-                        njadr_c[ln] = to_i32(total_nchain);
+                        sc.njadr[ln] = to_i32(total_nchain);
                         total_nchain += badr[si + 1] - badr[si];
                     }
                 }
             }
-            njac_c.resize((3 * total_nchain).max(1), 0.0);
+            reuse_zero(&mut sc.njac, (3 * total_nchain).max(1));
             for ln in 0..nodenum {
-                if njadr_c[ln] < 0 {
+                if sc.njadr[ln] < 0 {
                     continue;
                 }
                 let si = idx(fslot[ln]);
                 let li = badr[si + 1] - badr[si];
-                let jstart = 3 * idx(njadr_c[ln]);
-                let pt = slice3(&xpos_cage, 3 * ln);
+                let jstart = 3 * idx(sc.njadr[ln]);
+                let pt = slice3(&sc.xpos, 3 * ln);
                 jac_sparse(
                     model,
                     data,
-                    Some(&mut njac_c[jstart..jstart + 3 * li]),
+                    Some(&mut sc.njac[jstart..jstart + 3 * li]),
                     None,
                     &pt,
                     idx(model.flex_nodebodyid[va + ln]),
@@ -5082,13 +5324,13 @@ fn flex_stiff_values_general(
                     false,
                 );
             }
-            topo
+            topo_ok
         } else {
-            None
+            false
         };
 
-        let fjadr: &[i32] = if is_cage { &njadr_c } else { &vjadr[va..] };
-        let fjac: &[Real] = if is_cage { &njac_c } else { &vjac };
+        let fjadr: &[i32] = if is_cage { &sc.njadr } else { &sc.vjadr[va..] };
+        let fjac: &[Real] = if is_cage { &sc.njac } else { &sc.vjac };
 
         if flg_bend && (is_cage || model.flex_dim[f] == 2) && model.flex_bendingadr[f] >= 0 {
             let ne = if is_cage {
@@ -5109,13 +5351,13 @@ fn flex_stiff_values_general(
                 &[i32],
                 &[i32],
                 &[Real],
-            ) = if let Some(ref topo) = cage_topo {
+            ) = if has_cage_topo {
                 (
-                    &topo.edge,
-                    &topo.edgeflap,
-                    &topo.elem,
-                    &topo.elemedge,
-                    &xpos_cage,
+                    &sc.cage_topo.topo.edge,
+                    &sc.cage_topo.topo.edgeflap,
+                    &sc.cage_topo.topo.elem,
+                    &sc.cage_topo.topo.elemedge,
+                    &sc.xpos,
                 )
             } else {
                 let eadr = idx(model.flex_edgeadr[f]);
@@ -5128,9 +5370,9 @@ fn flex_stiff_values_general(
                 )
             };
 
-            let mut grads = vec![[[0.0 as Real; 3]; 4]; ne];
-            let mut valid = vec![false; ne];
-            shell_bend_edge_grads(xpos, ne, fedge, fflap, &mut grads, &mut valid);
+            reuse_zero(&mut sc.grads, ne);
+            reuse_fill(&mut sc.valid, ne, false);
+            shell_bend_edge_grads(xpos, ne, fedge, fflap, &mut sc.grads, &mut sc.valid);
 
             for t in 0..elemnum {
                 let mut patch = [0_i32; 6];
@@ -5141,8 +5383,8 @@ fn flex_stiff_values_general(
                     &slice3_i32(eedges, 3 * t),
                     fedge,
                     fflap,
-                    &grads,
-                    &valid,
+                    &sc.grads,
+                    &sc.valid,
                     &m_base[MJ_SHELL_BEND_SIZE * t..MJ_SHELL_BEND_SIZE * (t + 1)],
                     &mut patch,
                     &mut g_mat,
@@ -5195,8 +5437,8 @@ fn flex_stiff_values_general(
                             lj,
                             jj,
                             &block,
-                            &mut tmp_bj,
-                            &mut cpos,
+                            &mut sc.tmp_bj,
+                            &mut sc.cpos,
                         );
                     }
                 }
@@ -5214,30 +5456,27 @@ fn flex_stiff_values_general(
             } else {
                 idx(model.flex_edgenum[f])
             };
-            let mut cage_dh: Vec<Real> = Vec::new();
-            let mut cage_oh: Vec<Real> = Vec::new();
-            if let Some(ref topo) = cage_topo {
-                let mut rest = vec![0.0 as Real; ne_f];
-                flex_cage_edge_len0(model, f, &topo.edge, ne_f, &mut rest);
-                cage_dh.resize(6 * nv_f, 0.0);
-                cage_oh.resize(9 * ne_f, 0.0);
+            if has_cage_topo {
+                reuse_zero(&mut sc.rest, ne_f);
+                flex_cage_edge_len0(model, f, &sc.cage_topo.topo.edge, ne_f, &mut sc.rest);
+                reuse_zero(&mut sc.cage_dh, 6 * nv_f);
+                reuse_zero(&mut sc.cage_oh, 9 * ne_f);
                 flex_cage_hessian(
                     model,
                     data,
                     f,
-                    &xpos_cage,
-                    topo,
-                    &rest,
-                    &mut cage_dh,
-                    &mut cage_oh,
+                    &sc.xpos,
+                    &sc.cage_topo.topo,
+                    &sc.rest,
+                    &mut sc.cage_dh,
+                    &mut sc.cage_oh,
                 );
             } else {
                 flex_hessian(model, data, f);
             }
 
-            let (eb, diag_h, off_h): (&[i32], &[Real], &[Real]) = if let Some(ref topo) = cage_topo
-            {
-                (&topo.edge, &cage_dh, &cage_oh)
+            let (eb, diag_h, off_h): (&[i32], &[Real], &[Real]) = if has_cage_topo {
+                (&sc.cage_topo.topo.edge, &sc.cage_dh, &sc.cage_oh)
             } else {
                 let eadr = idx(model.flex_edgeadr[f]);
                 (
@@ -5317,15 +5556,15 @@ fn flex_stiff_values_general(
                     lj,
                     &fjac[jj_start..jj_start + 3 * lj],
                     &block,
-                    &mut tmp_bj,
-                    &mut cpos,
+                    &mut sc.tmp_bj,
+                    &mut sc.cpos,
                 );
             }
         }
     }
 
     if let (Some(krot_cache), Some(ns)) = (krot, nslot) {
-        let mut colpos = vec![0_usize; mjsize_usize(model.nv).max(1)];
+        reuse_zero(&mut sc.colpos, mjsize_usize(model.nv).max(1));
         for f in 0..nflex {
             if !interp_proc[f] {
                 continue;
@@ -5336,33 +5575,33 @@ fn flex_stiff_values_general(
             }
             let nodenum = idx(model.flex_nodenum[f]);
             let na = idx(model.flex_nodeadr[f]);
-            let mut xpos_node = vec![0.0 as Real; (3 * nodenum).max(1)];
-            flex_gather_state(model, data, f, &mut xpos_node, None);
-            let mut njadr = vec![-1_i32; nodenum.max(1)];
+            reuse_zero(&mut sc.xpos, (3 * nodenum).max(1));
+            flex_gather_state(model, data, f, &mut sc.xpos, None);
+            reuse_fill(&mut sc.njadr, nodenum.max(1), -1);
             let mut total_nchain = 0_usize;
             for ln in 0..nodenum {
                 let si_raw = ns[na + ln];
                 if si_raw >= 0 {
                     let si = idx(si_raw);
                     if nadr[si] < nadr[si + 1] {
-                        njadr[ln] = to_i32(total_nchain);
+                        sc.njadr[ln] = to_i32(total_nchain);
                         total_nchain += badr[si + 1] - badr[si];
                     }
                 }
             }
-            let mut njac = vec![0.0 as Real; (3 * total_nchain).max(1)];
+            reuse_zero(&mut sc.njac, (3 * total_nchain).max(1));
             for ln in 0..nodenum {
-                if njadr[ln] < 0 {
+                if sc.njadr[ln] < 0 {
                     continue;
                 }
                 let si = idx(ns[na + ln]);
                 let li = badr[si + 1] - badr[si];
-                let jstart = 3 * idx(njadr[ln]);
-                let pt = slice3(&xpos_node, 3 * ln);
+                let jstart = 3 * idx(sc.njadr[ln]);
+                let pt = slice3(&sc.xpos, 3 * ln);
                 jac_sparse(
                     model,
                     data,
-                    Some(&mut njac[jstart..jstart + 3 * li]),
+                    Some(&mut sc.njac[jstart..jstart + 3 * li]),
                     None,
                     &pt,
                     idx(model.flex_nodebodyid[na + ln]),
@@ -5384,7 +5623,7 @@ fn flex_stiff_values_general(
             let elem_stride = dim_e * dim_e;
             let stiff_adr = idx(model.flex_stiffnessadr[f]);
             let k_flex = &model.flex_stiffness[stiff_adr..];
-            let mut tmp_all = vec![0.0 as Real; 3 * npe * max_chain];
+            reuse_zero(&mut sc.tmp_all, 3 * npe * max_chain);
             let mut gindices = [0_usize; FLEX_MAX_NPE];
 
             for fe in 0..nelem_fe {
@@ -5406,12 +5645,12 @@ fn flex_stiff_values_general(
                     &gindices,
                     na,
                     ns,
-                    &njadr,
+                    &sc.njadr,
                     badr,
                     bchain,
-                    &njac,
-                    &mut tmp_all,
-                    &mut colpos,
+                    &sc.njac,
+                    &mut sc.tmp_all,
+                    &mut sc.colpos,
                 );
             }
         }
@@ -5461,31 +5700,37 @@ fn flex_stiff_assemble_general(
     flg_bend: bool,
     flg_stretch: bool,
     krot: Option<&[Real]>,
+    pat: &mut StiffPatternScratch,
+    val_sc: &mut StiffValScratch,
 ) -> Option<usize> {
     let nv = mjsize_usize(model.nv);
     let nflex = mjsize_usize(model.nflex);
     let nbody = mjsize_usize(model.nbody);
 
-    let mut active = vec![false; nflex];
-    let mut interp_proc = vec![false; if krot.is_some() { nflex } else { 0 }];
+    reuse_fill(&mut pat.active, nflex, false);
+    reuse_fill(
+        &mut pat.interp_proc,
+        if krot.is_some() { nflex } else { 0 },
+        false,
+    );
     let mut any_std = false;
     let mut any_cage = false;
     for f in 0..nflex {
-        active[f] = flex_stiff_active_gen(model, f, flg_bend, flg_stretch, true);
-        if active[f] && model.flex_interp[f] == 0 {
+        pat.active[f] = flex_stiff_active_gen(model, f, flg_bend, flg_stretch, true);
+        if pat.active[f] && model.flex_interp[f] == 0 {
             any_std = true;
         }
-        if active[f] && model.flex_interp[f] < 0 {
+        if pat.active[f] && model.flex_interp[f] < 0 {
             any_cage = true;
         }
         if krot.is_some() {
-            interp_proc[f] = flex_interp_processed(model, f);
+            pat.interp_proc[f] = flex_interp_processed(model, f);
         }
     }
 
-    let mut bodyslot = vec![-1_i32; nbody];
+    reuse_fill(&mut pat.bodyslot, nbody, -1);
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         if model.flex_interp[f] < 0 {
@@ -5495,7 +5740,7 @@ fn flex_stiff_assemble_general(
                 if raw_b >= 0 {
                     let b = idx(model.body_weldid[idx(raw_b)]);
                     if model.body_dofnum[b] > 0 {
-                        bodyslot[b] = 1;
+                        pat.bodyslot[b] = 1;
                     }
                 }
             }
@@ -5507,14 +5752,14 @@ fn flex_stiff_assemble_general(
             if raw_b >= 0 {
                 let b = idx(model.body_weldid[idx(raw_b)]);
                 if model.body_dofnum[b] > 0 {
-                    bodyslot[b] = 1;
+                    pat.bodyslot[b] = 1;
                 }
             }
         }
     }
     if krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let nstart = idx(model.flex_nodeadr[f]);
@@ -5523,7 +5768,7 @@ fn flex_stiff_assemble_general(
                 if raw_b >= 0 {
                     let b = idx(model.body_weldid[idx(raw_b)]);
                     if model.body_dofnum[b] > 0 {
-                        bodyslot[b] = 1;
+                        pat.bodyslot[b] = 1;
                     }
                 }
             }
@@ -5531,7 +5776,7 @@ fn flex_stiff_assemble_general(
     }
 
     let mut nbod = 0_usize;
-    for slot in &mut bodyslot {
+    for slot in &mut pat.bodyslot {
         if *slot > 0 {
             *slot = to_i32(nbod);
             nbod += 1;
@@ -5549,49 +5794,54 @@ fn flex_stiff_assemble_general(
         return Some(0);
     }
 
-    let mut slotbody = vec![0_usize; nbod];
-    for (b, &s_raw) in bodyslot.iter().enumerate() {
+    reuse_zero(&mut pat.slotbody, nbod);
+    for (b, &s_raw) in pat.bodyslot.iter().enumerate() {
         if s_raw >= 0 {
-            slotbody[idx(s_raw)] = b;
+            pat.slotbody[idx(s_raw)] = b;
         }
     }
 
     let nflexvert = mjsize_usize(model.nflexvert);
-    let vslot: Option<Vec<i32>> = any_std.then(|| {
-        let mut vs = vec![-1_i32; nflexvert];
+    if any_std {
+        reuse_fill(&mut pat.vslot, nflexvert, -1);
         for i in 0..nflexvert {
             let raw_b = model.flex_vertbodyid[i];
             if raw_b >= 0 {
-                vs[i] = bodyslot[idx(model.body_weldid[idx(raw_b)])];
+                pat.vslot[i] = pat.bodyslot[idx(model.body_weldid[idx(raw_b)])];
             }
         }
-        vs
-    });
+    }
 
     let nflexnode = mjsize_usize(model.nflexnode);
-    let nslot: Option<Vec<i32>> = (krot.is_some() || any_cage).then(|| {
-        let mut ns = vec![-1_i32; nflexnode];
+    let has_nslot = krot.is_some() || any_cage;
+    if has_nslot {
+        reuse_fill(&mut pat.nslot, nflexnode, -1);
         for i in 0..nflexnode {
             let raw_b = model.flex_nodebodyid[i];
             if raw_b >= 0 {
-                ns[i] = bodyslot[idx(model.body_weldid[idx(raw_b)])];
+                pat.nslot[i] = pat.bodyslot[idx(model.body_weldid[idx(raw_b)])];
             }
         }
-        ns
-    });
+    }
 
-    let mut ncand = vec![0_usize; nbod];
+    reuse_zero(&mut pat.ncand, nbod);
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         let is_cage = model.flex_interp[f] < 0;
         let dim = if is_cage { 2 } else { idx(model.flex_dim[f]) };
         let nvrt = dim + 1;
         let fslot: &[i32] = if is_cage {
-            &nslot.as_deref().unwrap_or(&[])[idx(model.flex_nodeadr[f])..]
+            if has_nslot {
+                &pat.nslot[idx(model.flex_nodeadr[f])..]
+            } else {
+                &[]
+            }
+        } else if any_std {
+            &pat.vslot[idx(model.flex_vertadr[f])..]
         } else {
-            &vslot.as_deref().unwrap_or(&[])[idx(model.flex_vertadr[f])..]
+            &[]
         };
 
         if flex_rod_active(model, f) {
@@ -5603,7 +5853,7 @@ fn flex_stiff_assemble_general(
                 for i in 0..nr {
                     let si = fslot[idx(real_to_i32(hinge[i]))];
                     if si >= 0 {
-                        ncand[idx(si)] += nr;
+                        pat.ncand[idx(si)] += nr;
                     }
                 }
             }
@@ -5612,8 +5862,9 @@ fn flex_stiff_assemble_general(
 
         let need_bend = flg_bend && (is_cage || dim == 2) && model.flex_bendingadr[f] >= 0;
         let need_stretch = flg_stretch && (is_cage || dim >= 2) && flex_has_stiffness(model, f);
-        let cage_topo = (is_cage && (need_bend || need_stretch))
-            .then(|| flex_cage_topo_model(model, f, need_bend));
+        let has_cage_topo = is_cage
+            && (need_bend || need_stretch)
+            && flex_cage_topo_model_into(model, f, need_bend, &mut val_sc.cage_topo);
 
         if need_bend {
             let nt = if is_cage {
@@ -5621,9 +5872,12 @@ fn flex_stiff_assemble_general(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo
-            {
-                (&topo.elem, &topo.elemedge, &topo.edgeflap)
+            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if has_cage_topo {
+                (
+                    &val_sc.cage_topo.topo.elem,
+                    &val_sc.cage_topo.topo.elemedge,
+                    &val_sc.cage_topo.topo.edgeflap,
+                )
             } else {
                 (
                     &model.flex_elem[idx(model.flex_elemdataadr[f])..],
@@ -5642,7 +5896,7 @@ fn flex_stiff_assemble_general(
                 for &pv in &patch[..np] {
                     let si = fslot[idx(pv)];
                     if si >= 0 {
-                        ncand[idx(si)] += np;
+                        pat.ncand[idx(si)] += np;
                     }
                 }
             }
@@ -5654,8 +5908,8 @@ fn flex_stiff_assemble_general(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let elem: &[i32] = if let Some(ref topo) = cage_topo {
-                &topo.elem
+            let elem: &[i32] = if has_cage_topo {
+                &val_sc.cage_topo.topo.elem
             } else {
                 &model.flex_elem[idx(model.flex_elemdataadr[f])..]
             };
@@ -5663,18 +5917,16 @@ fn flex_stiff_assemble_general(
                 for i in 0..nvrt {
                     let si = fslot[idx(elem[nvrt * t + i])];
                     if si >= 0 {
-                        ncand[idx(si)] += nvrt;
+                        pat.ncand[idx(si)] += nvrt;
                     }
                 }
             }
         }
     }
 
-    if let Some(ref ns) = nslot
-        && krot.is_some()
-    {
+    if has_nslot && krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let order_u = idx(model.flex_interp[f]);
@@ -5695,33 +5947,39 @@ fn flex_stiff_assemble_general(
                 }
                 flex_cell_node_indices(&mut gindices, order_u, cy, cz, ny_g, nz_g, fe);
                 for &gn in &gindices[..npe] {
-                    let si = ns[na + gn];
+                    let si = pat.nslot[na + gn];
                     if si >= 0 {
-                        ncand[idx(si)] += npe;
+                        pat.ncand[idx(si)] += npe;
                     }
                 }
             }
         }
     }
 
-    let mut cadr = vec![0_usize; nbod + 1];
+    reuse_zero(&mut pat.cadr, nbod + 1);
     for s in 0..nbod {
-        cadr[s + 1] = cadr[s] + ncand[s];
+        pat.cadr[s + 1] = pat.cadr[s] + pat.ncand[s];
     }
-    let mut cand = vec![0_i32; cadr[nbod].max(1)];
-    ncand.fill(0);
+    reuse_zero(&mut pat.cand, pat.cadr[nbod].max(1));
+    pat.ncand.fill(0);
 
     for f in 0..nflex {
-        if !active[f] {
+        if !pat.active[f] {
             continue;
         }
         let is_cage = model.flex_interp[f] < 0;
         let dim = if is_cage { 2 } else { idx(model.flex_dim[f]) };
         let nvrt = dim + 1;
         let fslot: &[i32] = if is_cage {
-            &nslot.as_deref().unwrap_or(&[])[idx(model.flex_nodeadr[f])..]
+            if has_nslot {
+                &pat.nslot[idx(model.flex_nodeadr[f])..]
+            } else {
+                &[]
+            }
+        } else if any_std {
+            &pat.vslot[idx(model.flex_vertadr[f])..]
         } else {
-            &vslot.as_deref().unwrap_or(&[])[idx(model.flex_vertadr[f])..]
+            &[]
         };
 
         if flex_rod_active(model, f) {
@@ -5739,8 +5997,8 @@ fn flex_stiff_assemble_general(
                     for j in 0..nr {
                         let sj = fslot[idx(real_to_i32(hinge[j]))];
                         if sj >= 0 {
-                            cand[cadr[si_u] + ncand[si_u]] = sj;
-                            ncand[si_u] += 1;
+                            pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                            pat.ncand[si_u] += 1;
                         }
                     }
                 }
@@ -5750,8 +6008,9 @@ fn flex_stiff_assemble_general(
 
         let need_bend = flg_bend && (is_cage || dim == 2) && model.flex_bendingadr[f] >= 0;
         let need_stretch = flg_stretch && (is_cage || dim >= 2) && flex_has_stiffness(model, f);
-        let cage_topo = (is_cage && (need_bend || need_stretch))
-            .then(|| flex_cage_topo_model(model, f, need_bend));
+        let has_cage_topo = is_cage
+            && (need_bend || need_stretch)
+            && flex_cage_topo_model_into(model, f, need_bend, &mut val_sc.cage_topo);
 
         if need_bend {
             let nt = if is_cage {
@@ -5759,9 +6018,12 @@ fn flex_stiff_assemble_general(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if let Some(ref topo) = cage_topo
-            {
-                (&topo.elem, &topo.elemedge, &topo.edgeflap)
+            let (elems, eedges, fflap): (&[i32], &[i32], &[i32]) = if has_cage_topo {
+                (
+                    &val_sc.cage_topo.topo.elem,
+                    &val_sc.cage_topo.topo.elemedge,
+                    &val_sc.cage_topo.topo.edgeflap,
+                )
             } else {
                 (
                     &model.flex_elem[idx(model.flex_elemdataadr[f])..],
@@ -5788,9 +6050,9 @@ fn flex_stiff_assemble_general(
                 }
                 for &si_raw in &ps[..na] {
                     let si = idx(si_raw);
-                    let dst_start = cadr[si] + ncand[si];
-                    cand[dst_start..dst_start + na].copy_from_slice(&ps[..na]);
-                    ncand[si] += na;
+                    let dst_start = pat.cadr[si] + pat.ncand[si];
+                    pat.cand[dst_start..dst_start + na].copy_from_slice(&ps[..na]);
+                    pat.ncand[si] += na;
                 }
             }
         }
@@ -5801,8 +6063,8 @@ fn flex_stiff_assemble_general(
             } else {
                 idx(model.flex_elemnum[f])
             };
-            let elem: &[i32] = if let Some(ref topo) = cage_topo {
-                &topo.elem
+            let elem: &[i32] = if has_cage_topo {
+                &val_sc.cage_topo.topo.elem
             } else {
                 &model.flex_elem[idx(model.flex_elemdataadr[f])..]
             };
@@ -5817,8 +6079,8 @@ fn flex_stiff_assemble_general(
                     for j in 0..nvrt {
                         let sj = fslot[idx(vert[j])];
                         if sj >= 0 {
-                            cand[cadr[si_u] + ncand[si_u]] = sj;
-                            ncand[si_u] += 1;
+                            pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                            pat.ncand[si_u] += 1;
                         }
                     }
                 }
@@ -5826,11 +6088,9 @@ fn flex_stiff_assemble_general(
         }
     }
 
-    if let Some(ref ns) = nslot
-        && krot.is_some()
-    {
+    if has_nslot && krot.is_some() {
         for f in 0..nflex {
-            if !interp_proc[f] {
+            if !pat.interp_proc[f] {
                 continue;
             }
             let order_u = idx(model.flex_interp[f]);
@@ -5851,16 +6111,16 @@ fn flex_stiff_assemble_general(
                 }
                 flex_cell_node_indices(&mut gindices, order_u, cy, cz, ny_g, nz_g, fe);
                 for i in 0..npe {
-                    let si = ns[na + gindices[i]];
+                    let si = pat.nslot[na + gindices[i]];
                     if si < 0 {
                         continue;
                     }
                     let si_u = idx(si);
                     for j in 0..npe {
-                        let sj = ns[na + gindices[j]];
+                        let sj = pat.nslot[na + gindices[j]];
                         if sj >= 0 {
-                            cand[cadr[si_u] + ncand[si_u]] = sj;
-                            ncand[si_u] += 1;
+                            pat.cand[pat.cadr[si_u] + pat.ncand[si_u]] = sj;
+                            pat.ncand[si_u] += 1;
                         }
                     }
                 }
@@ -5868,64 +6128,68 @@ fn flex_stiff_assemble_general(
         }
     }
 
-    let mut nadr = vec![0_usize; nbod + 1];
-    let mut neigh = vec![0_i32; cadr[nbod].max(1)];
-    let mut smark = vec![-1_i32; nbod];
+    reuse_zero(&mut pat.nadr, nbod + 1);
+    reuse_zero(&mut pat.neigh, pat.cadr[nbod].max(1));
+    reuse_fill(&mut pat.mark, nbod, -1);
     for s in 0..nbod {
         let s_tag = to_i32(s);
-        let c = &cand[cadr[s]..cadr[s] + ncand[s]];
-        let row_start = nadr[s];
+        let c = &pat.cand[pat.cadr[s]..pat.cadr[s] + pat.ncand[s]];
+        let row_start = pat.nadr[s];
         let mut nn = 0_usize;
         for &v in c {
             let vu = idx(v);
-            if smark[vu] != s_tag {
-                smark[vu] = s_tag;
-                neigh[row_start + nn] = v;
+            if pat.mark[vu] != s_tag {
+                pat.mark[vu] = s_tag;
+                pat.neigh[row_start + nn] = v;
                 nn += 1;
             }
         }
-        flex_sort_ints(&mut neigh[row_start..row_start + nn]);
-        nadr[s + 1] = row_start + nn;
+        flex_sort_ints(&mut pat.neigh[row_start..row_start + nn]);
+        pat.nadr[s + 1] = row_start + nn;
     }
 
-    let mut badr = vec![0_usize; nbod + 1];
+    reuse_zero(&mut pat.badr, nbod + 1);
     let mut max_chain = 1_usize;
     for s in 0..nbod {
-        let len = flex_chain_length(model, slotbody[s]);
-        badr[s + 1] = badr[s] + len;
+        let len = flex_chain_length(model, pat.slotbody[s]);
+        pat.badr[s + 1] = pat.badr[s] + len;
         if len > max_chain {
             max_chain = len;
         }
     }
-    let mut bchain = vec![0_i32; badr[nbod].max(1)];
-    let mut rbadr = vec![0_usize; nv + 1];
+    reuse_zero(&mut pat.bchain, pat.badr[nbod].max(1));
+    reuse_zero(&mut pat.rbadr, nv + 1);
     for s in 0..nbod {
-        let _ = body_chain(model, slotbody[s], &mut bchain[badr[s]..badr[s + 1]]);
-        if nadr[s] == nadr[s + 1] {
+        let _ = body_chain(
+            model,
+            pat.slotbody[s],
+            &mut pat.bchain[pat.badr[s]..pat.badr[s + 1]],
+        );
+        if pat.nadr[s] == pat.nadr[s + 1] {
             continue;
         }
-        for &dof_c in &bchain[badr[s]..badr[s + 1]] {
-            rbadr[idx(dof_c) + 1] += 1;
+        for &dof_c in &pat.bchain[pat.badr[s]..pat.badr[s + 1]] {
+            pat.rbadr[idx(dof_c) + 1] += 1;
         }
     }
     for r in 0..nv {
-        rbadr[r + 1] += rbadr[r];
+        pat.rbadr[r + 1] += pat.rbadr[r];
     }
-    let mut rbcur = rbadr[..nv].to_vec();
-    let mut rbody = vec![0_usize; rbadr[nv].max(1)];
+    reuse_slice(&mut pat.rbcur, &pat.rbadr[..nv]);
+    reuse_zero(&mut pat.rbody, pat.rbadr[nv].max(1));
     for s in 0..nbod {
-        if nadr[s] == nadr[s + 1] {
+        if pat.nadr[s] == pat.nadr[s + 1] {
             continue;
         }
-        for &dof_c in &bchain[badr[s]..badr[s + 1]] {
+        for &dof_c in &pat.bchain[pat.badr[s]..pat.badr[s + 1]] {
             let ru = idx(dof_c);
-            rbody[rbcur[ru]] = s;
-            rbcur[ru] += 1;
+            pat.rbody[pat.rbcur[ru]] = s;
+            pat.rbcur[ru] += 1;
         }
     }
 
-    let mut cmark = vec![-1_i32; nv.max(1)];
-    smark.fill(-1);
+    reuse_fill(&mut pat.cmark, nv.max(1), -1);
+    pat.mark.fill(-1);
     let mut nnz = 0_usize;
     for r in 0..nv {
         if r > 0 && model.dof_bodyid[r] == model.dof_bodyid[r - 1] {
@@ -5935,19 +6199,19 @@ fn flex_stiff_assemble_general(
         }
         let r_tag = to_i32(r);
         let mut cnt = 0_usize;
-        for &si in &rbody[rbadr[r]..rbadr[r + 1]] {
-            for &sj_raw in &neigh[nadr[si]..nadr[si + 1]] {
+        for &si in &pat.rbody[pat.rbadr[r]..pat.rbadr[r + 1]] {
+            for &sj_raw in &pat.neigh[pat.nadr[si]..pat.nadr[si + 1]] {
                 let sj = idx(sj_raw);
-                if smark[sj] == r_tag {
+                if pat.mark[sj] == r_tag {
                     continue;
                 }
-                smark[sj] = r_tag;
-                for &col_raw in &bchain[badr[sj]..badr[sj + 1]] {
+                pat.mark[sj] = r_tag;
+                for &col_raw in &pat.bchain[pat.badr[sj]..pat.badr[sj + 1]] {
                     let col = idx(col_raw);
-                    if cmark[col] == r_tag {
+                    if pat.cmark[col] == r_tag {
                         continue;
                     }
-                    cmark[col] = r_tag;
+                    pat.cmark[col] = r_tag;
                     cnt += 1;
                 }
             }
@@ -5956,7 +6220,6 @@ fn flex_stiff_assemble_general(
         nnz += cnt;
     }
 
-    let mut local_rowadr: Vec<i32> = Vec::new();
     let rowadr_ref: &[i32] = if let Some(ref mut ra) = rowadr {
         if nv > 0 {
             ra[0] = 0;
@@ -5966,11 +6229,11 @@ fn flex_stiff_assemble_general(
         }
         &ra[..nv]
     } else {
-        local_rowadr.resize(nv, 0);
+        reuse_zero(&mut pat.local_rowadr, nv);
         for r in 1..nv {
-            local_rowadr[r] = local_rowadr[r - 1] + rownnz[r - 1];
+            pat.local_rowadr[r] = pat.local_rowadr[r - 1] + rownnz[r - 1];
         }
-        &local_rowadr
+        &pat.local_rowadr[..nv]
     };
 
     let (colind_slice, val_opt): (&mut [i32], Option<&mut [Real]>) = match out {
@@ -6011,8 +6274,8 @@ fn flex_stiff_assemble_general(
         }
     };
 
-    smark.fill(-1);
-    cmark.fill(-1);
+    pat.mark.fill(-1);
+    pat.cmark.fill(-1);
     for r in 0..nv {
         let rn = idx(rownnz[r]);
         if rn == 0 {
@@ -6028,19 +6291,19 @@ fn flex_stiff_assemble_general(
         let rc = &mut colind_slice[rstart..rstart + rn];
         let r_tag = to_i32(r);
         let mut cnt = 0_usize;
-        for &si in &rbody[rbadr[r]..rbadr[r + 1]] {
-            for &sj_raw in &neigh[nadr[si]..nadr[si + 1]] {
+        for &si in &pat.rbody[pat.rbadr[r]..pat.rbadr[r + 1]] {
+            for &sj_raw in &pat.neigh[pat.nadr[si]..pat.nadr[si + 1]] {
                 let sj = idx(sj_raw);
-                if smark[sj] == r_tag {
+                if pat.mark[sj] == r_tag {
                     continue;
                 }
-                smark[sj] = r_tag;
-                for &col_raw in &bchain[badr[sj]..badr[sj + 1]] {
+                pat.mark[sj] = r_tag;
+                for &col_raw in &pat.bchain[pat.badr[sj]..pat.badr[sj + 1]] {
                     let col = idx(col_raw);
-                    if cmark[col] == r_tag {
+                    if pat.cmark[col] == r_tag {
                         continue;
                     }
-                    cmark[col] = r_tag;
+                    pat.cmark[col] = r_tag;
                     rc[cnt] = col_raw;
                     cnt += 1;
                 }
@@ -6066,14 +6329,15 @@ fn flex_stiff_assemble_general(
         flg_bend,
         flg_stretch,
         krot,
-        &active,
-        &interp_proc,
-        vslot.as_deref(),
-        nslot.as_deref(),
-        &nadr,
-        &badr,
-        &bchain,
+        &pat.active,
+        &pat.interp_proc,
+        any_std.then_some(pat.vslot.as_slice()),
+        has_nslot.then_some(pat.nslot.as_slice()),
+        &pat.nadr,
+        &pat.badr,
+        &pat.bchain,
         max_chain,
+        val_sc,
     );
 
     Some(nnz)
@@ -6097,35 +6361,40 @@ pub fn flex_stiff_assemble_gen(
     flg_general: bool,
 ) -> usize {
     let out = StiffCsrOut::Caller { colind, val };
-    if flg_general {
-        flex_stiff_assemble_general(
-            model,
-            data,
-            rownnz,
-            rowadr,
-            out,
-            s1,
-            s2,
-            flg_bend,
-            flg_stretch,
-            krot,
-        )
-        .unwrap_or(0)
-    } else {
-        flex_stiff_assemble_simple(
-            model,
-            data,
-            rownnz,
-            rowadr,
-            out,
-            s1,
-            s2,
-            flg_bend,
-            flg_stretch,
-            krot,
-        )
-        .unwrap_or(0)
-    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        if flg_general {
+            flex_stiff_assemble_general(
+                model,
+                data,
+                rownnz,
+                rowadr,
+                out,
+                s1,
+                s2,
+                flg_bend,
+                flg_stretch,
+                krot,
+                &mut sc.stiff_pat,
+                &mut sc.stiff_val,
+            )
+        } else {
+            flex_stiff_assemble_simple(
+                model,
+                data,
+                rownnz,
+                rowadr,
+                out,
+                s1,
+                s2,
+                flg_bend,
+                flg_stretch,
+                krot,
+                &mut sc.stiff_pat,
+                &mut sc.stiff_val,
+            )
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// Single-pass flex implicit stiffness assembly reserving exact `nnz * size_of::<i32>()` and
@@ -6146,33 +6415,39 @@ pub fn flex_stiff_assemble_gen_arena(
     flg_general: bool,
 ) -> Option<usize> {
     let out = StiffCsrOut::Arena { colind, val };
-    if flg_general {
-        flex_stiff_assemble_general(
-            model,
-            data,
-            rownnz,
-            Some(rowadr),
-            out,
-            s1,
-            s2,
-            flg_bend,
-            flg_stretch,
-            krot,
-        )
-    } else {
-        flex_stiff_assemble_simple(
-            model,
-            data,
-            rownnz,
-            Some(rowadr),
-            out,
-            s1,
-            s2,
-            flg_bend,
-            flg_stretch,
-            krot,
-        )
-    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        if flg_general {
+            flex_stiff_assemble_general(
+                model,
+                data,
+                rownnz,
+                Some(rowadr),
+                out,
+                s1,
+                s2,
+                flg_bend,
+                flg_stretch,
+                krot,
+                &mut sc.stiff_pat,
+                &mut sc.stiff_val,
+            )
+        } else {
+            flex_stiff_assemble_simple(
+                model,
+                data,
+                rownnz,
+                Some(rowadr),
+                out,
+                s1,
+                s2,
+                flg_bend,
+                flg_stretch,
+                krot,
+                &mut sc.stiff_pat,
+                &mut sc.stiff_val,
+            )
+        }
+    })
 }
 
 /// Upper bound in bytes on the `mjData` scratch stack required by the general flex stiffness
@@ -7285,19 +7560,14 @@ fn drag_dissipative(d_mat: &mut [Real; 9]) {
     }
 }
 
-/// Accumulate geom-level ellipsoid fluid velocity derivatives of `bodyid` into `res` in `D`
-/// sparsity layout (`mjd_ellipsoidFluid`).
-///
-/// When `flg_dragonly` is `true`, retains only the symmetric negative-semidefinite dissipative
-/// drag blocks for the discrete effective metric. Scales each geom's `6x6` spatial derivative
-/// matrix `B` by `geom_fluid[0]` (`interaction_coef`) to match [`crate::passive::fluid`].
 #[allow(clippy::float_cmp)]
-pub fn ellipsoid_fluid(
+fn ellipsoid_fluid_with_scratch(
     model: &MjModel,
-    data: &mut MjData,
+    data: &MjData,
     res: &mut [Real],
     bodyid: usize,
     flg_dragonly: bool,
+    sc: &mut FluidScratch,
 ) {
     let geom_num = idx(model.body_geomnum[bodyid]);
     if geom_num == 0 {
@@ -7312,12 +7582,12 @@ pub fn ellipsoid_fluid(
     let mut nnz = nv;
     let mut rownnz = [0_i32; 6];
     let mut rowadr = [0_i32; 6];
-    let mut j_mat = vec![0.0 as Real; 6 * nv];
-    let mut tmp = vec![0.0 as Real; 3 * nv];
-    let mut colind = vec![0_i32; 6 * nv];
+    reuse_zero(&mut sc.j_mat, 6 * nv);
+    reuse_zero(&mut sc.tmp, 3 * nv);
+    reuse_zero(&mut sc.colind, 6 * nv);
 
     if sparse {
-        nnz = body_chain(model, bodyid, &mut colind[..nv]);
+        nnz = body_chain(model, bodyid, &mut sc.colind[..nv]);
         if nnz == 0 {
             return;
         }
@@ -7327,7 +7597,7 @@ pub fn ellipsoid_fluid(
         for i in 1..6 {
             rownnz[i] = nnz_i32;
             rowadr[i] = rowadr[i - 1] + nnz_i32;
-            colind.copy_within(0..nnz, i * nnz);
+            sc.colind.copy_within(0..nnz, i * nnz);
         }
     }
 
@@ -7367,7 +7637,7 @@ pub fn ellipsoid_fluid(
         lvel[5] = lvel_lin[2];
 
         {
-            let (j_rot, j_trn) = j_mat[..6 * nnz].split_at_mut(3 * nnz);
+            let (j_rot, j_trn) = sc.j_mat[..6 * nnz].split_at_mut(3 * nnz);
             if sparse {
                 jac_sparse(
                     model,
@@ -7377,7 +7647,7 @@ pub fn ellipsoid_fluid(
                     &gpos,
                     idx(model.geom_bodyid[geomid]),
                     nnz,
-                    &colind[..nnz],
+                    &sc.colind[..nnz],
                     false,
                 );
             } else {
@@ -7385,17 +7655,24 @@ pub fn ellipsoid_fluid(
             }
         }
 
-        mul_mat_t_mat(&mut tmp[..3 * nnz], &gmat, &j_mat[..3 * nnz], 3, 3, nnz);
-        j_mat[..3 * nnz].copy_from_slice(&tmp[..3 * nnz]);
         mul_mat_t_mat(
-            &mut tmp[..3 * nnz],
+            &mut sc.tmp[..3 * nnz],
             &gmat,
-            &j_mat[3 * nnz..6 * nnz],
+            &sc.j_mat[..3 * nnz],
             3,
             3,
             nnz,
         );
-        j_mat[3 * nnz..6 * nnz].copy_from_slice(&tmp[..3 * nnz]);
+        sc.j_mat[..3 * nnz].copy_from_slice(&sc.tmp[..3 * nnz]);
+        mul_mat_t_mat(
+            &mut sc.tmp[..3 * nnz],
+            &gmat,
+            &sc.j_mat[3 * nnz..6 * nnz],
+            3,
+            3,
+            nnz,
+        );
+        sc.j_mat[3 * nnz..6 * nnz].copy_from_slice(&sc.tmp[..3 * nnz]);
 
         let mut b_mat = [0.0 as Real; 36];
         let mut d_blk = [0.0 as Real; 9];
@@ -7473,23 +7750,48 @@ pub fn ellipsoid_fluid(
             add_jtbj_sparse(
                 model,
                 res,
-                &j_mat[..6 * nnz],
+                &sc.j_mat[..6 * nnz],
                 &b_mat,
                 6,
                 0,
                 &rownnz,
                 &rowadr,
-                &colind[..6 * nnz],
+                &sc.colind[..6 * nnz],
             );
         } else {
-            add_jtbj(model, res, &j_mat[..6 * nv], &b_mat, 6);
+            add_jtbj(model, res, &sc.j_mat[..6 * nv], &b_mat, 6, &mut sc.row);
         }
     }
 }
 
-/// Accumulate body-level inertia-box fluid velocity derivatives of `bodyid` into `res` in `D`
-/// sparsity layout (`mjd_inertiaBoxFluid`).
-pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], bodyid: usize) {
+/// Accumulate geom-level ellipsoid fluid velocity derivatives of `bodyid` into `res` in `D`
+/// sparsity layout (`mjd_ellipsoidFluid`).
+///
+/// When `flg_dragonly` is `true`, retains only the symmetric negative-semidefinite dissipative
+/// drag blocks for the discrete effective metric. Scales each geom's `6x6` spatial derivative
+/// matrix `B` by `geom_fluid[0]` (`interaction_coef`) to match [`crate::passive::fluid`].
+pub fn ellipsoid_fluid(
+    model: &MjModel,
+    data: &mut MjData,
+    res: &mut [Real],
+    bodyid: usize,
+    flg_dragonly: bool,
+) {
+    if idx(model.body_geomnum[bodyid]) == 0 || mjsize_usize(model.nv) == 0 {
+        return;
+    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        ellipsoid_fluid_with_scratch(model, data, res, bodyid, flg_dragonly, &mut sc.fluid);
+    });
+}
+
+fn inertia_box_fluid_with_scratch(
+    model: &MjModel,
+    data: &MjData,
+    res: &mut [Real],
+    bodyid: usize,
+    sc: &mut FluidScratch,
+) {
     let nv = mjsize_usize(model.nv);
     if nv == 0 {
         return;
@@ -7527,17 +7829,17 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
     let mut nnz = nv;
     let mut rownnz = [0_i32; 6];
     let mut rowadr = [0_i32; 6];
-    let mut j_mat = vec![0.0 as Real; 6 * nv];
-    let mut tmp = vec![0.0 as Real; 3 * nv];
-    let mut colind = vec![0_i32; 6 * nv];
+    reuse_zero(&mut sc.j_mat, 6 * nv);
+    reuse_zero(&mut sc.tmp, 3 * nv);
+    reuse_zero(&mut sc.colind, 6 * nv);
 
     if sparse {
-        nnz = body_chain(model, bodyid, &mut colind[..nv]);
+        nnz = body_chain(model, bodyid, &mut sc.colind[..nv]);
         if nnz == 0 {
             return;
         }
         {
-            let (j_rot, j_trn) = j_mat[..6 * nnz].split_at_mut(3 * nnz);
+            let (j_rot, j_trn) = sc.j_mat[..6 * nnz].split_at_mut(3 * nnz);
             jac_sparse(
                 model,
                 data,
@@ -7546,7 +7848,7 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
                 &xipos,
                 bodyid,
                 nnz,
-                &colind[..nnz],
+                &sc.colind[..nnz],
                 false,
             );
         }
@@ -7556,24 +7858,31 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
         for j in 1..6 {
             rownnz[j] = nnz_i32;
             rowadr[j] = rowadr[j - 1] + nnz_i32;
-            colind.copy_within(0..nnz, j * nnz);
+            sc.colind.copy_within(0..nnz, j * nnz);
         }
     } else {
-        let (j_rot, j_trn) = j_mat[..6 * nv].split_at_mut(3 * nv);
+        let (j_rot, j_trn) = sc.j_mat[..6 * nv].split_at_mut(3 * nv);
         jac_body_com(model, data, Some(j_trn), Some(j_rot), bodyid);
     }
 
-    mul_mat_t_mat(&mut tmp[..3 * nnz], &ximat, &j_mat[..3 * nnz], 3, 3, nnz);
-    j_mat[..3 * nnz].copy_from_slice(&tmp[..3 * nnz]);
     mul_mat_t_mat(
-        &mut tmp[..3 * nnz],
+        &mut sc.tmp[..3 * nnz],
         &ximat,
-        &j_mat[3 * nnz..6 * nnz],
+        &sc.j_mat[..3 * nnz],
         3,
         3,
         nnz,
     );
-    j_mat[3 * nnz..6 * nnz].copy_from_slice(&tmp[..3 * nnz]);
+    sc.j_mat[..3 * nnz].copy_from_slice(&sc.tmp[..3 * nnz]);
+    mul_mat_t_mat(
+        &mut sc.tmp[..3 * nnz],
+        &ximat,
+        &sc.j_mat[3 * nnz..6 * nnz],
+        3,
+        3,
+        nnz,
+    );
+    sc.j_mat[3 * nnz..6 * nnz].copy_from_slice(&sc.tmp[..3 * nnz]);
 
     if model.opt.viscosity > 0.0 {
         let diam = ((bx[0] + bx[1]) + bx[2]) / 3.0;
@@ -7584,16 +7893,23 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
                 add_jtbj_sparse(
                     model,
                     res,
-                    &j_mat[..6 * nnz],
+                    &sc.j_mat[..6 * nnz],
                     &b_rot,
                     1,
                     j,
                     &rownnz,
                     &rowadr,
-                    &colind[..6 * nnz],
+                    &sc.colind[..6 * nnz],
                 );
             } else {
-                add_jtbj(model, res, &j_mat[j * nv..(j + 1) * nv], &b_rot, 1);
+                add_jtbj(
+                    model,
+                    res,
+                    &sc.j_mat[j * nv..(j + 1) * nv],
+                    &b_rot,
+                    1,
+                    &mut sc.row,
+                );
             }
         }
 
@@ -7603,16 +7919,23 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
                 add_jtbj_sparse(
                     model,
                     res,
-                    &j_mat[..6 * nnz],
+                    &sc.j_mat[..6 * nnz],
                     &b_trn,
                     1,
                     3 + j,
                     &rownnz,
                     &rowadr,
-                    &colind[..6 * nnz],
+                    &sc.colind[..6 * nnz],
                 );
             } else {
-                add_jtbj(model, res, &j_mat[(3 + j) * nv..(4 + j) * nv], &b_trn, 1);
+                add_jtbj(
+                    model,
+                    res,
+                    &sc.j_mat[(3 + j) * nv..(4 + j) * nv],
+                    &b_trn,
+                    1,
+                    &mut sc.row,
+                );
             }
         }
     }
@@ -7637,26 +7960,42 @@ pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], b
                 add_jtbj_sparse(
                     model,
                     res,
-                    &j_mat[..6 * nnz],
+                    &sc.j_mat[..6 * nnz],
                     &b_arr,
                     1,
                     j,
                     &rownnz,
                     &rowadr,
-                    &colind[..6 * nnz],
+                    &sc.colind[..6 * nnz],
                 );
             } else {
-                add_jtbj(model, res, &j_mat[j * nv..(j + 1) * nv], &b_arr, 1);
+                add_jtbj(
+                    model,
+                    res,
+                    &sc.j_mat[j * nv..(j + 1) * nv],
+                    &b_arr,
+                    1,
+                    &mut sc.row,
+                );
             }
         }
     }
 }
 
+/// Accumulate body-level inertia-box fluid velocity derivatives of `bodyid` into `res` in `D`
+/// sparsity layout (`mjd_inertiaBoxFluid`).
+pub fn inertia_box_fluid(model: &MjModel, data: &mut MjData, res: &mut [Real], bodyid: usize) {
+    if mjsize_usize(model.nv) == 0 {
+        return;
+    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        inertia_box_fluid_with_scratch(model, data, res, bodyid, &mut sc.fluid);
+    });
+}
+
 // ------------------------- Passive & smooth velocity derivatives -------------------------
 
-/// Add `d(qfrc_passive) / d(qvel)` (fluid drag/lift/added-mass, joint `DoF` damping, and
-/// single-chain tendon damping) into `data.qDeriv` (`mjd_passive_vel`).
-pub fn passive_vel(model: &MjModel, data: &mut MjData) {
+fn passive_vel_with_scratch(model: &MjModel, data: &mut MjData, sc: &mut FluidScratch) {
     if model_disabled(model, DisableFlags::SPRING) && model_disabled(model, DisableFlags::DAMPER) {
         return;
     }
@@ -7689,9 +8028,9 @@ pub fn passive_vel(model: &MjModel, data: &mut MjData) {
                 false
             };
             if use_ellipsoid {
-                ellipsoid_fluid(model, data, &mut qderiv, i, false);
+                ellipsoid_fluid_with_scratch(model, data, &mut qderiv, i, false, sc);
             } else {
-                inertia_box_fluid(model, data, &mut qderiv, i);
+                inertia_box_fluid_with_scratch(model, data, &mut qderiv, i, sc);
             }
         }
         data.qDeriv = qderiv;
@@ -7769,6 +8108,17 @@ pub fn passive_vel(model: &MjModel, data: &mut MjData) {
     }
 }
 
+/// Add `d(qfrc_passive) / d(qvel)` (fluid drag/lift/added-mass, joint `DoF` damping, and
+/// single-chain tendon damping) into `data.qDeriv` (`mjd_passive_vel`).
+pub fn passive_vel(model: &MjModel, data: &mut MjData) {
+    if model_disabled(model, DisableFlags::SPRING) && model_disabled(model, DisableFlags::DAMPER) {
+        return;
+    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        passive_vel_with_scratch(model, data, &mut sc.fluid);
+    });
+}
+
 /// Evaluate analytical velocity derivative of smooth generalized forces into `data.qDeriv`:
 /// `d(qfrc_actuator + qfrc_passive - [qfrc_bias]) / d(qvel)` (`mjd_smooth_vel`).
 ///
@@ -7779,11 +8129,12 @@ pub fn smooth_vel(model: &MjModel, data: &mut MjData, flg_bias: bool) {
     data.qDeriv[..n_d].fill(0.0);
 
     actuator_vel(model, data);
-    passive_vel(model, data);
-
-    if flg_bias {
-        rne_vel(model, data);
-    }
+    with_slot::<DerivScratch, _>(data, SLOT_DERIV, |data, sc| {
+        passive_vel_with_scratch(model, data, &mut sc.fluid);
+        if flg_bias {
+            rne_vel(model, data, &mut sc.rne);
+        }
+    });
 }
 
 #[cfg(test)]

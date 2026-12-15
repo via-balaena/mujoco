@@ -20,6 +20,7 @@
     clippy::trivially_copy_pass_by_ref
 )]
 
+use core::cell::RefCell;
 use core::cmp::Ordering;
 use core::mem::{align_of, size_of};
 
@@ -35,9 +36,10 @@ use crate::math::{
     mul_mat_vec, mul_mat_vec3, mul_vec_mat_vec, norm, norm3, scl, scl_in_place, sqr_mat_td_impl,
     sub, sub_from, zero,
 };
+use crate::scratch::{SLOT_SOLVER, reuse_fill, reuse_slice, reuse_zero, with_slot};
 use crate::solve::{
-    chol_factor, chol_solve, chol_solve_sparse, chol_update, chol_update_sparse, qcqp, qcqp2,
-    qcqp3, solve_ld,
+    chol_factor, chol_solve, chol_solve_sparse, chol_solve_sparse_in_place, chol_update,
+    chol_update_sparse, qcqp, qcqp2, qcqp3, solve_ld,
 };
 use crate::sparse::{
     add_to_mat_sparse, add_to_sym_sparse, dot_sparse, dot_sparse_x3, mul_mat_vec_sparse,
@@ -558,8 +560,73 @@ fn min_degree(
 
 const MJ_MAX_SUPER: usize = 8;
 
+/// Reusable scratch buffers for sparse weighted matrix squaring (`sqr_mat_td_sparse_*`).
+#[derive(Default)]
+struct SqrMatScratch {
+    marker: Vec<i32>,
+    rowstart: Vec<usize>,
+    lower_nnz: Vec<i32>,
+    buffer: Vec<Real>,
+    upper_pos: Vec<usize>,
+}
+
+impl SqrMatScratch {
+    const fn new() -> Self {
+        Self {
+            marker: Vec::new(),
+            rowstart: Vec::new(),
+            lower_nnz: Vec::new(),
+            buffer: Vec::new(),
+            upper_pos: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SQR_MAT_SCRATCH: RefCell<SqrMatScratch> = const { RefCell::new(SqrMatScratch::new()) };
+}
+
 /// Column-based symbolic sparsity builder for lower-triangular `M^T * M` (`mju_sqrMatTDSparseSymbolic`).
 pub(crate) fn sqr_mat_td_sparse_symbolic(
+    res_rownnz: &mut [i32],
+    res_rowadr: &mut [i32],
+    res_colind: Option<&mut [i32]>,
+    res_diagind: Option<&mut [i32]>,
+    nr: usize,
+    nc: usize,
+    rownnz: &[i32],
+    rowadr: &[i32],
+    colind: &[i32],
+    rowsuper: Option<&[i32]>,
+    rownnz_t: &[i32],
+    rowadr_t: &[i32],
+    colind_t: &[i32],
+    rowsuper_t: Option<&[i32]>,
+    arena: &mut Arena,
+) -> usize {
+    SQR_MAT_SCRATCH.with_borrow_mut(|sqr| {
+        sqr_mat_td_sparse_symbolic_impl(
+            res_rownnz,
+            res_rowadr,
+            res_colind,
+            res_diagind,
+            nr,
+            nc,
+            rownnz,
+            rowadr,
+            colind,
+            rowsuper,
+            rownnz_t,
+            rowadr_t,
+            colind_t,
+            rowsuper_t,
+            arena,
+            sqr,
+        )
+    })
+}
+
+fn sqr_mat_td_sparse_symbolic_impl(
     res_rownnz: &mut [i32],
     res_rowadr: &mut [i32],
     mut res_colind: Option<&mut [i32]>,
@@ -575,6 +642,7 @@ pub(crate) fn sqr_mat_td_sparse_symbolic(
     colind_t: &[i32],
     rowsuper_t: Option<&[i32]>,
     arena: &mut Arena,
+    sqr: &mut SqrMatScratch,
 ) -> usize {
     if nc == 0 || nr == 0 {
         if nc > 0 {
@@ -595,8 +663,10 @@ pub(crate) fn sqr_mat_td_sparse_symbolic(
 
     let colsuper = rowsuper_t.filter(|cs| cs[..nc].iter().any(|&v| v != 0));
 
-    let mut marker = vec![0_i32; nc];
-    let mut rowstart = vec![0_usize; nr];
+    reuse_zero(&mut sqr.marker, nc);
+    reuse_zero(&mut sqr.rowstart, nr);
+    let marker = sqr.marker.as_mut_slice();
+    let rowstart = sqr.rowstart.as_mut_slice();
     res_rownnz[..nc].fill(0);
 
     let mut c = 0_usize;
@@ -763,7 +833,8 @@ pub(crate) fn sqr_mat_td_sparse_symbolic(
 
     if let (Some(out_colind), Some(diagind)) = (res_colind, res_diagind) {
         record_stack_alloc_arena::<i32>(arena, nc);
-        let lower_nnz = res_rownnz[..nc].to_vec();
+        reuse_slice(&mut sqr.lower_nnz, &res_rownnz[..nc]);
+        let lower_nnz = sqr.lower_nnz.as_slice();
         for r in 0..nc {
             diagind[r] = if lower_nnz[r] != 0 {
                 res_rowadr[r] + lower_nnz[r] - 1
@@ -1118,8 +1189,51 @@ fn sqr_mat_super8(
 }
 
 /// Supernode numeric phase for sparse weighted matrix squaring `M^T * diag(D) * M` (`mju_sqrMatTDSparseNumeric`).
-#[allow(clippy::float_cmp)]
 pub(crate) fn sqr_mat_td_sparse_numeric(
+    res: &mut [Real],
+    nc: usize,
+    res_rownnz: &[i32],
+    res_rowadr: &[i32],
+    res_colind: &[i32],
+    res_diagind: Option<&[i32]>,
+    mat: &[Real],
+    rownnz: &[i32],
+    rowadr: &[i32],
+    colind: &[i32],
+    mat_t: &[Real],
+    rownnz_t: &[i32],
+    rowadr_t: &[i32],
+    colind_t: &[i32],
+    rowsuper_t: Option<&[i32]>,
+    diag: Option<&[Real]>,
+    arena: &mut Arena,
+) {
+    SQR_MAT_SCRATCH.with_borrow_mut(|sqr| {
+        sqr_mat_td_sparse_numeric_impl(
+            res,
+            nc,
+            res_rownnz,
+            res_rowadr,
+            res_colind,
+            res_diagind,
+            mat,
+            rownnz,
+            rowadr,
+            colind,
+            mat_t,
+            rownnz_t,
+            rowadr_t,
+            colind_t,
+            rowsuper_t,
+            diag,
+            arena,
+            sqr,
+        );
+    });
+}
+
+#[allow(clippy::float_cmp)]
+fn sqr_mat_td_sparse_numeric_impl(
     res: &mut [Real],
     nc: usize,
     res_rownnz: &[i32],
@@ -1137,6 +1251,7 @@ pub(crate) fn sqr_mat_td_sparse_numeric(
     rowsuper_t: Option<&[i32]>,
     diag: Option<&[Real]>,
     arena: &mut Arena,
+    sqr: &mut SqrMatScratch,
 ) {
     if nc == 0 {
         return;
@@ -1145,7 +1260,8 @@ pub(crate) fn sqr_mat_td_sparse_numeric(
     let mark = arena.mark_stack();
     record_stack_alloc_arena::<Real>(arena, nc * MJ_MAX_SUPER);
 
-    let mut buffer = vec![0.0 as Real; nc * MJ_MAX_SUPER];
+    reuse_zero(&mut sqr.buffer, nc * MJ_MAX_SUPER);
+    let buffer = sqr.buffer.as_mut_slice();
     let mut buf_zeroed = 0_usize;
 
     let mut r = 0_usize;
@@ -1254,33 +1370,13 @@ pub(crate) fn sqr_mat_td_sparse_numeric(
             let col_t_r = &colind_t[adr_r..adr_r + nnz_t_r];
             if ns <= 4 {
                 sqr_mat_super4(
-                    &mut block,
-                    &mut buffer,
-                    mat,
-                    rowadr,
-                    colind,
-                    diag,
-                    &mat_t_s,
-                    col_t_r,
-                    nnz_t_r,
-                    r,
-                    ns,
-                    any_off,
+                    &mut block, buffer, mat, rowadr, colind, diag, &mat_t_s, col_t_r, nnz_t_r, r,
+                    ns, any_off,
                 );
             } else {
                 sqr_mat_super8(
-                    &mut block,
-                    &mut buffer,
-                    mat,
-                    rowadr,
-                    colind,
-                    diag,
-                    &mat_t_s,
-                    col_t_r,
-                    nnz_t_r,
-                    r,
-                    ns,
-                    any_off,
+                    &mut block, buffer, mat, rowadr, colind, diag, &mat_t_s, col_t_r, nnz_t_r, r,
+                    ns, any_off,
                 );
             }
 
@@ -1304,7 +1400,11 @@ pub(crate) fn sqr_mat_td_sparse_numeric(
 
     if let Some(diagind) = res_diagind {
         record_stack_alloc_arena::<i32>(arena, nc);
-        let mut upper_pos: Vec<usize> = (0..nc).map(|row| idx(diagind[row] + 1)).collect();
+        reuse_zero(&mut sqr.upper_pos, nc);
+        let upper_pos = sqr.upper_pos.as_mut_slice();
+        for row in 0..nc {
+            upper_pos[row] = idx(diagind[row] + 1);
+        }
         for row in 0..nc {
             let adr = idx(res_rowadr[row]);
             let lower_nnz = if diagind[row] >= to_i32(adr) {
@@ -1392,6 +1492,14 @@ fn extend_upper_chain(
     (r_start, u_end, end_r)
 }
 
+/// Reusable scratch buffers for symbolic reverse-Cholesky factorization.
+#[derive(Default)]
+struct CholSymbolicScratch {
+    parent: Vec<i32>,
+    flag: Vec<i32>,
+    cursor: Vec<i32>,
+}
+
 /// Symbolic reverse-Cholesky factorization (`mju_cholFactorSymbolic`).
 ///
 /// When `l_colind` is `None`, counts `L` and `LT` non-zeros, populates `*_rownnz` and `*_rowadr`,
@@ -1411,6 +1519,7 @@ fn chol_factor_symbolic(
     colind: &[i32],
     n: usize,
     data: &mut MjData,
+    chol: &mut CholSymbolicScratch,
 ) -> usize {
     if n == 0 {
         return 0;
@@ -1420,8 +1529,10 @@ fn chol_factor_symbolic(
     let mark = data.arena.mark_stack();
     record_stack_alloc::<i32>(data, nscratch);
 
-    let mut parent = vec![-1_i32; n];
-    let mut flag = vec![-1_i32; n];
+    reuse_fill(&mut chol.parent, n, -1);
+    reuse_fill(&mut chol.flag, n, -1);
+    let parent = chol.parent.as_mut_slice();
+    let flag = chol.flag.as_mut_slice();
 
     let Some(l_colind) = l_colind else {
         // Counting phase: reuse `l_rowadr` to record supernode chain heads, then overwrite with cumsum.
@@ -1494,7 +1605,8 @@ fn chol_factor_symbolic(
     let lt_colind = lt_colind.expect("LT_colind required in filling phase");
     let lt_map = lt_map.expect("LT_map required in filling phase");
     let l_super = l_super.expect("L_super required in filling phase");
-    let mut cursor = vec![0_i32; n];
+    reuse_zero(&mut chol.cursor, n);
+    let cursor = chol.cursor.as_mut_slice();
 
     let mut r_end_opt = Some(n - 1);
     while let Some(r_end) = r_end_opt {
@@ -3804,6 +3916,16 @@ fn pgs_nesterov_ell(
     }
 }
 
+/// Reusable scratch buffers for the dual Projected Gauss-Seidel (`PGS`) solver.
+#[derive(Default)]
+struct PgsScratch {
+    ar_diag: Vec<Real>,
+    blockstart: Vec<i32>,
+    ar_diagoff: Vec<i32>,
+    force_prev: Vec<Real>,
+    force_momentum: Vec<Real>,
+}
+
 fn sol_pgs_core(
     model: &MjModel,
     data: &mut MjData,
@@ -3813,6 +3935,7 @@ fn sol_pgs_core(
     nefc: usize,
     efclist_in: Option<&[i32]>,
     maxiter: i32,
+    pgs: &mut PgsScratch,
 ) {
     let sparse = is_sparse(model);
 
@@ -3825,8 +3948,9 @@ fn sol_pgs_core(
     record_stack_alloc::<Real>(data, 2 * nefc);
     record_stack_alloc::<i32>(data, nefc);
 
-    let mut ar_diag = vec![0.0 as Real; 2 * nefc];
-    let mut blockstart = vec![0_i32; nefc];
+    reuse_zero(&mut pgs.ar_diag, 2 * nefc);
+    reuse_zero(&mut pgs.blockstart, nefc);
+    let blockstart = pgs.blockstart.as_mut_slice();
 
     let mut nblocks = 0_usize;
     let mut has_elliptic = false;
@@ -3844,22 +3968,24 @@ fn sol_pgs_core(
         }
     }
 
-    let mut ar_diagoff = if sparse && has_elliptic {
+    if sparse && has_elliptic {
         record_stack_alloc::<i32>(data, nefc);
-        vec![0_i32; nefc]
+        reuse_zero(&mut pgs.ar_diagoff, nefc);
     } else {
-        Vec::new()
-    };
+        pgs.ar_diagoff.clear();
+    }
 
     record_stack_alloc::<Real>(data, nefc);
     record_stack_alloc::<Real>(data, nefc);
-    let mut force_prev = vec![0.0 as Real; nefc];
-    let mut force_momentum = vec![0.0 as Real; nefc];
+    reuse_zero(&mut pgs.force_prev, nefc);
+    reuse_zero(&mut pgs.force_momentum, nefc);
+    let force_prev = pgs.force_prev.as_mut_slice();
+    let force_momentum = pgs.force_momentum.as_mut_slice();
 
     let mut force = core::mem::take(&mut data.efc_force);
     let mut state = core::mem::take(&mut data.efc_state);
 
-    gather_real(&mut force_prev, &force, efclist, nefc);
+    gather_real(force_prev, &force, efclist, nefc);
 
     let island_stat = usize::try_from(island.max(0)).unwrap_or(0);
     let record_stats = island < to_i32(MJ_NISLAND);
@@ -3868,10 +3994,10 @@ fn sol_pgs_core(
     ar_diag_inv(
         model,
         data,
-        &mut ar_diag,
+        pgs.ar_diag.as_mut_slice(),
         true,
         if sparse && has_elliptic {
-            Some(&mut ar_diagoff)
+            Some(pgs.ar_diagoff.as_mut_slice())
         } else {
             None
         },
@@ -3879,6 +4005,8 @@ fn sol_pgs_core(
         efclist,
         false,
     );
+    let ar_diag = pgs.ar_diag.as_slice();
+    let ar_diagoff = pgs.ar_diagoff.as_slice();
 
     if record_stats {
         let _ = dual_state_impl(
@@ -3911,7 +4039,7 @@ fn sol_pgs_core(
 
         if beta > 0.0 {
             if has_elliptic {
-                pgs_nesterov_ell(&mut force, &mut force_prev, efclist, beta, nefc);
+                pgs_nesterov_ell(&mut force, force_prev, efclist, beta, nefc);
                 for c in ne..nenf {
                     let i = efclist.map_or(c, |el| idx(el[c]));
                     let fl = data.efc_frictionloss[i];
@@ -3930,20 +4058,13 @@ fn sol_pgs_core(
                     project_cone(&mut force[i..i + dim], mu_opt, dim, ctype);
                     c += dim;
                 }
-                gather_real(&mut force_momentum, &force, efclist, nefc);
+                gather_real(force_momentum, &force, efclist, nefc);
             } else {
-                pgs_nesterov_eq(
-                    &mut force,
-                    &mut force_prev,
-                    &mut force_momentum,
-                    efclist,
-                    beta,
-                    ne,
-                );
+                pgs_nesterov_eq(&mut force, force_prev, force_momentum, efclist, beta, ne);
                 pgs_nesterov_floss(
                     &mut force,
-                    &mut force_prev,
-                    &mut force_momentum,
+                    force_prev,
+                    force_momentum,
                     &data.efc_frictionloss,
                     efclist,
                     beta,
@@ -3952,8 +4073,8 @@ fn sol_pgs_core(
                 );
                 pgs_nesterov_ineq(
                     &mut force,
-                    &mut force_prev,
-                    &mut force_momentum,
+                    force_prev,
+                    force_momentum,
                     efclist,
                     beta,
                     nenf,
@@ -3961,60 +4082,29 @@ fn sol_pgs_core(
                 );
             }
         } else {
-            gather_real(&mut force_prev, &force, efclist, nefc);
+            gather_real(force_prev, &force, efclist, nefc);
             copy(&mut force_momentum[..nefc], &force_prev[..nefc]);
         }
 
-        shuffle_int(&mut blockstart, nblocks, &mut rng);
+        shuffle_int(blockstart, nblocks, &mut rng);
 
         let mut improvement = if !has_elliptic {
             if sparse {
                 pgs_sweep_scalar_sparse(
-                    data,
-                    &mut force,
-                    &ar_diag,
-                    &blockstart,
-                    efclist,
-                    ne,
-                    nf,
-                    nblocks,
+                    data, &mut force, ar_diag, blockstart, efclist, ne, nf, nblocks,
                 )
             } else {
                 pgs_sweep_scalar_dense(
-                    data,
-                    &mut force,
-                    &ar_diag,
-                    &blockstart,
-                    efclist,
-                    ne,
-                    nf,
-                    nblocks,
+                    data, &mut force, ar_diag, blockstart, efclist, ne, nf, nblocks,
                 )
             }
         } else if sparse {
             pgs_sweep_elliptic_sparse(
-                model,
-                data,
-                &mut force,
-                &ar_diag,
-                &ar_diagoff,
-                &blockstart,
-                efclist,
-                ne,
-                nf,
-                nblocks,
+                model, data, &mut force, ar_diag, ar_diagoff, blockstart, efclist, ne, nf, nblocks,
             )
         } else {
             pgs_sweep_elliptic_dense(
-                model,
-                data,
-                &mut force,
-                &ar_diag,
-                &blockstart,
-                efclist,
-                ne,
-                nf,
-                nblocks,
+                model, data, &mut force, ar_diag, blockstart, efclist, ne, nf, nblocks,
             )
         };
 
@@ -4111,7 +4201,9 @@ pub fn sol_pgs(model: &MjModel, data: &mut MjData, maxiter: i32) {
     let ne = usize::try_from(data.ne.max(0)).unwrap_or(0);
     let nf = usize::try_from(data.nf.max(0)).unwrap_or(0);
     let nefc = usize::try_from(data.nefc.max(0)).unwrap_or(0);
-    sol_pgs_core(model, data, -1, ne, nf, nefc, None, maxiter);
+    with_slot::<SolverScratch, _>(data, SLOT_SOLVER, |data, sc| {
+        sol_pgs_core(model, data, -1, ne, nf, nefc, None, maxiter, &mut sc.pgs);
+    });
 }
 
 /// Per-island dual Projected Gauss-Seidel constraint solver (`mj_solPGS_island`).
@@ -4124,21 +4216,25 @@ pub fn sol_pgs_island(model: &MjModel, data: &mut MjData, island: usize, maxiter
     let nefc = idx(data.island_nefc[island]);
     let iefcadr = idx(data.island_iefcadr[island]);
 
-    let efclist_vec: Option<Vec<i32>> = if data.nisland == 1 && island == 0 {
-        None
-    } else {
-        Some(data.map_iefc2efc[iefcadr..iefcadr + nefc].to_vec())
-    };
-    sol_pgs_core(
-        model,
-        data,
-        to_i32(island),
-        ne,
-        nf,
-        nefc,
-        efclist_vec.as_deref(),
-        maxiter,
-    );
+    with_slot::<SolverScratch, _>(data, SLOT_SOLVER, |data, sc| {
+        let efclist_in = if data.nisland == 1 && island == 0 {
+            None
+        } else {
+            reuse_slice(&mut sc.efclist, &data.map_iefc2efc[iefcadr..iefcadr + nefc]);
+            Some(sc.efclist.as_slice())
+        };
+        sol_pgs_core(
+            model,
+            data,
+            to_i32(island),
+            ne,
+            nf,
+            nefc,
+            efclist_in,
+            maxiter,
+            &mut sc.pgs,
+        );
+    });
     sync_single_island_dual_force(data, iefcadr, nefc);
 }
 
@@ -4153,15 +4249,26 @@ fn sol_noslip_core(
     nefc: usize,
     efclist: Option<&[i32]>,
     maxiter: i32,
+    ar_inv_buf: &mut Vec<Real>,
 ) {
     let mark = data.arena.mark_stack();
     record_stack_alloc::<Real>(data, nefc);
-    let mut ar_inv = vec![0.0 as Real; nefc];
+    reuse_zero(ar_inv_buf, nefc);
 
     let island_stat = usize::try_from(island.max(0)).unwrap_or(0);
     let scale = inertia_scale(model, data, island);
 
-    ar_diag_inv(model, data, &mut ar_inv, false, None, nefc, efclist, true);
+    ar_diag_inv(
+        model,
+        data,
+        ar_inv_buf.as_mut_slice(),
+        false,
+        None,
+        nefc,
+        efclist,
+        true,
+    );
+    let ar_inv = ar_inv_buf.as_slice();
 
     let mut force = core::mem::take(&mut data.efc_force);
     let mut state = core::mem::take(&mut data.efc_state);
@@ -4359,7 +4466,19 @@ pub fn sol_noslip(model: &MjModel, data: &mut MjData, maxiter: i32) {
     let ne = usize::try_from(data.ne.max(0)).unwrap_or(0);
     let nf = usize::try_from(data.nf.max(0)).unwrap_or(0);
     let nefc = usize::try_from(data.nefc.max(0)).unwrap_or(0);
-    sol_noslip_core(model, data, -1, ne, nf, nefc, None, maxiter);
+    with_slot::<SolverScratch, _>(data, SLOT_SOLVER, |data, sc| {
+        sol_noslip_core(
+            model,
+            data,
+            -1,
+            ne,
+            nf,
+            nefc,
+            None,
+            maxiter,
+            &mut sc.noslip_ar_inv,
+        );
+    });
 }
 
 /// Per-island dual `NoSlip` post-processing constraint solver (`mj_solNoSlip_island`).
@@ -4372,21 +4491,25 @@ pub fn sol_noslip_island(model: &MjModel, data: &mut MjData, island: usize, maxi
     let nefc = idx(data.island_nefc[island]);
     let iefcadr = idx(data.island_iefcadr[island]);
 
-    let efclist_vec: Option<Vec<i32>> = if data.nisland == 1 && island == 0 {
-        None
-    } else {
-        Some(data.map_iefc2efc[iefcadr..iefcadr + nefc].to_vec())
-    };
-    sol_noslip_core(
-        model,
-        data,
-        to_i32(island),
-        ne,
-        nf,
-        nefc,
-        efclist_vec.as_deref(),
-        maxiter,
-    );
+    with_slot::<SolverScratch, _>(data, SLOT_SOLVER, |data, sc| {
+        let efclist = if data.nisland == 1 && island == 0 {
+            None
+        } else {
+            reuse_slice(&mut sc.efclist, &data.map_iefc2efc[iefcadr..iefcadr + nefc]);
+            Some(sc.efclist.as_slice())
+        };
+        sol_noslip_core(
+            model,
+            data,
+            to_i32(island),
+            ne,
+            nf,
+            nefc,
+            efclist,
+            maxiter,
+            &mut sc.noslip_ar_inv,
+        );
+    });
     sync_single_island_dual_force(data, iefcadr, nefc);
 }
 
@@ -4710,6 +4833,315 @@ impl PrimalContext {
             snorm: 0.0,
         }
     }
+
+    /// Reset every scalar field to its initial default and clear every `Vec` while preserving
+    /// allocated capacities so no stale state leaks across solves or islands.
+    fn reset(&mut self) {
+        let Self {
+            is_sparse,
+            is_elliptic,
+            island,
+            nv,
+            ne,
+            nf,
+            nefc,
+            n_j,
+            idofadr,
+            iefcadr,
+            has_qacc_smooth,
+            copy_island,
+            use_qh_monolithic_island,
+            flg_metric,
+            efc_cone_start,
+            ncone_runs,
+            cone_runs,
+            isl_m_rownnz,
+            isl_m_rowadr,
+            isl_m_colind,
+            isl_m,
+            isl_qld,
+            isl_qldiag_inv,
+            isl_j,
+            isl_j_rownnz,
+            isl_j_rowadr,
+            isl_j_rowsuper,
+            isl_j_colind,
+            qfrc_eff,
+            jaref,
+            jv,
+            ma,
+            mv,
+            grad,
+            mgrad,
+            search,
+            quad,
+            oldstate,
+            jt,
+            jt_rownnz,
+            jt_rowadr,
+            jt_rowsuper,
+            jt_colind,
+            gradold,
+            mgradold,
+            has_cg_vecs,
+            d_vec,
+            cholupd,
+            cholscratch,
+            chol_pos_map,
+            ltj,
+            has_ltj,
+            h_rowadr,
+            h_rownnz,
+            ht_rownnz,
+            ht_rowadr,
+            l_rownnz,
+            l_rowadr,
+            lt_rownnz,
+            lt_rowadr,
+            n_h,
+            h_colind,
+            ht_colind,
+            h_mat,
+            has_h,
+            n_l,
+            l_colind,
+            lt_colind,
+            lt_map,
+            l_super,
+            l_mat,
+            lcone,
+            has_lcone,
+            has_perm,
+            perm,
+            hj_colind,
+            hj,
+            hjt_rownnz,
+            hjt_rowadr,
+            hjt_rowsuper,
+            hjt_colind,
+            hjt,
+            hm_rownnz,
+            hm_rowadr,
+            hm_colind,
+            hm,
+            ep_l,
+            has_ep_l,
+            nep,
+            n_s,
+            s_nr1,
+            s_n_r,
+            s_con_k,
+            s_rownnz,
+            s_rowadr,
+            s_colind,
+            s_val,
+            pathcost,
+            dense_cols,
+            l_flops,
+            cone_fold,
+            flg_lvalid,
+            flg_hdirty,
+            ndowndate,
+            hcone,
+            has_hcone,
+            cost,
+            quad_gauss,
+            scale,
+            nactive,
+            ncone,
+            nupdate,
+            ls_iter,
+            ls_result,
+            ls_slope,
+            snorm,
+        } = self;
+
+        *is_sparse = false;
+        *is_elliptic = false;
+        *island = -1;
+        *nv = 0;
+        *ne = 0;
+        *nf = 0;
+        *nefc = 0;
+        *n_j = 0;
+        *idofadr = 0;
+        *iefcadr = 0;
+        *has_qacc_smooth = false;
+        *copy_island = false;
+        *use_qh_monolithic_island = false;
+        *flg_metric = false;
+        *efc_cone_start = 0;
+        *ncone_runs = 0;
+        cone_runs.fill(ConeRun::default());
+
+        isl_m_rownnz.clear();
+        isl_m_rowadr.clear();
+        isl_m_colind.clear();
+        isl_m.clear();
+        isl_qld.clear();
+        isl_qldiag_inv.clear();
+        isl_j.clear();
+        isl_j_rownnz.clear();
+        isl_j_rowadr.clear();
+        isl_j_rowsuper.clear();
+        isl_j_colind.clear();
+
+        qfrc_eff.clear();
+
+        jaref.clear();
+        jv.clear();
+        ma.clear();
+        mv.clear();
+        grad.clear();
+        mgrad.clear();
+        search.clear();
+        quad.clear();
+        oldstate.clear();
+
+        jt.clear();
+        jt_rownnz.clear();
+        jt_rowadr.clear();
+        jt_rowsuper.clear();
+        jt_colind.clear();
+
+        gradold.clear();
+        mgradold.clear();
+        *has_cg_vecs = false;
+
+        d_vec.clear();
+        cholupd.clear();
+        cholscratch.clear();
+        chol_pos_map.clear();
+        ltj.clear();
+        *has_ltj = false;
+        h_rowadr.clear();
+        h_rownnz.clear();
+        ht_rownnz.clear();
+        ht_rowadr.clear();
+        l_rownnz.clear();
+        l_rowadr.clear();
+        lt_rownnz.clear();
+        lt_rowadr.clear();
+
+        *n_h = 0;
+        h_colind.clear();
+        ht_colind.clear();
+        h_mat.clear();
+        *has_h = false;
+        *n_l = 0;
+        l_colind.clear();
+        lt_colind.clear();
+        lt_map.clear();
+        l_super.clear();
+        l_mat.clear();
+        lcone.clear();
+        *has_lcone = false;
+
+        *has_perm = false;
+        perm.clear();
+        hj_colind.clear();
+        hj.clear();
+        hjt_rownnz.clear();
+        hjt_rowadr.clear();
+        hjt_rowsuper.clear();
+        hjt_colind.clear();
+        hjt.clear();
+        hm_rownnz.clear();
+        hm_rowadr.clear();
+        hm_colind.clear();
+        hm.clear();
+
+        ep_l.clear();
+        *has_ep_l = false;
+        *nep = 0;
+        *n_s = 0;
+        *s_nr1 = 0;
+        *s_n_r = 0;
+        *s_con_k = false;
+        s_rownnz.clear();
+        s_rowadr.clear();
+        s_colind.clear();
+        s_val.clear();
+
+        pathcost.clear();
+        dense_cols.clear();
+        *l_flops = 0;
+        *cone_fold = -1;
+        *flg_lvalid = false;
+        *flg_hdirty = false;
+        *ndowndate = 0;
+        hcone.clear();
+        *has_hcone = false;
+
+        *cost = 0.0;
+        *quad_gauss = [0.0; 3];
+        *scale = 0.0;
+        *nactive = 0;
+        *ncone = 0;
+        *nupdate = 0;
+        *ls_iter = 0;
+        *ls_result = 0;
+        *ls_slope = 0.0;
+        *snorm = 0.0;
+    }
+}
+
+impl Default for PrimalContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reusable temporary buffers used during primal setup and proximal friction outer loops.
+#[derive(Default)]
+struct PrimalTmpScratch {
+    perm_r: Vec<i32>,
+    prox_shift: Vec<Real>,
+    prox_new: Vec<Real>,
+    qacc_init: Vec<Real>,
+    efc_d: Vec<Real>,
+}
+
+/// Reusable scratch buffers for supernode minimum-degree `DoF` reordering (`primal_try_reorder`).
+#[derive(Default)]
+struct ReorderScratch {
+    perm: Vec<i32>,
+    bstart: Vec<i32>,
+    bsz: Vec<i32>,
+    bperm: Vec<i32>,
+    order: Vec<i32>,
+    row_blks: Vec<usize>,
+    deg_scratch: Vec<i32>,
+    dof2blk: Vec<i32>,
+    adj: Vec<u64>,
+    row_bits: Vec<u64>,
+    nz_bits: Vec<u64>,
+    invperm: Vec<usize>,
+    hj_pos: Vec<usize>,
+    col_adr: Vec<usize>,
+    col_pos: Vec<usize>,
+    row_cnt: Vec<usize>,
+    tmp_row: Vec<usize>,
+    tmp_val: Vec<Real>,
+}
+
+/// Reusable scratch buffers for sparse `Hessian` assembly, symbolic factorization, and reordering.
+#[derive(Default)]
+struct HessianScratch {
+    sqr: SqrMatScratch,
+    chol: CholSymbolicScratch,
+    reorder: ReorderScratch,
+}
+
+/// Top-level solver scratch stored in `MjData::scratch` slot `SLOT_SOLVER`.
+#[derive(Default)]
+struct SolverScratch {
+    primal: PrimalContext,
+    primal_tmp: PrimalTmpScratch,
+    hess: HessianScratch,
+    pgs: PgsScratch,
+    noslip_ar_inv: Vec<Real>,
+    efclist: Vec<i32>,
 }
 
 // ------------------------------ Primal Context Slice Accessors ------------------------------
@@ -5419,7 +5851,13 @@ fn primal_extract_island_j_and_transpose(data: &MjData, ctx: &mut PrimalContext)
     );
 }
 
-fn primal_allocate(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext, flg_newton: bool) {
+fn primal_allocate(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    flg_newton: bool,
+    tmp: &mut PrimalTmpScratch,
+) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
     let sparse = ctx.is_sparse;
@@ -5546,87 +5984,87 @@ fn primal_allocate(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext, 
     record_stack_alloc::<Real>(data, n_num);
     record_stack_alloc::<i32>(data, n_int);
 
-    // Allocate typed Rust buffers.
+    // Reuse typed Rust buffers without steady-state heap allocation.
     if copy_island {
-        ctx.isl_m_rownnz = vec![0_i32; nv];
-        ctx.isl_m_rowadr = vec![0_i32; nv];
-        ctx.isl_m_colind = vec![0_i32; n_c];
-        ctx.isl_m = vec![0.0; n_c];
-        ctx.isl_qld = vec![0.0; n_c];
-        ctx.isl_qldiag_inv = vec![0.0; nv];
-        ctx.isl_j = vec![0.0; n_j];
+        reuse_zero(&mut ctx.isl_m_rownnz, nv);
+        reuse_zero(&mut ctx.isl_m_rowadr, nv);
+        reuse_zero(&mut ctx.isl_m_colind, n_c);
+        reuse_zero(&mut ctx.isl_m, n_c);
+        reuse_zero(&mut ctx.isl_qld, n_c);
+        reuse_zero(&mut ctx.isl_qldiag_inv, nv);
+        reuse_zero(&mut ctx.isl_j, n_j);
         if sparse {
-            ctx.isl_j_rownnz = vec![0_i32; nefc];
-            ctx.isl_j_rowadr = vec![0_i32; nefc];
-            ctx.isl_j_rowsuper = vec![0_i32; nefc];
-            ctx.isl_j_colind = vec![0_i32; n_j];
+            reuse_zero(&mut ctx.isl_j_rownnz, nefc);
+            reuse_zero(&mut ctx.isl_j_rowadr, nefc);
+            reuse_zero(&mut ctx.isl_j_rowsuper, nefc);
+            reuse_zero(&mut ctx.isl_j_colind, n_j);
         }
     }
 
-    ctx.jaref = vec![0.0; nefc];
-    ctx.jv = vec![0.0; nefc];
-    ctx.ma = vec![0.0; nv];
-    ctx.mv = vec![0.0; nv];
-    ctx.grad = vec![0.0; nv];
-    ctx.mgrad = vec![0.0; nv];
-    ctx.search = vec![0.0; nv];
+    reuse_zero(&mut ctx.jaref, nefc);
+    reuse_zero(&mut ctx.jv, nefc);
+    reuse_zero(&mut ctx.ma, nv);
+    reuse_zero(&mut ctx.mv, nv);
+    reuse_zero(&mut ctx.grad, nv);
+    reuse_zero(&mut ctx.mgrad, nv);
+    reuse_zero(&mut ctx.search, nv);
     if elliptic {
-        ctx.quad = vec![0.0; QUAD_STRIDE * nefc + 8];
+        reuse_zero(&mut ctx.quad, QUAD_STRIDE * nefc + 8);
     }
     if sparse {
-        ctx.jt = vec![0.0; n_j];
-        ctx.jt_rownnz = vec![0_i32; nv];
-        ctx.jt_rowadr = vec![0_i32; nv];
-        ctx.jt_rowsuper = vec![0_i32; nv];
-        ctx.jt_colind = vec![0_i32; n_j];
+        reuse_zero(&mut ctx.jt, n_j);
+        reuse_zero(&mut ctx.jt_rownnz, nv);
+        reuse_zero(&mut ctx.jt_rowadr, nv);
+        reuse_zero(&mut ctx.jt_rowsuper, nv);
+        reuse_zero(&mut ctx.jt_colind, n_j);
     }
-    ctx.oldstate = vec![0_i32; nefc];
+    reuse_zero(&mut ctx.oldstate, nefc);
 
     if flg_newton {
-        ctx.d_vec = vec![0.0; nefc];
-        ctx.cholupd = vec![0.0; nv];
+        reuse_zero(&mut ctx.d_vec, nefc);
+        reuse_zero(&mut ctx.cholupd, nv);
         if elliptic {
-            ctx.ltj = vec![0.0; 5 * nv];
+            reuse_zero(&mut ctx.ltj, 5 * nv);
             ctx.has_ltj = true;
         }
         if sparse {
-            ctx.cholscratch = vec![0.0; nv];
-            ctx.chol_pos_map = vec![0_i32; nv];
-            ctx.h_rowadr = vec![0_i32; nv];
-            ctx.h_rownnz = vec![0_i32; nv];
-            ctx.ht_rownnz = vec![0_i32; nv];
-            ctx.ht_rowadr = vec![0_i32; nv];
-            ctx.l_rownnz = vec![0_i32; nv];
-            ctx.l_rowadr = vec![0_i32; nv];
-            ctx.lt_rownnz = vec![0_i32; nv];
-            ctx.lt_rowadr = vec![0_i32; nv];
+            reuse_zero(&mut ctx.cholscratch, nv);
+            reuse_zero(&mut ctx.chol_pos_map, nv);
+            reuse_zero(&mut ctx.h_rowadr, nv);
+            reuse_zero(&mut ctx.h_rownnz, nv);
+            reuse_zero(&mut ctx.ht_rownnz, nv);
+            reuse_zero(&mut ctx.ht_rowadr, nv);
+            reuse_zero(&mut ctx.l_rownnz, nv);
+            reuse_zero(&mut ctx.l_rowadr, nv);
+            reuse_zero(&mut ctx.lt_rownnz, nv);
+            reuse_zero(&mut ctx.lt_rowadr, nv);
         } else {
-            ctx.l_mat = vec![0.0; ctx.n_l];
+            reuse_zero(&mut ctx.l_mat, ctx.n_l);
             if elliptic {
-                ctx.h_mat = vec![0.0; ctx.n_h];
+                reuse_zero(&mut ctx.h_mat, ctx.n_h);
                 ctx.has_h = true;
-                ctx.lcone = vec![0.0; ctx.n_l];
+                reuse_zero(&mut ctx.lcone, ctx.n_l);
                 ctx.has_lcone = true;
-                ctx.dense_cols = vec![0_i32; nv];
+                reuse_zero(&mut ctx.dense_cols, nv);
             }
         }
     } else {
-        ctx.gradold = vec![0.0; nv];
-        ctx.mgradold = vec![0.0; nv];
+        reuse_zero(&mut ctx.gradold, nv);
+        reuse_zero(&mut ctx.mgradold, nv);
         ctx.has_cg_vecs = true;
     }
 
     if data.efm_active != 0 {
         if flg_newton {
-            ctx.s_rownnz = vec![0_i32; nv];
-            ctx.s_rowadr = vec![0_i32; nv];
-            ctx.s_colind = vec![0_i32; n_s_cap];
-            ctx.s_val = vec![0.0; n_s_cap];
+            reuse_zero(&mut ctx.s_rownnz, nv);
+            reuse_zero(&mut ctx.s_rowadr, nv);
+            reuse_zero(&mut ctx.s_colind, n_s_cap);
+            reuse_zero(&mut ctx.s_val, n_s_cap);
         }
-        ctx.qfrc_eff = vec![0.0; nv];
+        reuse_zero(&mut ctx.qfrc_eff, nv);
         ctx.nep = nep;
         if nep > 0 {
-            ctx.ep_l = vec![0.0; nep];
+            reuse_zero(&mut ctx.ep_l, nep);
             ctx.has_ep_l = true;
         } else {
             ctx.has_ep_l = false;
@@ -5638,9 +6076,10 @@ fn primal_allocate(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext, 
         primal_extract_island_m(model, data, ctx);
         if !sparse {
             let model_nv = mjsize_usize(model.nv);
-            let perm_r: Vec<i32> = (0..nefc)
-                .map(|r| to_i32(island_efc_to_global(data, ctx.iefcadr, r)))
-                .collect();
+            reuse_zero(&mut tmp.perm_r, nefc);
+            for r in 0..nefc {
+                tmp.perm_r[r] = to_i32(island_efc_to_global(data, ctx.iefcadr, r));
+            }
             let perm_c = &data.map_idof2dof[ctx.idofadr..ctx.idofadr + nv];
             extract_dense_subblock(
                 &mut ctx.isl_j,
@@ -5648,7 +6087,7 @@ fn primal_allocate(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext, 
                 model_nv,
                 nv,
                 nefc,
-                &perm_r,
+                &tmp.perm_r,
                 perm_c,
             );
         } else if nefc > 0 {
@@ -5879,11 +6318,9 @@ fn primal_update_mgrad(
                 for i in 0..nv {
                     ctx.cholscratch[idx(ctx.perm[i])] = ctx.grad[i];
                 }
-                let rhs = ctx.cholscratch[..nv].to_vec();
-                chol_solve_sparse(
+                chol_solve_sparse_in_place(
                     &mut ctx.cholscratch[..nv],
                     l_factor,
-                    &rhs,
                     nv,
                     &ctx.l_rownnz,
                     &ctx.l_rowadr,
@@ -7801,6 +8238,7 @@ fn primal_try_reorder(
     ctx: &mut PrimalContext,
     cg_bytes: usize,
     loop_bytes: usize,
+    reorder: &mut ReorderScratch,
 ) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
@@ -7827,7 +8265,7 @@ fn primal_try_reorder(
     }
 
     record_stack_alloc::<i32>(data, nv);
-    let mut perm = vec![0_i32; nv];
+    reuse_zero(&mut reorder.perm, nv);
     let mut n_h_blk_upper = 0_usize;
     let mut n_l_perm = 0_usize;
     let lflops_nat: usize;
@@ -7839,39 +8277,53 @@ fn primal_try_reorder(
     record_stack_alloc::<i32>(data, md_int_cnt);
     record_stack_alloc::<u64>(data, md_bit_cnt);
     {
-        let mut bstart = vec![0_i32; nb];
-        let mut bsz = vec![0_i32; nb];
-        let mut bperm = vec![0_i32; nb];
-        let mut order = vec![0_i32; nb];
-        let mut row_blks = vec![0_usize; nb];
-        let mut deg_scratch = vec![0_i32; 5 * nb + words];
-        let mut dof2blk = vec![0_i32; nv];
-        let mut adj = vec![0_u64; nb * words];
-        let mut row_bits = vec![0_u64; words];
-        let mut nz_bits = vec![0_u64; words];
+        reuse_zero(&mut reorder.bstart, nb);
+        reuse_zero(&mut reorder.bsz, nb);
+        reuse_zero(&mut reorder.bperm, nb);
+        reuse_zero(&mut reorder.order, nb);
+        reuse_zero(&mut reorder.row_blks, nb);
+        reuse_zero(&mut reorder.deg_scratch, 5 * nb + words);
+        reuse_zero(&mut reorder.dof2blk, nv);
+        reuse_zero(&mut reorder.adj, nb * words);
+        reuse_zero(&mut reorder.row_bits, words);
+        reuse_zero(&mut reorder.nz_bits, words);
 
         primal_dof_blocks(
             model,
             data,
             ctx,
-            Some((&mut bstart, &mut bsz, &mut dof2blk)),
+            Some((
+                reorder.bstart.as_mut_slice(),
+                reorder.bsz.as_mut_slice(),
+                reorder.dof2blk.as_mut_slice(),
+            )),
         );
 
+        let perm = reorder.perm.as_mut_slice();
+        let bstart = reorder.bstart.as_slice();
+        let bsz = reorder.bsz.as_slice();
+        let dof2blk = reorder.dof2blk.as_slice();
+        let row_blks = reorder.row_blks.as_mut_slice();
+        let deg_scratch = reorder.deg_scratch.as_mut_slice();
+        let adj = reorder.adj.as_mut_slice();
+        let row_bits = reorder.row_bits.as_mut_slice();
+        let nz_bits = reorder.nz_bits.as_mut_slice();
+
         add_lower_block_edges(
-            &mut adj,
+            adj,
             words,
             nv,
-            &dof2blk,
+            dof2blk,
             ctx_m_rowadr(model, ctx),
             ctx_m_rownnz(model, ctx),
             ctx_m_colind(model, ctx),
         );
         if ctx.n_s > 0 {
             add_lower_block_edges(
-                &mut adj,
+                adj,
                 words,
                 nv,
-                &dof2blk,
+                dof2blk,
                 &ctx.s_rowadr,
                 &ctx.s_rownnz,
                 &ctx.s_colind,
@@ -7943,8 +8395,8 @@ fn primal_try_reorder(
             lflops_nat = primal_block_elim_flops(
                 nb,
                 words,
-                &adj,
-                &bsz,
+                adj,
+                bsz,
                 None,
                 parent,
                 flag,
@@ -7957,16 +8409,25 @@ fn primal_try_reorder(
 
         if fill_blks != 0 && lflops_nat >= PRIMAL_MD_MINFLOP {
             if !has_dyn_edges
-                && primal_seed_model_perm(model, data, ctx, nb, &bstart, &bsz, &dof2blk, &mut bperm)
+                && primal_seed_model_perm(
+                    model,
+                    data,
+                    ctx,
+                    nb,
+                    bstart,
+                    bsz,
+                    dof2blk,
+                    reorder.bperm.as_mut_slice(),
+                )
             {
                 let (parent, rest) = deg_scratch.split_at_mut(nb);
                 let (flag, wsum) = rest.split_at_mut(nb);
                 lflops_perm = primal_block_elim_flops(
                     nb,
                     words,
-                    &adj,
-                    &bsz,
-                    Some((&bperm, &mut order)),
+                    adj,
+                    bsz,
+                    Some((reorder.bperm.as_slice(), reorder.order.as_mut_slice())),
                     parent,
                     flag,
                     &mut wsum[..nb],
@@ -7978,24 +8439,24 @@ fn primal_try_reorder(
             }
             if !md_ok {
                 md_ok = min_degree(
-                    &mut bperm,
-                    &mut adj,
+                    reorder.bperm.as_mut_slice(),
+                    adj,
                     nb,
-                    Some(&bsz),
+                    Some(bsz),
                     &mut n_l_perm,
                     &mut lflops_perm,
                     lflops_nat,
-                    &mut deg_scratch,
-                    &mut nz_bits,
+                    deg_scratch,
+                    nz_bits,
                 );
             }
             if md_ok {
                 for b in 0..nb {
-                    order[idx(bperm[b])] = to_i32(b);
+                    reorder.order[idx(reorder.bperm[b])] = to_i32(b);
                 }
                 let mut cursor = 0_i32;
                 for pos in 0..nb {
-                    let b = idx(order[pos]);
+                    let b = idx(reorder.order[pos]);
                     let s0 = idx(bstart[b]);
                     let sv = idx(bsz[b]);
                     for a in 0..sv {
@@ -8056,24 +8517,25 @@ fn primal_try_reorder(
     record_stack_alloc::<i32>(data, n_p_int);
     record_stack_alloc::<Real>(data, n_p_num);
     ctx.has_perm = true;
-    ctx.perm = perm;
-    ctx.hj_colind = vec![0_i32; n_j];
-    ctx.hj = vec![0.0; n_j];
-    ctx.hjt_rownnz = vec![0_i32; nv];
-    ctx.hjt_rowadr = vec![0_i32; nv];
-    ctx.hjt_rowsuper = vec![0_i32; nv];
-    ctx.hjt_colind = vec![0_i32; n_j];
-    ctx.hjt = vec![0.0; n_j];
-    ctx.hm_rownnz = vec![0_i32; nv];
-    ctx.hm_rowadr = vec![0_i32; nv];
-    ctx.hm_colind = vec![0_i32; n_m];
-    ctx.hm = vec![0.0; n_m];
+    reuse_slice(&mut ctx.perm, &reorder.perm[..nv]);
+    reuse_zero(&mut ctx.hj_colind, n_j);
+    reuse_zero(&mut ctx.hj, n_j);
+    reuse_zero(&mut ctx.hjt_rownnz, nv);
+    reuse_zero(&mut ctx.hjt_rowadr, nv);
+    reuse_zero(&mut ctx.hjt_rowsuper, nv);
+    reuse_zero(&mut ctx.hjt_colind, n_j);
+    reuse_zero(&mut ctx.hjt, n_j);
+    reuse_zero(&mut ctx.hm_rownnz, nv);
+    reuse_zero(&mut ctx.hm_rowadr, nv);
+    reuse_zero(&mut ctx.hm_colind, n_m);
+    reuse_zero(&mut ctx.hm, n_m);
 
     // Permute rows of `JT` into `HJT` and scatter into sorted `HJ` in a single pass.
     if nefc > 0 {
         let j_mark = data.arena.mark_stack();
         record_stack_alloc::<i32>(data, nv + nefc);
-        let mut invperm = vec![0_usize; nv];
+        reuse_zero(&mut reorder.invperm, nv);
+        let invperm = reorder.invperm.as_mut_slice();
         for r in 0..nv {
             invperm[idx(ctx.perm[r])] = r;
         }
@@ -8082,7 +8544,11 @@ fn primal_try_reorder(
         } else {
             &data.efc_J_rowadr[..nefc]
         };
-        let mut hj_pos: Vec<usize> = j_rowadr_src.iter().map(|&a| idx(a)).collect();
+        reuse_zero(&mut reorder.hj_pos, nefc);
+        let hj_pos = reorder.hj_pos.as_mut_slice();
+        for (dst, &a) in hj_pos.iter_mut().zip(j_rowadr_src) {
+            *dst = idx(a);
+        }
 
         let mut hjt_adr = 0_usize;
         for r in 0..nv {
@@ -8166,11 +8632,16 @@ fn primal_try_reorder(
         record_stack_alloc::<i32>(data, n_sp_int);
         record_stack_alloc::<Real>(data, ctx.n_s);
 
-        let mut col_adr = vec![0_usize; nv + 1];
-        let mut col_pos = vec![0_usize; nv];
-        let mut row_cnt = vec![0_usize; nv];
-        let mut tmp_row = vec![0_usize; ctx.n_s];
-        let mut tmp_val = vec![0.0 as Real; ctx.n_s];
+        reuse_zero(&mut reorder.col_adr, nv + 1);
+        reuse_zero(&mut reorder.col_pos, nv);
+        reuse_zero(&mut reorder.row_cnt, nv);
+        reuse_zero(&mut reorder.tmp_row, ctx.n_s);
+        reuse_zero(&mut reorder.tmp_val, ctx.n_s);
+        let col_adr = reorder.col_adr.as_mut_slice();
+        let col_pos = reorder.col_pos.as_mut_slice();
+        let row_cnt = reorder.row_cnt.as_mut_slice();
+        let tmp_row = reorder.tmp_row.as_mut_slice();
+        let tmp_val = reorder.tmp_val.as_mut_slice();
 
         for r in 0..nv {
             let pr = idx(ctx.perm[r]);
@@ -8230,7 +8701,12 @@ fn primal_try_reorder(
 
 /// Allocate and compute the primal `Hessian` (`H = Mtilde + J^T * D * J`) and symbolic
 /// reverse-Cholesky structure; returns `false` if `data.arena` is exhausted (`MakeHessian`).
-fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> bool {
+fn make_hessian(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    hess: &mut HessianScratch,
+) -> bool {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
     let arena_info = i32::try_from(data.narena.max(0)).unwrap_or(i32::MAX);
@@ -8285,7 +8761,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
             return false;
         }
 
-        primal_try_reorder(model, data, ctx, cg_bytes, loop_bytes);
+        primal_try_reorder(model, data, ctx, cg_bytes, loop_bytes, &mut hess.reorder);
 
         {
             let mut h_rownnz = core::mem::take(&mut ctx.h_rownnz);
@@ -8312,7 +8788,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
             } else {
                 &data.efc_J_rowsuper[..nefc]
             };
-            ctx.n_h = sqr_mat_td_sparse_symbolic(
+            ctx.n_h = sqr_mat_td_sparse_symbolic_impl(
                 &mut h_rownnz,
                 &mut h_rowadr,
                 None,
@@ -8328,6 +8804,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
                 &mut data.arena,
+                &mut hess.sqr,
             );
             ctx.h_rownnz = h_rownnz;
             ctx.h_rowadr = h_rowadr;
@@ -8349,10 +8826,10 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
 
         record_stack_alloc::<Real>(data, ctx.n_h);
         record_stack_alloc::<i32>(data, 2 * ctx.n_h);
-        ctx.h_mat = vec![0.0; ctx.n_h];
+        reuse_zero(&mut ctx.h_mat, ctx.n_h);
         ctx.has_h = true;
-        ctx.h_colind = vec![0_i32; ctx.n_h];
-        ctx.ht_colind = vec![0_i32; ctx.n_h];
+        reuse_zero(&mut ctx.h_colind, ctx.n_h);
+        reuse_zero(&mut ctx.ht_colind, ctx.n_h);
 
         let mut shift = 0_i32;
         for r in 0..nv.saturating_sub(1) {
@@ -8398,7 +8875,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 &data.efc_J
             };
 
-            let _ = sqr_mat_td_sparse_symbolic(
+            let _ = sqr_mat_td_sparse_symbolic_impl(
                 &mut h_rownnz,
                 &mut h_rowadr,
                 Some(&mut h_colind),
@@ -8414,9 +8891,10 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 ctx_hjt_colind(ctx),
                 Some(ctx_hjt_rowsuper(ctx)),
                 &mut data.arena,
+                &mut hess.sqr,
             );
 
-            sqr_mat_td_sparse_numeric(
+            sqr_mat_td_sparse_numeric_impl(
                 &mut h_mat,
                 nv,
                 &h_rownnz,
@@ -8434,6 +8912,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
                 Some(ctx_hjt_rowsuper(ctx)),
                 Some(&d_vec[..nefc]),
                 &mut data.arena,
+                &mut hess.sqr,
             );
 
             add_to_mat_sparse(
@@ -8498,6 +8977,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
             &ctx.ht_colind,
             nv,
             data,
+            &mut hess.chol,
         );
 
         let n_l_int = 3 * ctx.n_l + 2 * nv;
@@ -8517,14 +8997,14 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
 
         record_stack_alloc::<i32>(data, n_l_int);
         record_stack_alloc::<Real>(data, n_l_num);
-        ctx.l_colind = vec![0_i32; ctx.n_l];
-        ctx.lt_colind = vec![0_i32; ctx.n_l];
-        ctx.lt_map = vec![0_i32; ctx.n_l];
-        ctx.pathcost = vec![0_i32; nv];
-        ctx.l_super = vec![0_i32; nv];
-        ctx.l_mat = vec![0.0; ctx.n_l];
+        reuse_zero(&mut ctx.l_colind, ctx.n_l);
+        reuse_zero(&mut ctx.lt_colind, ctx.n_l);
+        reuse_zero(&mut ctx.lt_map, ctx.n_l);
+        reuse_zero(&mut ctx.pathcost, nv);
+        reuse_zero(&mut ctx.l_super, nv);
+        reuse_zero(&mut ctx.l_mat, ctx.n_l);
         if ctx.is_elliptic {
-            ctx.lcone = vec![0.0; ctx.n_l];
+            reuse_zero(&mut ctx.lcone, ctx.n_l);
             ctx.has_lcone = true;
         } else {
             ctx.has_lcone = false;
@@ -8544,6 +9024,7 @@ fn make_hessian(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) -> 
             &ctx.ht_colind,
             nv,
             data,
+            &mut hess.chol,
         );
 
         ctx.l_flops = 0;
@@ -9124,6 +9605,7 @@ fn factorize_hessian(
     data: &mut MjData,
     ctx: &mut PrimalContext,
     flg_recompute: bool,
+    sqr: &mut SqrMatScratch,
 ) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
@@ -9173,7 +9655,7 @@ fn factorize_hessian(
                 &data.efc_J
             };
 
-            sqr_mat_td_sparse_numeric(
+            sqr_mat_td_sparse_numeric_impl(
                 &mut h_mat,
                 nv,
                 &h_rownnz,
@@ -9191,6 +9673,7 @@ fn factorize_hessian(
                 Some(ctx_hjt_rowsuper(ctx)),
                 Some(&d_vec[..nefc]),
                 &mut data.arena,
+                sqr,
             );
 
             add_to_mat_sparse(
@@ -9284,14 +9767,19 @@ fn factorize_hessian(
     }
 
     if ctx.ncone != 0 {
-        hessian_cone(model, data, ctx);
+        hessian_cone(model, data, ctx, sqr);
     }
 
     ctx.nupdate = to_i32(nefc);
 }
 
 /// Elliptic case with many cones: rebuild `Lcone` via a single `Hcone` factorization (`HessianConeFolded`).
-fn hessian_cone_folded(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) {
+fn hessian_cone_folded(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    sqr: &mut SqrMatScratch,
+) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
     let cone_i32 = ConstraintState::Cone as i32;
@@ -9377,7 +9865,7 @@ fn hessian_cone_folded(model: &MjModel, data: &mut MjData, ctx: &mut PrimalConte
     };
 
     if rank < nv && ctx.flg_hdirty {
-        factorize_hessian(model, data, ctx, true);
+        factorize_hessian(model, data, ctx, true, sqr);
     }
 }
 
@@ -9506,7 +9994,7 @@ fn hessian_cone_fold(
                 ctx.cone_fold = 0;
             } else {
                 record_stack_alloc::<Real>(data, ctx.n_h);
-                ctx.hcone = vec![0.0; ctx.n_h];
+                reuse_zero(&mut ctx.hcone, ctx.n_h);
                 ctx.has_hcone = true;
             }
         }
@@ -9515,9 +10003,14 @@ fn hessian_cone_fold(
 }
 
 /// Elliptic case: compute factor `Lcone` including active `CONE` curvature (`HessianCone`).
-fn hessian_cone(model: &MjModel, data: &mut MjData, ctx: &mut PrimalContext) {
+fn hessian_cone(
+    model: &MjModel,
+    data: &mut MjData,
+    ctx: &mut PrimalContext,
+    sqr: &mut SqrMatScratch,
+) {
     if hessian_cone_fold(model, data, ctx, 0) {
-        hessian_cone_folded(model, data, ctx);
+        hessian_cone_folded(model, data, ctx, sqr);
         return;
     }
     hessian_cone_update(data, ctx);
@@ -9529,6 +10022,7 @@ fn hessian_incremental(
     data: &mut MjData,
     ctx: &mut PrimalContext,
     oldstate: &[i32],
+    sqr: &mut SqrMatScratch,
 ) {
     let nv = ctx.nv;
     let nefc = ctx.nefc;
@@ -9552,7 +10046,7 @@ fn hessian_incremental(
     }
 
     if ndowndate_step > 0 && ctx.ndowndate + ndowndate_step >= PRIMAL_MAX_DOWNDATE {
-        factorize_hessian(model, data, ctx, true);
+        factorize_hessian(model, data, ctx, true, sqr);
         return;
     }
 
@@ -9653,7 +10147,7 @@ fn hessian_incremental(
             if rank < nv {
                 ctx.cholupd = cholupd;
                 ctx.cholscratch = cholscratch;
-                factorize_hessian(model, data, ctx, true);
+                factorize_hessian(model, data, ctx, true, sqr);
                 return;
             }
         }
@@ -9670,13 +10164,13 @@ fn hessian_incremental(
         ctx.h_mat = h_mat;
         ctx.flg_lvalid = true;
         if rank < nv && ctx.flg_hdirty {
-            factorize_hessian(model, data, ctx, true);
+            factorize_hessian(model, data, ctx, true, sqr);
             return;
         }
     }
 
     if ctx.ncone != 0 {
-        hessian_cone(model, data, ctx);
+        hessian_cone(model, data, ctx, sqr);
     }
 }
 
@@ -9868,6 +10362,7 @@ fn primal_init_newton(
     model: &MjModel,
     data: &mut MjData,
     ctx: &mut PrimalContext,
+    hess: &mut HessianScratch,
     flg_newton: &mut bool,
     flg_hessian_ready: &mut bool,
     flg_done: &mut bool,
@@ -9877,8 +10372,8 @@ fn primal_init_newton(
     tol: Real,
 ) {
     let nv = ctx.nv;
-    if make_hessian(model, data, ctx) {
-        factorize_hessian(model, data, ctx, false);
+    if make_hessian(model, data, ctx, hess) {
+        factorize_hessian(model, data, ctx, false, &mut hess.sqr);
         *flg_hessian_ready = true;
         primal_update_mgrad(model, data, ctx, true);
         *flg_done = flg_gradient
@@ -9972,6 +10467,7 @@ fn primal_solve_pass(
     model: &MjModel,
     data: &mut MjData,
     ctx: &mut PrimalContext,
+    sqr: &mut SqrMatScratch,
     island: i32,
     maxiter: i32,
     flg_newton: bool,
@@ -9986,8 +10482,8 @@ fn primal_solve_pass(
     let mut inner_iter = 0_i32;
 
     if !flg_newton && !*flg_done && *total_iter < maxiter && !ctx.has_cg_vecs {
-        ctx.gradold = vec![0.0; nv];
-        ctx.mgradold = vec![0.0; nv];
+        reuse_zero(&mut ctx.gradold, nv);
+        reuse_zero(&mut ctx.mgradold, nv);
         ctx.has_cg_vecs = true;
     }
 
@@ -10006,7 +10502,7 @@ fn primal_solve_pass(
             if *used_pred {
                 *used_pred = false;
                 let oldstate = core::mem::take(&mut ctx.oldstate);
-                hessian_incremental(model, data, ctx, &oldstate);
+                hessian_incremental(model, data, ctx, &oldstate, sqr);
                 ctx.oldstate = oldstate;
                 primal_update_mgrad(model, data, ctx, true);
                 scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
@@ -10033,7 +10529,7 @@ fn primal_solve_pass(
         primal_update_constraint(data, ctx);
         if flg_newton {
             let oldstate = core::mem::take(&mut ctx.oldstate);
-            hessian_incremental(model, data, ctx, &oldstate);
+            hessian_incremental(model, data, ctx, &oldstate, sqr);
             ctx.oldstate = oldstate;
         }
         primal_update_gradient(model, data, ctx, flg_newton);
@@ -10103,7 +10599,6 @@ fn primal_solve_pass(
 }
 
 /// Core primal solver driver shared by monolithic and per-island `CG` and `Newton` (`mj_solPrimal`).
-#[allow(clippy::float_cmp)]
 fn sol_primal(
     model: &MjModel,
     data: &mut MjData,
@@ -10112,13 +10607,43 @@ fn sol_primal(
     flg_newton_in: bool,
     flg_skip_smooth: i32,
 ) {
+    with_slot::<SolverScratch, _>(data, SLOT_SOLVER, |data, sc| {
+        sol_primal_with_scratch(
+            model,
+            data,
+            sc,
+            island,
+            maxiter,
+            flg_newton_in,
+            flg_skip_smooth,
+        );
+    });
+}
+
+#[allow(clippy::float_cmp)]
+fn sol_primal_with_scratch(
+    model: &MjModel,
+    data: &mut MjData,
+    sc: &mut SolverScratch,
+    island: i32,
+    maxiter: i32,
+    flg_newton_in: bool,
+    flg_skip_smooth: i32,
+) {
+    let SolverScratch {
+        primal: ctx,
+        primal_tmp: tmp,
+        hess,
+        ..
+    } = sc;
+    ctx.reset();
+
     let mut flg_newton = flg_newton_in;
     let mut total_iter = 0_i32;
     let mut flg_hessian_ready = false;
     let mark = data.arena.mark_stack();
 
-    let mut ctx = PrimalContext::new();
-    primal_pointers(model, data, &mut ctx, island, flg_skip_smooth);
+    primal_pointers(model, data, ctx, island, flg_skip_smooth);
 
     // Unconstrained metric island fast path: `qacc = qacc_smooth`, `qfrc_constraint = 0`.
     if island >= 0 && ctx.nefc == 0 {
@@ -10140,39 +10665,40 @@ fn sol_primal(
     // Proximal friction outer loop (`mjENBL_PRIMALNOSLIP` with `noslip_iterations > 0`).
     let prox_maxiter = if model_enabled(model, EnableFlags::PRIMALNOSLIP)
         && model.opt.noslip_iterations > 0
-        && primal_has_friction(data, &ctx)
+        && primal_has_friction(data, ctx)
     {
         model.opt.noslip_iterations
     } else {
         0
     };
-    let mut prox_shift = Vec::new();
-    let mut prox_new = Vec::new();
     if prox_maxiter > 0 {
         record_stack_alloc::<Real>(data, 2 * ctx.nefc);
-        prox_shift = vec![0.0 as Real; ctx.nefc];
-        prox_new = vec![0.0 as Real; ctx.nefc];
+        reuse_zero(&mut tmp.prox_shift, ctx.nefc);
+        reuse_zero(&mut tmp.prox_new, ctx.nefc);
+    } else {
+        tmp.prox_shift.clear();
+        tmp.prox_new.clear();
     }
 
-    primal_allocate(model, data, &mut ctx, flg_newton);
+    primal_allocate(model, data, ctx, flg_newton, tmp);
 
     let nv = ctx.nv;
     let nefc = ctx.nefc;
 
     // Initial `Ma = Mtilde * qacc` and `Jaref = J * qacc - aref`.
     {
-        let qacc_init = ctx_qacc(data, &ctx).to_vec();
+        reuse_slice(&mut tmp.qacc_init, ctx_qacc(data, ctx));
         let mut ma_buf = core::mem::take(&mut ctx.ma);
-        primal_mul_mtilde(model, data, &ctx, &mut ma_buf[..nv], &qacc_init[..nv]);
+        primal_mul_mtilde(model, data, ctx, &mut ma_buf[..nv], &tmp.qacc_init[..nv]);
         ctx.ma = ma_buf;
         let mut jaref_buf = core::mem::take(&mut ctx.jaref);
-        primal_mul_j(data, &ctx, &mut jaref_buf[..nefc], &qacc_init[..nv]);
-        sub_from(&mut jaref_buf[..nefc], ctx_efc_aref(data, &ctx));
+        primal_mul_j(data, ctx, &mut jaref_buf[..nefc], &tmp.qacc_init[..nv]);
+        sub_from(&mut jaref_buf[..nefc], ctx_efc_aref(data, ctx));
         ctx.jaref = jaref_buf;
     }
 
-    primal_update_constraint(data, &mut ctx);
-    primal_update_grad(data, &mut ctx);
+    primal_update_constraint(data, ctx);
+    primal_update_grad(data, ctx);
 
     let scale = inertia_scale(model, data, island);
     ctx.scale = scale;
@@ -10181,7 +10707,10 @@ fn sol_primal(
     if ctx.has_ep_l {
         let mut ep_l = core::mem::take(&mut ctx.ep_l);
         let ok = if ctx.copy_island {
-            let efc_d = data.iefc_D[ctx.iefcadr..ctx.iefcadr + nefc].to_vec();
+            reuse_slice(
+                &mut tmp.efc_d,
+                &data.iefc_D[ctx.iefcadr..ctx.iefcadr + nefc],
+            );
             crate::metric::eff_prec_fold(
                 model,
                 data,
@@ -10189,7 +10718,7 @@ fn sol_primal(
                 ctx.nep,
                 island,
                 nefc,
-                &efc_d,
+                &tmp.efc_d,
                 ctx.is_sparse,
                 &ctx.isl_j,
                 &ctx.isl_j_rownnz,
@@ -10297,7 +10826,7 @@ fn sol_primal(
             }
             flg_mgrad_ready = false;
         } else {
-            primal_update_mgrad(model, data, &mut ctx, false);
+            primal_update_mgrad(model, data, ctx, false);
         }
 
         flg_gap = mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
@@ -10310,7 +10839,8 @@ fn sol_primal(
         primal_init_newton(
             model,
             data,
-            &mut ctx,
+            ctx,
+            hess,
             &mut flg_newton,
             &mut flg_hessian_ready,
             &mut flg_done,
@@ -10338,7 +10868,8 @@ fn sol_primal(
         let inner_iter = primal_solve_pass(
             model,
             data,
-            &mut ctx,
+            ctx,
+            &mut hess.sqr,
             island,
             maxiter,
             flg_newton,
@@ -10351,12 +10882,12 @@ fn sol_primal(
         if shift_pending {
             if inner_iter == 0 {
                 for i in 0..nefc {
-                    ctx.jaref[i] += prox_new[i] - prox_shift[i];
+                    ctx.jaref[i] += tmp.prox_new[i] - tmp.prox_shift[i];
                 }
-                primal_update_constraint(data, &mut ctx);
+                primal_update_constraint(data, ctx);
                 break;
             }
-            copy(&mut prox_shift[..nefc], &prox_new[..nefc]);
+            copy(&mut tmp.prox_shift[..nefc], &tmp.prox_new[..nefc]);
             shift_pending = false;
         }
 
@@ -10367,9 +10898,9 @@ fn sol_primal(
         let mut max_dshift: Real = 0.0;
         let prox_imp = primal_prox_shift(
             data,
-            &ctx,
-            &prox_shift[..nefc],
-            &mut prox_new[..nefc],
+            ctx,
+            &tmp.prox_shift[..nefc],
+            &mut tmp.prox_new[..nefc],
             &mut max_dshift,
         );
         let outer_converged = max_dshift == 0.0
@@ -10392,7 +10923,8 @@ fn sol_primal(
                         primal_init_newton(
                             model,
                             data,
-                            &mut ctx,
+                            ctx,
+                            hess,
                             &mut flg_newton,
                             &mut flg_hessian_ready,
                             &mut flg_done,
@@ -10419,25 +10951,25 @@ fn sol_primal(
             inner_tol = mju_max(model.opt.tolerance, mju_min(0.1 * prox_imp, 1e-3 as Real));
         }
 
-        let src_state = ctx_efc_state(data, &ctx);
+        let src_state = ctx_efc_state(data, ctx);
         ctx.oldstate[..nefc].copy_from_slice(src_state);
         let old_ncone = ctx.ncone;
         for i in 0..nefc {
-            let ds = prox_new[i] - prox_shift[i];
+            let ds = tmp.prox_new[i] - tmp.prox_shift[i];
             if ds != 0.0 {
                 ctx.jaref[i] -= ds;
             }
         }
         shift_pending = true;
 
-        primal_update_constraint(data, &mut ctx);
-        primal_update_grad(data, &mut ctx);
+        primal_update_constraint(data, ctx);
+        primal_update_grad(data, ctx);
         flg_gradient = scale * norm(&ctx.grad[..nv]) < inner_tol;
         used_pred = false;
 
         let pred_ok = if flg_newton && flg_hessian_ready && !flg_gradient {
             let oldstate = core::mem::take(&mut ctx.oldstate);
-            let ok = primal_prox_predict(model, data, &mut ctx, &oldstate, old_ncone);
+            let ok = primal_prox_predict(model, data, ctx, &oldstate, old_ncone);
             ctx.oldstate = oldstate;
             ok
         } else {
@@ -10450,9 +10982,9 @@ fn sol_primal(
         } else if flg_newton {
             if flg_hessian_ready {
                 let oldstate = core::mem::take(&mut ctx.oldstate);
-                hessian_incremental(model, data, &mut ctx, &oldstate);
+                hessian_incremental(model, data, ctx, &oldstate, &mut hess.sqr);
                 ctx.oldstate = oldstate;
-                primal_update_mgrad(model, data, &mut ctx, true);
+                primal_update_mgrad(model, data, ctx, true);
                 flg_done = flg_gradient
                     && mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0)
                         < inner_tol;
@@ -10460,7 +10992,8 @@ fn sol_primal(
                 primal_init_newton(
                     model,
                     data,
-                    &mut ctx,
+                    ctx,
+                    hess,
                     &mut flg_newton,
                     &mut flg_hessian_ready,
                     &mut flg_done,
@@ -10474,7 +11007,7 @@ fn sol_primal(
                 scl(&mut ctx.search[..nv], &ctx.mgrad[..nv], -1.0);
             }
         } else {
-            primal_update_mgrad(model, data, &mut ctx, false);
+            primal_update_mgrad(model, data, ctx, false);
             flg_gap =
                 mju_max(0.0, scale * dot(&ctx.grad[..nv], &ctx.mgrad[..nv]) / 2.0) < inner_tol;
             flg_done = flg_gap && (!ctx.flg_metric || flg_gradient);
@@ -10498,7 +11031,8 @@ fn sol_primal(
                     primal_init_newton(
                         model,
                         data,
-                        &mut ctx,
+                        ctx,
+                        hess,
                         &mut flg_newton,
                         &mut flg_hessian_ready,
                         &mut flg_done,

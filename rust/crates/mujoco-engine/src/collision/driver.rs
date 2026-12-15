@@ -33,6 +33,7 @@ use crate::math::{
     add_scl3, add_to_scl3, add_to3, dot3, mju_clip, mju_max, mju_min, mul_mat_t_vec3, mul_mat_vec3,
     norm, norm3, normalize3, scl_in_place, sub3,
 };
+use crate::scratch::{SLOT_COLLISION, reuse_cap, reuse_fill, reuse_zero, with_slot};
 use crate::sleep::sleep_state_or_awake;
 use crate::sort::mj_sort;
 use crate::spatial::{cross, try_make_frame};
@@ -979,14 +980,14 @@ const _: () = {
 };
 
 /// Safe Rust candidate-pair accumulator mirroring C's `mjcPairArena` byte accounting on `data.arena`.
-struct PairArena {
+struct PairArena<'a> {
     parena_start: usize,
-    pairs: Vec<MjcPair>,
+    pairs: &'a mut Vec<MjcPair>,
     npair_attempted: usize,
     ngroup: i32,
 }
 
-impl PairArena {
+impl PairArena<'_> {
     #[inline]
     fn len(&self) -> usize {
         self.pairs.len()
@@ -1040,7 +1041,7 @@ fn pair_compare(p1: &MjcPair, p2: &MjcPair) -> Ordering {
 }
 
 #[inline]
-fn push_pair_arena(data: &mut MjData, arena: &mut PairArena, pair: MjcPair) {
+fn push_pair_arena(data: &mut MjData, arena: &mut PairArena<'_>, pair: MjcPair) {
     if data
         .arena
         .alloc_arena(size_of::<MjcPair>(), align_of::<MjcPair>())
@@ -1052,7 +1053,7 @@ fn push_pair_arena(data: &mut MjData, arena: &mut PairArena, pair: MjcPair) {
 }
 
 #[inline]
-fn assign_group(arena: &mut PairArena, start: usize) {
+fn assign_group(arena: &mut PairArena<'_>, start: usize) {
     let end = arena.len();
     if end.saturating_sub(start) >= 2 {
         let grp = arena.ngroup;
@@ -1064,7 +1065,7 @@ fn assign_group(arena: &mut PairArena, start: usize) {
 }
 
 #[inline]
-fn can_alloc_pairs(data: &MjData, arena: &PairArena, n: usize, maxcon: usize) -> bool {
+fn can_alloc_pairs(data: &MjData, arena: &PairArena<'_>, n: usize, maxcon: usize) -> bool {
     if n == 0 {
         return true;
     }
@@ -1086,7 +1087,7 @@ fn can_alloc_pairs(data: &MjData, arena: &PairArena, n: usize, maxcon: usize) ->
 fn push_hfield_prisms<F: Fn(i32) -> MjcPair>(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     unexpanded_pair: MjcPair,
     make_prism_pair: F,
     ghfield: usize,
@@ -1136,7 +1137,7 @@ fn push_hfield_prisms<F: Fn(i32) -> MjcPair>(
 fn push_geom_geom(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     mut g1: usize,
     mut g2: usize,
     ipair: i32,
@@ -1212,7 +1213,7 @@ const fn geom_group(group: i32, g: i32, geomadr: i32) -> i32 {
 }
 
 #[inline]
-fn push_geom_flex(data: &mut MjData, arena: &mut PairArena, g: usize, f: usize, group: i32) {
+fn push_geom_flex(data: &mut MjData, arena: &mut PairArena<'_>, g: usize, f: usize, group: i32) {
     push_pair_arena(
         data,
         arena,
@@ -1230,7 +1231,7 @@ fn push_geom_flex(data: &mut MjData, arena: &mut PairArena, g: usize, f: usize, 
 fn push_geom_elem(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     g: usize,
     f: usize,
     e: usize,
@@ -1303,7 +1304,7 @@ fn push_geom_elem(
 #[inline]
 fn push_elem_elem(
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     f1: usize,
     e1: usize,
     f2: usize,
@@ -1330,7 +1331,7 @@ fn push_elem_elem(
 fn push_self_elem_elem(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     f: usize,
     e1: usize,
     e2: usize,
@@ -1418,7 +1419,13 @@ fn single_body_geom(model: &MjModel, b: usize) -> Option<usize> {
     None
 }
 
-fn sort_tree_pairs(data: &mut MjData, arena: &mut PairArena, start_pair: usize, n: usize) {
+fn sort_tree_pairs(
+    data: &mut MjData,
+    arena: &mut PairArena<'_>,
+    start_pair: usize,
+    n: usize,
+    buf: &mut Vec<MjcPair>,
+) {
     let pairs = &mut arena.pairs[start_pair..start_pair + n];
     if n <= 8 {
         for i in 1..n {
@@ -1435,8 +1442,8 @@ fn sort_tree_pairs(data: &mut MjData, arena: &mut PairArena, start_pair: usize, 
 
     let mark = data.arena.mark_stack();
     stack_alloc_typed::<MjcPair>(&mut data.arena, n);
-    let mut buf = vec![pairs[0]; n];
-    mj_sort(pairs, &mut buf, pair_compare);
+    reuse_fill(buf, n, pairs[0]);
+    mj_sort(pairs, buf, pair_compare);
     let _ = data.arena.free_stack(mark);
 }
 
@@ -1913,7 +1920,7 @@ fn read_bvh_aabb(
 fn collide_tree(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     bf1: usize,
     bf2: usize,
     merged: bool,
@@ -1921,6 +1928,8 @@ fn collide_tree(
     pairadr: usize,
     group: i32,
     shared_stack: Option<(&mut [CollisionTreeNode], usize)>,
+    local_stack_buf: &mut Vec<CollisionTreeNode>,
+    pair_sort_buf: &mut Vec<MjcPair>,
 ) {
     let nbody = mjsize_usize(model.nbody);
     let nbvhstatic = mjsize_usize(model.nbvhstatic);
@@ -1972,7 +1981,6 @@ fn collide_tree(
     let mut frame = ObbFrame::default();
     let mut frame_init = false;
 
-    let mut local_vec: Vec<CollisionTreeNode>;
     let (local_mark, stack, max_stack): (Option<_>, &mut [CollisionTreeNode], usize) =
         if let Some((stk, cap)) = shared_stack {
             (None, stk, cap)
@@ -1991,8 +1999,8 @@ fn collide_tree(
             let cap = cap1 + cap2;
             // Match C `sizeof(mjCollisionTree) == 8, _Alignof == 4`.
             stack_alloc_typed::<[i32; 2]>(&mut data.arena, cap);
-            local_vec = vec![CollisionTreeNode::default(); cap.max(1)];
-            (Some(mark), &mut local_vec, cap)
+            reuse_zero(local_stack_buf, cap.max(1));
+            (Some(mark), local_stack_buf.as_mut_slice(), cap)
         };
 
     let mut nstack = 1_usize;
@@ -2299,7 +2307,7 @@ fn collide_tree(
     let end_pair = arena.len();
     let n = end_pair - start_pair;
     if n > 1 {
-        sort_tree_pairs(data, arena, start_pair, n);
+        sort_tree_pairs(data, arena, start_pair, n, pair_sort_buf);
     }
 
     if let Some(mark) = local_mark {
@@ -2662,11 +2670,91 @@ const fn radix_key_to_float(key: u32) -> f32 {
     f32::from_bits(key ^ mask)
 }
 
+/// Reusable per-`MjData` scratch buffers for Sweep-and-Prune (`mj_SAP`).
+#[derive(Default)]
+struct SapScratch {
+    sortbuf: Vec<SapEndpoint>,
+    sort_tmp: Vec<SapEndpoint>,
+    keys: Vec<SapKey>,
+    key_buf: Vec<SapKey>,
+    act_xmax: Vec<f32>,
+    act_ymin: Vec<Real>,
+    act_ymax: Vec<Real>,
+    act_zmin: Vec<Real>,
+    act_zmax: Vec<Real>,
+    act_id: Vec<u32>,
+}
+
+/// Reusable per-`MjData` scratch buffers for broadphase and flex-SAP midphase.
+#[derive(Default)]
+struct BroadphaseScratch {
+    skip_sap: Vec<bool>,
+    bfid: Vec<usize>,
+    active: Vec<u8>,
+    aamm: Vec<Real>,
+    sappair: Vec<MjPacked32>,
+    packed_buf: Vec<MjPacked32>,
+    cnt_lo: Vec<usize>,
+    cnt_hi: Vec<usize>,
+    sap: SapScratch,
+}
+
+/// Reusable per-`MjData` scratch buffers for interpolated flex cell self-collision.
+#[derive(Default)]
+struct FlexCellScratch {
+    vert_lo: Vec<[i32; 3]>,
+    vert_hi: Vec<[i32; 3]>,
+    elem_cell: Vec<i32>,
+    elem_lo: Vec<[i32; 3]>,
+    elem_hi: Vec<[i32; 3]>,
+    cell_count: Vec<usize>,
+    cell_slot: Vec<i32>,
+    cell_offset: Vec<usize>,
+    cell_cursor: Vec<usize>,
+    cell_coord: Vec<[i32; 3]>,
+    cell_lo: Vec<[i32; 3]>,
+    cell_hi: Vec<[i32; 3]>,
+    cell_min: Vec<[Real; 3]>,
+    cell_max: Vec<[Real; 3]>,
+    cell_aabb: Vec<[Real; 6]>,
+    cell_elems: Vec<usize>,
+}
+
+/// Reusable per-`MjData` scratch buffers for narrowphase contact buffers and group pruning.
+#[derive(Default)]
+struct NarrowphaseScratch {
+    nconbuffer: Vec<usize>,
+    conbuffer: Vec<MjPreContact>,
+    flexbuffer: Vec<i32>,
+    selected: Vec<bool>,
+    min_dist: Vec<Real>,
+}
+
+/// Top-level per-`MjData` collision driver scratch stored in `SLOT_COLLISION`.
+#[derive(Default)]
+struct DriverScratch {
+    broadphasepair: Vec<MjPacked32>,
+    bp: BroadphaseScratch,
+    pairs: Vec<MjcPair>,
+    body_stack: Vec<CollisionTreeNode>,
+    local_tree_stack: Vec<CollisionTreeNode>,
+    pair_sort_buf: Vec<MjcPair>,
+    elid: Vec<usize>,
+    flex_cell: FlexCellScratch,
+    np: NarrowphaseScratch,
+}
+
 /// Stable 4-pass 8-bit LSD radix sort for SAP endpoints (`sapRadixSort`).
-fn sap_radix_sort(sortbuf: &mut [SapEndpoint], x_min: &[Real], n: usize) {
+fn sap_radix_sort(
+    sortbuf: &mut [SapEndpoint],
+    x_min: &[Real],
+    n: usize,
+    keys: &mut Vec<SapKey>,
+    buf: &mut Vec<SapKey>,
+) {
     let mut cnt = [[0_usize; MJ_RADIX_BUCKETS]; 4];
-    let mut keys = vec![SapKey::default(); n];
-    let mut buf = vec![SapKey::default(); n];
+    reuse_zero(keys, n);
+    reuse_zero(buf, n);
 
     for i in 0..n {
         let key = float_to_radix_key(real_to_f32(x_min[i]));
@@ -2709,7 +2797,11 @@ fn sap_radix_sort(sortbuf: &mut [SapEndpoint], x_min: &[Real], n: usize) {
         let c = &mut cnt[pass];
 
         if pass == final_pass {
-            let src = if src_is_keys { &keys } else { &buf };
+            let src = if src_is_keys {
+                keys.as_slice()
+            } else {
+                buf.as_slice()
+            };
             for item in src.iter().take(n) {
                 let bucket = ((item.key >> shift) & 0xFF) as usize;
                 let dst_idx = c[bucket];
@@ -2791,6 +2883,7 @@ fn mj_sap(
     ordered: bool,
     pair: &mut [MjPacked32],
     maxpair: usize,
+    sap_sc: &mut SapScratch,
 ) -> Option<usize> {
     if n >= 0x1_0000 || axis_x > 2 || maxpair < 1 {
         return None;
@@ -2804,24 +2897,30 @@ fn mj_sap(
     let x_max = &aamm[n * (axis_x + 3)..n * (axis_x + 4)];
 
     stack_alloc_typed::<SapEndpoint>(&mut data.arena, n);
-    let mut sortbuf = vec![SapEndpoint::default(); n];
+    reuse_zero(&mut sap_sc.sortbuf, n);
     {
         let inner_mark = data.arena.mark_stack();
         stack_alloc_typed::<SapEndpoint>(&mut data.arena, n);
         if n >= MJ_SAP_RADIX_MIN {
-            sap_radix_sort(&mut sortbuf, x_min, n);
+            sap_radix_sort(
+                &mut sap_sc.sortbuf,
+                x_min,
+                n,
+                &mut sap_sc.keys,
+                &mut sap_sc.key_buf,
+            );
         } else {
             for i in 0..n {
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    sortbuf[i] = SapEndpoint {
+                    sap_sc.sortbuf[i] = SapEndpoint {
                         value: real_to_f32(x_min[i]),
                         id: i as u32,
                     };
                 }
             }
-            let mut buf = vec![SapEndpoint::default(); n];
-            mj_sort(&mut sortbuf, &mut buf, sap_cmp);
+            reuse_zero(&mut sap_sc.sort_tmp, n);
+            mj_sort(&mut sap_sc.sortbuf, &mut sap_sc.sort_tmp, sap_cmp);
         }
         let _ = data.arena.free_stack(inner_mark);
     }
@@ -2843,12 +2942,19 @@ fn mj_sap(
     stack_alloc_typed::<Real>(&mut data.arena, n);
     stack_alloc_typed::<u32>(&mut data.arena, n);
 
-    let mut act_xmax = vec![0.0_f32; n];
-    let mut act_ymin = vec![0.0 as Real; n];
-    let mut act_ymax = vec![0.0 as Real; n];
-    let mut act_zmin = vec![0.0 as Real; n];
-    let mut act_zmax = vec![0.0 as Real; n];
-    let mut act_id = vec![0_u32; n];
+    reuse_zero(&mut sap_sc.act_xmax, n);
+    reuse_zero(&mut sap_sc.act_ymin, n);
+    reuse_zero(&mut sap_sc.act_ymax, n);
+    reuse_zero(&mut sap_sc.act_zmin, n);
+    reuse_zero(&mut sap_sc.act_zmax, n);
+    reuse_zero(&mut sap_sc.act_id, n);
+    let sortbuf = &sap_sc.sortbuf;
+    let act_xmax = sap_sc.act_xmax.as_mut_slice();
+    let act_ymin = sap_sc.act_ymin.as_mut_slice();
+    let act_ymax = sap_sc.act_ymax.as_mut_slice();
+    let act_zmin = sap_sc.act_zmin.as_mut_slice();
+    let act_zmax = sap_sc.act_zmax.as_mut_slice();
+    let act_id = sap_sc.act_id.as_mut_slice();
     let keep_order = ordered && active.is_none();
 
     let mut cnt = 0_usize;
@@ -2887,14 +2993,7 @@ fn mj_sap(
                 let k = j + (exp_mask.trailing_zeros() as usize);
                 cnt -= 1;
                 sap_swap_remove(
-                    &mut act_xmax,
-                    &mut act_ymin,
-                    &mut act_ymax,
-                    &mut act_zmin,
-                    &mut act_zmax,
-                    &mut act_id,
-                    k,
-                    cnt,
+                    act_xmax, act_ymin, act_ymax, act_zmin, act_zmax, act_id, k, cnt,
                 );
                 continue;
             }
@@ -2939,14 +3038,7 @@ fn mj_sap(
             if act_xmax[j] < x2_min {
                 cnt -= 1;
                 sap_swap_remove(
-                    &mut act_xmax,
-                    &mut act_ymin,
-                    &mut act_ymax,
-                    &mut act_zmin,
-                    &mut act_zmax,
-                    &mut act_id,
-                    j,
-                    cnt,
+                    act_xmax, act_ymin, act_ymax, act_zmin, act_zmax, act_id, j, cnt,
                 );
                 continue;
             }
@@ -3016,9 +3108,10 @@ fn run_sap(
     ordered: bool,
     pair: &mut [MjPacked32],
     maxpair: usize,
+    sap_sc: &mut SapScratch,
 ) -> usize {
     let mut npair =
-        mj_sap(data, aamm, active, n, axis, ordered, pair, maxpair).expect("SAP failed");
+        mj_sap(data, aamm, active, n, axis, ordered, pair, maxpair, sap_sc).expect("SAP failed");
     if npair > maxpair {
         warning(data, WarningType::ContactFull, to_i32(maxpair));
         npair = maxpair;
@@ -3203,6 +3296,8 @@ fn bf_radix_sort(
     buf: &mut [MjPacked32],
     n: usize,
     maxid: usize,
+    cnt_lo: &mut Vec<usize>,
+    cnt_hi: &mut Vec<usize>,
 ) -> bool {
     let bound = maxid.min(0x1_0000);
 
@@ -3216,14 +3311,14 @@ fn bf_radix_sort(
             stack_alloc_typed::<i32>(&mut data.arena, bound);
             stack_alloc_typed::<i32>(&mut data.arena, bound);
 
-            let mut cnt_lo = vec![0_usize; bound];
-            let mut cnt_hi = vec![0_usize; bound];
+            reuse_zero(cnt_lo, bound);
+            reuse_zero(cnt_hi, bound);
             for item in pair.iter().take(n) {
                 cnt_lo[item.lo as usize] += 1;
                 cnt_hi[item.hi as usize] += 1;
             }
-            exclusive_prefix_sum(&mut cnt_lo);
-            exclusive_prefix_sum(&mut cnt_hi);
+            exclusive_prefix_sum(cnt_lo);
+            exclusive_prefix_sum(cnt_hi);
 
             for item in pair.iter().take(n) {
                 let dst = cnt_lo[item.lo as usize];
@@ -3312,6 +3407,7 @@ fn broadphase(
     data: &mut MjData,
     bfpair: &mut [MjPacked32],
     maxpair: usize,
+    bp: &mut BroadphaseScratch,
 ) -> usize {
     let mut npair = 0_usize;
     let nbody = mjsize_usize(model.nbody);
@@ -3328,7 +3424,7 @@ fn broadphase(
 
     let stack_mark = data.arena.mark_stack();
     stack_alloc_typed::<u8>(&mut data.arena, nbody);
-    let mut skip_sap = vec![false; nbody];
+    reuse_fill(&mut bp.skip_sap, nbody, false);
 
     let nb1 = if sleep_filter {
         idx(data.nbody_awake.max(0))
@@ -3344,7 +3440,7 @@ fn broadphase(
         if !collidable(model, b1, nbody) || !always_colliding(model, b1) {
             continue;
         }
-        skip_sap[b1] = true;
+        bp.skip_sap[b1] = true;
 
         let filter_b2 = sleep_filter && model.body_weldid[b1] == 0;
         let nb2 = if filter_b2 {
@@ -3386,15 +3482,15 @@ fn broadphase(
 
     stack_alloc_typed::<i32>(&mut data.arena, nbodyflex);
     stack_alloc_typed::<u8>(&mut data.arena, nbodyflex);
-    let mut bfid = Vec::with_capacity(nbodyflex);
-    let mut active = Vec::with_capacity(nbodyflex);
+    reuse_cap(&mut bp.bfid, nbodyflex);
+    reuse_cap(&mut bp.active, nbodyflex);
     let mut nactive = 0_usize;
     let mut nawake = 0_usize;
     let mut has_mocap = false;
     let mut has_asleep = false;
 
     for i in 1..nbodyflex {
-        if !collidable(model, i, nbody) || (i < nbody && skip_sap[i]) {
+        if !collidable(model, i, nbody) || (i < nbody && bp.skip_sap[i]) {
             continue;
         }
         let is_awake = has_awake_dofs(model, data, i, nbody, sleep_filter);
@@ -3403,48 +3499,50 @@ fn broadphase(
             has_asleep = true;
         }
         let act = u8::from(is_awake || (sleep_filter && is_mocap));
-        bfid.push(i);
-        active.push(act);
+        bp.bfid.push(i);
+        bp.active.push(act);
         nactive += usize::from(act);
         nawake += usize::from(is_awake);
         has_mocap |= is_mocap;
     }
 
-    let ncollide = bfid.len();
+    let ncollide = bp.bfid.len();
     if ncollide > 1
         && (nawake > 0 || (has_mocap && has_asleep))
         && let Some((sap_frame, sap_axis)) = make_sap_frame(model, data, has_filter)
     {
         stack_alloc_typed::<Real>(&mut data.arena, 6 * ncollide);
-        let mut aamm = vec![0.0 as Real; 6 * ncollide];
+        reuse_zero(&mut bp.aamm, 6 * ncollide);
         for i in 0..ncollide {
-            let (xmin, ymin, zmin, xmax, ymax, zmax) = make_aamm(model, data, bfid[i], &sap_frame);
-            aamm[i] = xmin;
-            aamm[ncollide + i] = ymin;
-            aamm[2 * ncollide + i] = zmin;
-            aamm[3 * ncollide + i] = xmax;
-            aamm[4 * ncollide + i] = ymax;
-            aamm[5 * ncollide + i] = zmax;
+            let (xmin, ymin, zmin, xmax, ymax, zmax) =
+                make_aamm(model, data, bp.bfid[i], &sap_frame);
+            bp.aamm[i] = xmin;
+            bp.aamm[ncollide + i] = ymin;
+            bp.aamm[2 * ncollide + i] = zmin;
+            bp.aamm[3 * ncollide + i] = xmax;
+            bp.aamm[4 * ncollide + i] = ymax;
+            bp.aamm[5 * ncollide + i] = zmax;
         }
 
         let maxsappair = ncollide.saturating_mul(ncollide.saturating_sub(1)) / 2;
         stack_alloc_typed::<MjPacked32>(&mut data.arena, maxsappair);
-        let mut sappair = vec![MjPacked32::default(); maxsappair];
-        let sap_active = (nactive < ncollide).then_some(active.as_slice());
+        reuse_zero(&mut bp.sappair, maxsappair);
+        let sap_active = (nactive < ncollide).then_some(bp.active.as_slice());
         let nsappair = run_sap(
             data,
-            &aamm,
+            &bp.aamm,
             sap_active,
             ncollide,
             sap_axis,
             false,
-            &mut sappair,
+            &mut bp.sappair,
             maxsappair,
+            &mut bp.sap,
         );
 
-        for item in sappair.iter().take(nsappair) {
-            let bf1 = bfid[item.hi as usize];
-            let bf2 = bfid[item.lo as usize];
+        for item in bp.sappair.iter().take(nsappair) {
+            let bf1 = bp.bfid[item.hi as usize];
+            let bf2 = bp.bfid[item.lo as usize];
 
             if bf1 < nbody && bf2 < nbody {
                 if filter_body_pair(model, data, bf1, bf2, dsbl_filterparent, sleep_filter) {
@@ -3462,11 +3560,21 @@ fn broadphase(
 
     if npair > 1 {
         stack_alloc_typed::<MjPacked32>(&mut data.arena, npair);
-        let mut buf = vec![MjPacked32::default(); npair];
+        reuse_zero(&mut bp.packed_buf, npair);
         let use_radix =
             npair >= MJ_BF_RADIX_MIN || (npair >= MJ_BF_COUNT_MIN && npair >= (nbodyflex >> 1));
-        if !use_radix || !bf_radix_sort(data, &mut bfpair[..npair], &mut buf, npair, nbodyflex) {
-            mj_sort(&mut bfpair[..npair], &mut buf, packed32_cmp);
+        if !use_radix
+            || !bf_radix_sort(
+                data,
+                &mut bfpair[..npair],
+                &mut bp.packed_buf,
+                npair,
+                nbodyflex,
+                &mut bp.cnt_lo,
+                &mut bp.cnt_hi,
+            )
+        {
+            mj_sort(&mut bfpair[..npair], &mut bp.packed_buf, packed32_cmp);
         }
     }
 
@@ -3480,15 +3588,17 @@ fn broadphase(
 fn collide_flex_sap_pairs(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     f: usize,
     group: i32,
+    elid: &mut Vec<usize>,
+    bp: &mut BroadphaseScratch,
 ) {
     let stack_mark = data.arena.mark_stack();
     let flex_elemnum = idx(model.flex_elemnum[f]);
     stack_alloc_typed::<i32>(&mut data.arena, flex_elemnum);
 
-    let mut elid = Vec::with_capacity(flex_elemnum);
+    reuse_cap(elid, flex_elemnum);
     for e in 0..flex_elemnum {
         if is_elem_active(model, f, e) {
             elid.push(e);
@@ -3501,7 +3611,7 @@ fn collide_flex_sap_pairs(
     }
 
     stack_alloc_typed::<Real>(&mut data.arena, 6 * nactive);
-    let mut aamm = vec![0.0 as Real; 6 * nactive];
+    reuse_zero(&mut bp.aamm, 6 * nactive);
     let elemadr = idx(model.flex_elemadr[f]);
     for i in 0..nactive {
         let base = 6 * (elemadr + elid[i]);
@@ -3515,12 +3625,12 @@ fn collide_flex_sap_pairs(
             data.flexelem_aabb[base + 4],
             data.flexelem_aabb[base + 5],
         );
-        aamm[i] = c0 - r0;
-        aamm[nactive + i] = c1 - r1;
-        aamm[2 * nactive + i] = c2 - r2;
-        aamm[3 * nactive + i] = c0 + r0;
-        aamm[4 * nactive + i] = c1 + r1;
-        aamm[5 * nactive + i] = c2 + r2;
+        bp.aamm[i] = c0 - r0;
+        bp.aamm[nactive + i] = c1 - r1;
+        bp.aamm[2 * nactive + i] = c2 - r2;
+        bp.aamm[3 * nactive + i] = c0 + r0;
+        bp.aamm[4 * nactive + i] = c1 + r1;
+        bp.aamm[5 * nactive + i] = c2 + r2;
     }
 
     let bvh_dyn_base = 6 * (idx(model.flex_bvhadr[f]) - mjsize_usize(model.nbvhstatic));
@@ -3541,19 +3651,20 @@ fn collide_flex_sap_pairs(
     // cannot overflow 32-bit signed arithmetic.
     let maxsappair = (nactive.saturating_mul(nactive.saturating_sub(1)) / 2).min(1_000_000);
     stack_alloc_typed::<MjPacked32>(&mut data.arena, maxsappair);
-    let mut sappair = vec![MjPacked32::default(); maxsappair];
+    reuse_zero(&mut bp.sappair, maxsappair);
     let nsappair = run_sap(
         data,
-        &aamm,
+        &bp.aamm,
         None,
         nactive,
         axis,
         true,
-        &mut sappair,
+        &mut bp.sappair,
         maxsappair,
+        &mut bp.sap,
     );
 
-    for item in sappair.iter().take(nsappair) {
+    for item in bp.sappair.iter().take(nsappair) {
         let e1 = elid[item.hi as usize];
         let e2 = elid[item.lo as usize];
         push_self_elem_elem(model, data, arena, f, e1, e2, group);
@@ -3567,9 +3678,11 @@ fn collide_flex_sap_pairs(
 fn collide_flex_cell_pairs(
     model: &MjModel,
     data: &mut MjData,
-    arena: &mut PairArena,
+    arena: &mut PairArena<'_>,
     f: usize,
     group: i32,
+    fc: &mut FlexCellScratch,
+    pair_sort_buf: &mut Vec<MjcPair>,
 ) {
     let nx = idx(model.flex_cellnum[3 * f]);
     let ny = idx(model.flex_cellnum[3 * f + 1]);
@@ -3587,12 +3700,12 @@ fn collide_flex_cell_pairs(
 
     stack_alloc_typed::<i32>(&mut data.arena, 3 * nvert);
     stack_alloc_typed::<i32>(&mut data.arena, 3 * nvert);
-    let mut vert_lo = vec![[0_i32; 3]; nvert];
-    let mut vert_hi = vec![[0_i32; 3]; nvert];
+    reuse_zero(&mut fc.vert_lo, nvert);
+    reuse_zero(&mut fc.vert_hi, nvert);
     for v in 0..nvert {
         let (lo, hi) = flex::vert_cell_range(model, f, v);
-        vert_lo[v] = lo;
-        vert_hi[v] = hi;
+        fc.vert_lo[v] = lo;
+        fc.vert_hi[v] = hi;
     }
 
     stack_alloc_typed::<i32>(&mut data.arena, nelem);
@@ -3600,10 +3713,10 @@ fn collide_flex_cell_pairs(
     stack_alloc_typed::<i32>(&mut data.arena, 3 * nelem);
     stack_alloc_typed::<i32>(&mut data.arena, ncell);
 
-    let mut elem_cell = vec![-1_i32; nelem];
-    let mut elem_lo = vec![[0_i32; 3]; nelem];
-    let mut elem_hi = vec![[0_i32; 3]; nelem];
-    let mut cell_count = vec![0_usize; ncell];
+    reuse_fill(&mut fc.elem_cell, nelem, -1_i32);
+    reuse_zero(&mut fc.elem_lo, nelem);
+    reuse_zero(&mut fc.elem_hi, nelem);
+    reuse_zero(&mut fc.cell_count, ncell);
 
     let edata_start = idx(model.flex_elemdataadr[f]);
     let mut nactive = 0_usize;
@@ -3614,20 +3727,20 @@ fn collide_flex_cell_pairs(
         let ebase = edata_start + e * (dim + 1);
         let edata = &model.flex_elem[ebase..=ebase + dim];
         let v0 = idx(edata[0]);
-        let mut elo = vert_lo[v0];
-        let mut ehi = vert_hi[v0];
+        let mut elo = fc.vert_lo[v0];
+        let mut ehi = fc.vert_hi[v0];
         let c = (idx(elo[0]) * ny + idx(elo[1])) * nz + idx(elo[2]);
         for &ev in &edata[1..] {
             let v = idx(ev);
             for k in 0..3 {
-                elo[k] = elo[k].min(vert_lo[v][k]);
-                ehi[k] = ehi[k].max(vert_hi[v][k]);
+                elo[k] = elo[k].min(fc.vert_lo[v][k]);
+                ehi[k] = ehi[k].max(fc.vert_hi[v][k]);
             }
         }
-        elem_cell[e] = to_i32(c);
-        elem_lo[e] = elo;
-        elem_hi[e] = ehi;
-        cell_count[c] += 1;
+        fc.elem_cell[e] = to_i32(c);
+        fc.elem_lo[e] = elo;
+        fc.elem_hi[e] = ehi;
+        fc.cell_count[c] += 1;
         nactive += 1;
     }
 
@@ -3636,7 +3749,7 @@ fn collide_flex_cell_pairs(
         return;
     }
 
-    let nnonempty = cell_count.iter().filter(|&&cnt| cnt > 0).count();
+    let nnonempty = fc.cell_count.iter().filter(|&&cnt| cnt > 0).count();
     stack_alloc_typed::<i32>(&mut data.arena, ncell);
     stack_alloc_typed::<i32>(&mut data.arena, nnonempty + 1);
     stack_alloc_typed::<i32>(&mut data.arena, nnonempty);
@@ -3647,89 +3760,89 @@ fn collide_flex_cell_pairs(
     stack_alloc_typed::<Real>(&mut data.arena, 3 * nnonempty);
     stack_alloc_typed::<Real>(&mut data.arena, 6 * nnonempty);
 
-    let mut cell_slot = vec![-1_i32; ncell];
-    let mut cell_offset = vec![0_usize; nnonempty + 1];
-    let mut cell_cursor = vec![0_usize; nnonempty];
-    let mut cell_coord = vec![[0_i32; 3]; nnonempty];
-    let mut cell_lo = vec![[0_i32; 3]; nnonempty];
-    let mut cell_hi = vec![[0_i32; 3]; nnonempty];
-    let mut cell_min = vec![[MJ_MAXVAL; 3]; nnonempty];
-    let mut cell_max = vec![[-MJ_MAXVAL; 3]; nnonempty];
-    let mut cell_aabb = vec![[0.0 as Real; 6]; nnonempty];
+    reuse_fill(&mut fc.cell_slot, ncell, -1_i32);
+    reuse_zero(&mut fc.cell_offset, nnonempty + 1);
+    reuse_zero(&mut fc.cell_cursor, nnonempty);
+    reuse_zero(&mut fc.cell_coord, nnonempty);
+    reuse_zero(&mut fc.cell_lo, nnonempty);
+    reuse_zero(&mut fc.cell_hi, nnonempty);
+    reuse_fill(&mut fc.cell_min, nnonempty, [MJ_MAXVAL; 3]);
+    reuse_fill(&mut fc.cell_max, nnonempty, [-MJ_MAXVAL; 3]);
+    reuse_zero(&mut fc.cell_aabb, nnonempty);
 
     let mut offset = 0_usize;
     let mut slot = 0_usize;
     for c in 0..ncell {
-        if cell_count[c] > 0 {
-            cell_slot[c] = to_i32(slot);
-            cell_offset[slot] = offset;
-            cell_cursor[slot] = offset;
-            offset += cell_count[c];
+        if fc.cell_count[c] > 0 {
+            fc.cell_slot[c] = to_i32(slot);
+            fc.cell_offset[slot] = offset;
+            fc.cell_cursor[slot] = offset;
+            offset += fc.cell_count[c];
 
             let cx = to_i32(c / (ny * nz));
             let cy = to_i32((c / nz) % ny);
             let cz = to_i32(c % nz);
             let coord = [cx, cy, cz];
-            cell_coord[slot] = coord;
-            cell_lo[slot] = coord;
-            cell_hi[slot] = coord;
+            fc.cell_coord[slot] = coord;
+            fc.cell_lo[slot] = coord;
+            fc.cell_hi[slot] = coord;
             slot += 1;
         }
     }
-    cell_offset[nnonempty] = offset;
+    fc.cell_offset[nnonempty] = offset;
 
     stack_alloc_typed::<i32>(&mut data.arena, nactive);
-    let mut cell_elems = vec![0_usize; nactive];
+    reuse_zero(&mut fc.cell_elems, nactive);
     let elemadr = idx(model.flex_elemadr[f]);
     for e in 0..nelem {
-        let c = elem_cell[e];
+        let c = fc.elem_cell[e];
         if c < 0 {
             continue;
         }
         let s = idx(c);
-        let slot_idx = idx(cell_slot[s]);
-        let dst = cell_cursor[slot_idx];
-        cell_cursor[slot_idx] += 1;
-        cell_elems[dst] = e;
+        let slot_idx = idx(fc.cell_slot[s]);
+        let dst = fc.cell_cursor[slot_idx];
+        fc.cell_cursor[slot_idx] += 1;
+        fc.cell_elems[dst] = e;
         let ebase = 6 * (elemadr + e);
         for k in 0..3 {
-            cell_lo[slot_idx][k] = cell_lo[slot_idx][k].min(elem_lo[e][k]);
-            cell_hi[slot_idx][k] = cell_hi[slot_idx][k].max(elem_hi[e][k]);
+            fc.cell_lo[slot_idx][k] = fc.cell_lo[slot_idx][k].min(fc.elem_lo[e][k]);
+            fc.cell_hi[slot_idx][k] = fc.cell_hi[slot_idx][k].max(fc.elem_hi[e][k]);
             let center = data.flexelem_aabb[ebase + k];
             let radius = data.flexelem_aabb[ebase + 3 + k];
-            cell_min[slot_idx][k] = mju_min(cell_min[slot_idx][k], center - radius);
-            cell_max[slot_idx][k] = mju_max(cell_max[slot_idx][k], center + radius);
+            fc.cell_min[slot_idx][k] = mju_min(fc.cell_min[slot_idx][k], center - radius);
+            fc.cell_max[slot_idx][k] = mju_max(fc.cell_max[slot_idx][k], center + radius);
         }
     }
 
     for s in 0..nnonempty {
         for k in 0..3 {
-            cell_aabb[s][k] = (cell_max[s][k] + cell_min[s][k]) / 2.0;
-            cell_aabb[s][3 + k] = (cell_max[s][k] - cell_min[s][k]) / 2.0;
+            fc.cell_aabb[s][k] = (fc.cell_max[s][k] + fc.cell_min[s][k]) / 2.0;
+            fc.cell_aabb[s][3 + k] = (fc.cell_max[s][k] - fc.cell_min[s][k]) / 2.0;
         }
     }
 
     for s1 in 0..nnonempty {
-        let coord1 = cell_coord[s1];
-        let lo1 = cell_lo[s1];
-        let hi1 = cell_hi[s1];
-        let aabb1 = cell_aabb[s1];
-        let (start1, end1) = (cell_offset[s1], cell_offset[s1 + 1]);
+        let coord1 = fc.cell_coord[s1];
+        let lo1 = fc.cell_lo[s1];
+        let hi1 = fc.cell_hi[s1];
+        let aabb1 = fc.cell_aabb[s1];
+        let (start1, end1) = (fc.cell_offset[s1], fc.cell_offset[s1 + 1]);
 
         for s2 in (s1 + 1)..nnonempty {
-            let coord2 = cell_coord[s2];
+            let coord2 = fc.cell_coord[s2];
             if flex::cell_range_shared(&coord1, &coord1, &coord2, &coord2) {
                 continue;
             }
-            if filter_box(&aabb1, &cell_aabb[s2], 0.0) {
+            if filter_box(&aabb1, &fc.cell_aabb[s2], 0.0) {
                 continue;
             }
 
-            let disjoint = !flex::cell_range_shared(&lo1, &hi1, &cell_lo[s2], &cell_hi[s2]);
-            let (start2, end2) = (cell_offset[s2], cell_offset[s2 + 1]);
-            for &e1 in &cell_elems[start1..end1] {
+            let disjoint = !flex::cell_range_shared(&lo1, &hi1, &fc.cell_lo[s2], &fc.cell_hi[s2]);
+            let (start2, end2) = (fc.cell_offset[s2], fc.cell_offset[s2 + 1]);
+            for &e1 in &fc.cell_elems[start1..end1] {
                 let eaabb1 = slice6(&data.flexelem_aabb, 6 * (elemadr + e1));
-                for &e2 in &cell_elems[start2..end2] {
+                for &e2 in &fc.cell_elems[start2..end2] {
                     let eaabb2 = slice6(&data.flexelem_aabb, 6 * (elemadr + e2));
                     if !filter_box(&eaabb1, &eaabb2, 0.0) {
                         let emin = e1.min(e2);
@@ -3745,10 +3858,10 @@ fn collide_flex_cell_pairs(
                                 for &ev2 in ed2 {
                                     let v2 = idx(ev2);
                                     if flex::cell_range_shared(
-                                        &vert_lo[v1],
-                                        &vert_hi[v1],
-                                        &vert_lo[v2],
-                                        &vert_hi[v2],
+                                        &fc.vert_lo[v1],
+                                        &fc.vert_hi[v1],
+                                        &fc.vert_lo[v2],
+                                        &fc.vert_hi[v2],
                                     ) {
                                         shared = true;
                                         break 'outer;
@@ -3769,7 +3882,7 @@ fn collide_flex_cell_pairs(
     let end_pair = arena.len();
     let n = end_pair - start_pair;
     if n > 1 {
-        sort_tree_pairs(data, arena, start_pair, n);
+        sort_tree_pairs(data, arena, start_pair, n, pair_sort_buf);
     }
 
     let _ = data.arena.free_stack(stack_mark);
@@ -4135,6 +4248,8 @@ fn filter_pre_contacts(
     mut flexbuffer: Option<&mut [i32]>,
     start: usize,
     group: i32,
+    selected: &mut Vec<bool>,
+    min_dist: &mut Vec<Real>,
 ) {
     let npair = pairbuffer.len();
     let mut end = start;
@@ -4153,8 +4268,8 @@ fn filter_pre_contacts(
     stack_alloc_typed::<u8>(&mut data.arena, count);
     stack_alloc_typed::<Real>(&mut data.arena, count);
 
-    let mut selected = vec![false; count];
-    let mut min_dist = vec![MJ_MAXVAL; count];
+    reuse_fill(selected, count, false);
+    reuse_fill(min_dist, count, MJ_MAXVAL);
 
     let mut best: Option<(usize, usize, usize)> = None;
     let mut bestdist = -MJ_MAXVAL;
@@ -4230,14 +4345,20 @@ fn filter_pre_contacts(
 
 /// Evaluate narrowphase collisions for all candidate pairs, prune shared filter groups, and emit
 /// contacts in deterministic prefix order (`mj_narrowphase`).
-fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>, parena: usize) {
+fn narrowphase(
+    model: &MjModel,
+    data: &mut MjData,
+    pairbuffer: &mut [MjcPair],
+    parena: usize,
+    np: &mut NarrowphaseScratch,
+) {
     let npair = pairbuffer.len();
     let stack_mark = data.arena.mark_stack();
 
     stack_alloc_typed::<MjcPair>(&mut data.arena, npair);
     let mut maxcon = 0_usize;
     let mut has_flex = false;
-    for pair in &mut pairbuffer {
+    for pair in pairbuffer.iter_mut() {
         pair.conpos = to_i32(maxcon);
         maxcon += pair_max_contact(model, pair);
         if matches!(pair.kind, PairKind::GeomFlex { .. }) {
@@ -4255,13 +4376,13 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
         stack_alloc_typed::<i32>(&mut data.arena, maxcon);
     }
 
-    let mut nconbuffer = vec![0_usize; npair];
-    let mut conbuffer = vec![MjPreContact::default(); maxcon];
-    let mut flexbuffer = if has_flex {
-        vec![-1_i32; maxcon]
+    reuse_zero(&mut np.nconbuffer, npair);
+    reuse_zero(&mut np.conbuffer, maxcon);
+    if has_flex {
+        reuse_fill(&mut np.flexbuffer, maxcon, -1_i32);
     } else {
-        Vec::new()
-    };
+        np.flexbuffer.clear();
+    }
 
     let speculative = speculative_enabled(model);
     for i in 0..npair {
@@ -4287,7 +4408,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                 let type2 = model.geom_type[g2u];
                 let margin = get_margin(model, g1u, g2u, ipair);
                 let gap = get_gap(model, g1u, g2u, ipair);
-                let con_slice = &mut conbuffer[conpos..next_conpos];
+                let con_slice = &mut np.conbuffer[conpos..next_conpos];
 
                 let mut nc = if sub_g1 >= 0 || sub_g2 >= 0 {
                     convex::sub_convex(
@@ -4307,7 +4428,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                 };
 
                 if speculative && sub_g1 < 0 && sub_g2 < 0 {
-                    let active = conbuffer[conpos..conpos + nc]
+                    let active = np.conbuffer[conpos..conpos + nc]
                         .iter()
                         .any(|c| c.dist < margin);
                     let min_size = pair_min_size(model, g1u, g2u);
@@ -4329,7 +4450,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                                 nccd <= expected_max,
                                 "collision function returned {nccd} contacts, expected at most {expected_max} from pairMaxContact"
                             );
-                            conbuffer[conpos..conpos + nccd].copy_from_slice(&ccd_con[..nccd]);
+                            np.conbuffer[conpos..conpos + nccd].copy_from_slice(&ccd_con[..nccd]);
                             nc = nccd;
                             if let PairKind::GeomGeom { ref mut spec, .. } = pairbuffer[i].kind {
                                 *spec = 1;
@@ -4343,8 +4464,8 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                 let (gu, fu) = (idx(g), idx(f));
                 let margin = assign_margin(model, model.geom_margin[gu] + model.flex_margin[fu]);
                 let gap = model.geom_gap[gu] + model.flex_gap[fu];
-                let con_slice = &mut conbuffer[conpos..next_conpos];
-                let flex_slice = &mut flexbuffer[conpos..next_conpos];
+                let con_slice = &mut np.conbuffer[conpos..next_conpos];
+                let flex_slice = &mut np.flexbuffer[conpos..next_conpos];
                 if model.geom_type[gu] == (GeomType::Plane as i32) {
                     flex::plane_flex(model, data, con_slice, flex_slice, gu, fu, margin + gap)
                 } else if model.geom_type[gu] == (GeomType::Sdf as i32) {
@@ -4360,7 +4481,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                 flex::sub_geom_elem(
                     model,
                     data,
-                    &mut conbuffer[conpos..next_conpos],
+                    &mut np.conbuffer[conpos..next_conpos],
                     gu,
                     sub_g,
                     fu,
@@ -4380,7 +4501,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
                 flex::elem_elem(
                     model,
                     data,
-                    &mut conbuffer[conpos..next_conpos],
+                    &mut np.conbuffer[conpos..next_conpos],
                     f1u,
                     e1u,
                     f2u,
@@ -4394,7 +4515,7 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
             ncon_pair <= expected_max,
             "collision function returned {ncon_pair} contacts, expected at most {expected_max} from pairMaxContact"
         );
-        nconbuffer[i] = ncon_pair;
+        np.nconbuffer[i] = ncon_pair;
     }
 
     let mut lastgroup = -1_i32;
@@ -4406,36 +4527,38 @@ fn narrowphase(model: &MjModel, data: &mut MjData, mut pairbuffer: Vec<MjcPair>,
             lastgroup = grp;
             filter_pre_contacts(
                 data,
-                &mut pairbuffer,
-                &mut nconbuffer,
-                &mut conbuffer,
-                has_flex.then_some(flexbuffer.as_mut_slice()),
+                pairbuffer,
+                &mut np.nconbuffer,
+                &mut np.conbuffer,
+                has_flex.then_some(np.flexbuffer.as_mut_slice()),
                 i,
                 grp,
+                &mut np.selected,
+                &mut np.min_dist,
             );
         }
-        total_demand = total_demand.saturating_add(to_i32(nconbuffer[i]));
+        total_demand = total_demand.saturating_add(to_i32(np.nconbuffer[i]));
     }
 
     for i in 0..npair {
-        let ncon = nconbuffer[i];
+        let ncon = np.nconbuffer[i];
         if ncon == 0 {
             continue;
         }
         let conpos = idx(pairbuffer[i].conpos);
         let (vert_slice, elem_slice) = match pairbuffer[i].kind {
             PairKind::GeomFlex { g, .. } if model.geom_type[idx(g)] == (GeomType::Plane as i32) => {
-                (Some(&flexbuffer[conpos..conpos + ncon]), None)
+                (Some(&np.flexbuffer[conpos..conpos + ncon]), None)
             }
             PairKind::GeomFlex { g, .. } if model.geom_type[idx(g)] == (GeomType::Sdf as i32) => {
-                (None, Some(&flexbuffer[conpos..conpos + ncon]))
+                (None, Some(&np.flexbuffer[conpos..conpos + ncon]))
             }
             _ => (None, None),
         };
         if !add_pair_contacts(
             model,
             data,
-            &conbuffer[conpos..conpos + ncon],
+            &np.conbuffer[conpos..conpos + ncon],
             ncon,
             &pairbuffer[i],
             elem_slice,
@@ -4482,43 +4605,247 @@ pub fn collision(model: &MjModel, data: &mut MjData) {
         data.bvh_active[..nbvh].fill(false);
     }
 
-    let stack_mark = data.arena.mark_stack();
-    let nmaxpairs = nbodyflex.saturating_mul(nbodyflex.saturating_sub(1)) / 2;
-    stack_alloc_typed::<MjPacked32>(&mut data.arena, nmaxpairs);
-    let mut broadphasepair = vec![MjPacked32::default(); nmaxpairs];
-    let nbfpair = broadphase(model, data, &mut broadphasepair, nmaxpairs);
-    let mut last_signature = u32::MAX;
+    with_slot::<DriverScratch, _>(data, SLOT_COLLISION, |data, sc| {
+        let stack_mark = data.arena.mark_stack();
+        let nmaxpairs = nbodyflex.saturating_mul(nbodyflex.saturating_sub(1)) / 2;
+        stack_alloc_typed::<MjPacked32>(&mut data.arena, nmaxpairs);
+        reuse_zero(&mut sc.broadphasepair, nmaxpairs);
+        let nbfpair = broadphase(model, data, &mut sc.broadphasepair, nmaxpairs, &mut sc.bp);
+        let mut last_signature = u32::MAX;
 
-    let mut pairadr = 0_usize;
-    let mut exadr = 0_usize;
-    let parena_start = data
-        .arena
-        .align_arena(align_of::<MjcPair>())
-        .unwrap_or_else(|_| data.arena.parena());
-    let mut arena = PairArena {
-        parena_start,
-        pairs: Vec::new(),
-        npair_attempted: 0,
-        ngroup: 0,
-    };
+        let mut pairadr = 0_usize;
+        let mut exadr = 0_usize;
+        let parena_start = data
+            .arena
+            .align_arena(align_of::<MjcPair>())
+            .unwrap_or_else(|_| data.arena.parena());
+        sc.pairs.clear();
+        let mut arena = PairArena {
+            parena_start,
+            pairs: &mut sc.pairs,
+            npair_attempted: 0,
+            ngroup: 0,
+        };
 
-    let mut body_stack: Option<Vec<CollisionTreeNode>> = None;
-    let mut body_max_stack = 0_usize;
+        let mut body_stack_init = false;
+        let mut body_max_stack = 0_usize;
 
-    for item in broadphasepair.iter().take(nbfpair) {
-        let bf1 = item.hi as usize;
-        let bf2 = item.lo as usize;
-        let signature = (u32::from(item.hi) << 16).wrapping_add(u32::from(item.lo));
-        if signature == last_signature {
-            continue;
+        for item in sc.broadphasepair.iter().take(nbfpair) {
+            let bf1 = item.hi as usize;
+            let bf2 = item.lo as usize;
+            let signature = (u32::from(item.hi) << 16).wrapping_add(u32::from(item.lo));
+            if signature == last_signature {
+                continue;
+            }
+            last_signature = signature;
+
+            let mut merged = false;
+            let startadr = pairadr;
+            #[allow(clippy::cast_sign_loss)]
+            while pairadr < npair && (model.pair_signature[pairadr] as u32) <= signature {
+                merged = (model.pair_signature[pairadr] as u32) == signature;
+                let g1 = idx(model.pair_geom1[pairadr]);
+                let g2 = idx(model.pair_geom2[pairadr]);
+                let ipair = to_i32(pairadr);
+                if filter_collision_pair(model, data, g1, g2, ipair, false, 0, 0) {
+                    push_geom_geom(model, data, &mut arena, g1, g2, ipair);
+                }
+                pairadr += 1;
+            }
+
+            if bf1 >= nbody
+                && bf2 >= nbody
+                && continuous::ipc_owns_flex_flex(model, bf1 - nbody, bf2 - nbody)
+            {
+                continue;
+            }
+
+            if nexclude > 0 {
+                #[allow(clippy::cast_sign_loss)]
+                while exadr < nexclude && (model.exclude_signature[exadr] as u32) < signature {
+                    exadr += 1;
+                }
+                #[allow(clippy::cast_sign_loss)]
+                if exadr < nexclude && (model.exclude_signature[exadr] as u32) == signature {
+                    continue;
+                }
+            }
+
+            let isbody1 = bf1 < nbody;
+            let isbody2 = bf2 < nbody;
+            let bvh1 = if isbody1 {
+                model.body_bvhadr[bf1]
+            } else {
+                model.flex_bvhadr[bf1 - nbody]
+            };
+            let bvh2 = if isbody2 {
+                model.body_bvhadr[bf2]
+            } else {
+                model.flex_bvhadr[bf2 - nbody]
+            };
+
+            let cg1 = if isbody1 {
+                single_body_geom(model, bf1)
+            } else {
+                None
+            };
+            let cg2 = if isbody2 {
+                single_body_geom(model, bf2)
+            } else {
+                None
+            };
+
+            if let (Some(g1), Some(g2)) = (cg1, cg2) {
+                if filter_collision_pair(model, data, g1, g2, -1, merged, startadr, pairadr) {
+                    push_geom_geom(model, data, &mut arena, g1, g2, -1);
+                }
+            } else if !model_disabled(model, DisableFlags::MIDPHASE)
+                && bvh1 >= 0
+                && bvh2 >= 0
+                && !(speculative_enabled(model)
+                    && isbody1
+                    && isbody2
+                    && body_pair_has_fast_geom(model, data, bf1, bf2))
+            {
+                if isbody1 && isbody2 && !body_stack_init {
+                    let mut top1 = 0_usize;
+                    let mut top2 = 0_usize;
+                    for b in 0..nbody {
+                        let bn = idx(model.body_bvhnum[b]);
+                        if bn >= top1 {
+                            top2 = top1;
+                            top1 = bn;
+                        } else if bn > top2 {
+                            top2 = bn;
+                        }
+                    }
+                    body_max_stack = top1 + top2;
+                    stack_alloc_typed::<[i32; 2]>(&mut data.arena, body_max_stack);
+                    reuse_zero(&mut sc.body_stack, body_max_stack.max(1));
+                    body_stack_init = true;
+                }
+
+                let mut group = -1_i32;
+                if isbody1 && !isbody2 {
+                    if flex_reducible(model, bf2 - nbody) {
+                        group = arena.ngroup;
+                        arena.ngroup += model.body_geomnum[bf1];
+                    }
+                } else if !isbody1
+                    && flex_reducible(model, bf1 - nbody)
+                    && flex_reducible(model, bf2 - nbody)
+                {
+                    group = arena.ngroup;
+                    arena.ngroup += 1;
+                }
+
+                let shared = if isbody1 && isbody2 {
+                    Some((sc.body_stack.as_mut_slice(), body_max_stack))
+                } else {
+                    None
+                };
+                collide_tree(
+                    model,
+                    data,
+                    &mut arena,
+                    bf1,
+                    bf2,
+                    merged,
+                    startadr,
+                    pairadr,
+                    group,
+                    shared,
+                    &mut sc.local_tree_stack,
+                    &mut sc.pair_sort_buf,
+                );
+            } else if isbody1 && isbody2 {
+                let gnum1 = idx(model.body_geomnum[bf1]);
+                let gnum2 = idx(model.body_geomnum[bf2]);
+                if gnum1 > 0 && gnum2 > 0 {
+                    let geomadr1 = idx(model.body_geomadr[bf1]);
+                    let geomadr2 = idx(model.body_geomadr[bf2]);
+                    let has_filter = model.callbacks.contact_filter.is_some();
+                    for g1 in geomadr1..geomadr1 + gnum1 {
+                        if !has_filter && filter_geom_body(model, g1, bf2) {
+                            continue;
+                        }
+                        for g2 in geomadr2..geomadr2 + gnum2 {
+                            if !has_filter && filter_geom_pair(model, g1, g2) {
+                                continue;
+                            }
+                            if filter_collision_pair(
+                                model, data, g1, g2, -1, merged, startadr, pairadr,
+                            ) {
+                                push_geom_geom(model, data, &mut arena, g1, g2, -1);
+                            }
+                        }
+                    }
+                }
+            } else if isbody1 {
+                let f = bf2 - nbody;
+                let gnum1 = idx(model.body_geomnum[bf1]);
+                if gnum1 > 0 {
+                    let geomadr1 = idx(model.body_geomadr[bf1]);
+                    for g in geomadr1..geomadr1 + gnum1 {
+                        if filter_geom_flex(model, g, f)
+                            || continuous::ipc_owns_flex_geom(model, f, g)
+                        {
+                            continue;
+                        }
+                        let group = if flex_reducible(model, f) {
+                            let grp = arena.ngroup;
+                            arena.ngroup += 1;
+                            grp
+                        } else {
+                            -1
+                        };
+
+                        if model.geom_type[g] == (GeomType::Plane as i32) {
+                            push_geom_flex(data, &mut arena, g, f, group);
+                            continue;
+                        }
+                        if model.geom_type[g] == (GeomType::Sdf as i32) {
+                            if model.flex_dim[f] == 2 || model.flex_dim[f] == 3 {
+                                push_geom_flex(data, &mut arena, g, f, group);
+                            }
+                            continue;
+                        }
+
+                        let elemnum = idx(model.flex_elemnum[f]);
+                        for e in 0..elemnum {
+                            if is_elem_active(model, f, e) {
+                                push_geom_elem(model, data, &mut arena, g, f, e, group);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let f1 = bf1 - nbody;
+                let f2 = bf2 - nbody;
+                let group = if flex_reducible(model, f1) && flex_reducible(model, f2) {
+                    let grp = arena.ngroup;
+                    arena.ngroup += 1;
+                    grp
+                } else {
+                    -1
+                };
+
+                let elemnum1 = idx(model.flex_elemnum[f1]);
+                let elemnum2 = idx(model.flex_elemnum[f2]);
+                for e1 in 0..elemnum1 {
+                    if is_elem_active(model, f1, e1) {
+                        for e2 in 0..elemnum2 {
+                            if is_elem_active(model, f2, e2) {
+                                push_elem_elem(data, &mut arena, f1, e1, f2, e2, group);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        last_signature = signature;
+        let _ = data.arena.free_stack(stack_mark);
 
-        let mut merged = false;
-        let startadr = pairadr;
-        #[allow(clippy::cast_sign_loss)]
-        while pairadr < npair && (model.pair_signature[pairadr] as u32) <= signature {
-            merged = (model.pair_signature[pairadr] as u32) == signature;
+        while pairadr < npair {
             let g1 = idx(model.pair_geom1[pairadr]);
             let g2 = idx(model.pair_geom2[pairadr]);
             let ipair = to_i32(pairadr);
@@ -4528,133 +4855,22 @@ pub fn collision(model: &MjModel, data: &mut MjData) {
             pairadr += 1;
         }
 
-        if bf1 >= nbody
-            && bf2 >= nbody
-            && continuous::ipc_owns_flex_flex(model, bf1 - nbody, bf2 - nbody)
-        {
-            continue;
-        }
-
-        if nexclude > 0 {
-            #[allow(clippy::cast_sign_loss)]
-            while exadr < nexclude && (model.exclude_signature[exadr] as u32) < signature {
-                exadr += 1;
-            }
-            #[allow(clippy::cast_sign_loss)]
-            if exadr < nexclude && (model.exclude_signature[exadr] as u32) == signature {
-                continue;
-            }
-        }
-
-        let isbody1 = bf1 < nbody;
-        let isbody2 = bf2 < nbody;
-        let bvh1 = if isbody1 {
-            model.body_bvhadr[bf1]
-        } else {
-            model.flex_bvhadr[bf1 - nbody]
-        };
-        let bvh2 = if isbody2 {
-            model.body_bvhadr[bf2]
-        } else {
-            model.flex_bvhadr[bf2 - nbody]
-        };
-
-        let cg1 = if isbody1 {
-            single_body_geom(model, bf1)
-        } else {
-            None
-        };
-        let cg2 = if isbody2 {
-            single_body_geom(model, bf2)
-        } else {
-            None
-        };
-
-        if let (Some(g1), Some(g2)) = (cg1, cg2) {
-            if filter_collision_pair(model, data, g1, g2, -1, merged, startadr, pairadr) {
-                push_geom_geom(model, data, &mut arena, g1, g2, -1);
-            }
-        } else if !model_disabled(model, DisableFlags::MIDPHASE)
-            && bvh1 >= 0
-            && bvh2 >= 0
-            && !(speculative_enabled(model)
-                && isbody1
-                && isbody2
-                && body_pair_has_fast_geom(model, data, bf1, bf2))
-        {
-            if isbody1 && isbody2 && body_stack.is_none() {
-                let mut top1 = 0_usize;
-                let mut top2 = 0_usize;
-                for b in 0..nbody {
-                    let bn = idx(model.body_bvhnum[b]);
-                    if bn >= top1 {
-                        top2 = top1;
-                        top1 = bn;
-                    } else if bn > top2 {
-                        top2 = bn;
-                    }
+        for f in 0..nflex {
+            if !model.flex_rigid[f] && (model.flex_contype[f] & model.flex_conaffinity[f]) != 0 {
+                if !has_awake_dofs(model, data, nbody + f, nbody, sleep_filter) {
+                    continue;
                 }
-                body_max_stack = top1 + top2;
-                stack_alloc_typed::<[i32; 2]>(&mut data.arena, body_max_stack);
-                body_stack = Some(vec![CollisionTreeNode::default(); body_max_stack.max(1)]);
-            }
-
-            let mut group = -1_i32;
-            if isbody1 && !isbody2 {
-                if flex_reducible(model, bf2 - nbody) {
-                    group = arena.ngroup;
-                    arena.ngroup += model.body_geomnum[bf1];
+                if continuous::ipc_owns_flex_flex(model, f, f) {
+                    continue;
                 }
-            } else if !isbody1
-                && flex_reducible(model, bf1 - nbody)
-                && flex_reducible(model, bf2 - nbody)
-            {
-                group = arena.ngroup;
-                arena.ngroup += 1;
-            }
 
-            let shared = if isbody1 && isbody2 {
-                body_stack
-                    .as_mut()
-                    .map(|stk| (stk.as_mut_slice(), body_max_stack))
-            } else {
-                None
-            };
-            collide_tree(
-                model, data, &mut arena, bf1, bf2, merged, startadr, pairadr, group, shared,
-            );
-        } else if isbody1 && isbody2 {
-            let gnum1 = idx(model.body_geomnum[bf1]);
-            let gnum2 = idx(model.body_geomnum[bf2]);
-            if gnum1 > 0 && gnum2 > 0 {
-                let geomadr1 = idx(model.body_geomadr[bf1]);
-                let geomadr2 = idx(model.body_geomadr[bf2]);
-                let has_filter = model.callbacks.contact_filter.is_some();
-                for g1 in geomadr1..geomadr1 + gnum1 {
-                    if !has_filter && filter_geom_body(model, g1, bf2) {
-                        continue;
-                    }
-                    for g2 in geomadr2..geomadr2 + gnum2 {
-                        if !has_filter && filter_geom_pair(model, g1, g2) {
-                            continue;
-                        }
-                        if filter_collision_pair(model, data, g1, g2, -1, merged, startadr, pairadr)
-                        {
-                            push_geom_geom(model, data, &mut arena, g1, g2, -1);
-                        }
-                    }
-                }
-            }
-        } else if isbody1 {
-            let f = bf2 - nbody;
-            let gnum1 = idx(model.body_geomnum[bf1]);
-            if gnum1 > 0 {
-                let geomadr1 = idx(model.body_geomadr[bf1]);
-                for g in geomadr1..geomadr1 + gnum1 {
-                    if filter_geom_flex(model, g, f) || continuous::ipc_owns_flex_geom(model, f, g)
-                    {
-                        continue;
-                    }
+                let cellnum = &model.flex_cellnum[3 * f..3 * f + 3];
+                let all_excluded = model.flex_interp[f] > 0
+                    && cellnum[0] <= 2
+                    && cellnum[1] <= 2
+                    && cellnum[2] <= 2;
+                let selfcollide = model.flex_selfcollide[f];
+                if selfcollide != (FlexSelf::None as i32) && !all_excluded {
                     let group = if flex_reducible(model, f) {
                         let grp = arena.ngroup;
                         arena.ngroup += 1;
@@ -4663,115 +4879,59 @@ pub fn collision(model: &MjModel, data: &mut MjData) {
                         -1
                     };
 
-                    if model.geom_type[g] == (GeomType::Plane as i32) {
-                        push_geom_flex(data, &mut arena, g, f, group);
-                        continue;
-                    }
-                    if model.geom_type[g] == (GeomType::Sdf as i32) {
-                        if model.flex_dim[f] == 2 || model.flex_dim[f] == 3 {
-                            push_geom_flex(data, &mut arena, g, f, group);
-                        }
-                        continue;
-                    }
-
-                    let elemnum = idx(model.flex_elemnum[f]);
-                    for e in 0..elemnum {
-                        if is_elem_active(model, f, e) {
-                            push_geom_elem(model, data, &mut arena, g, f, e, group);
-                        }
-                    }
-                }
-            }
-        } else {
-            let f1 = bf1 - nbody;
-            let f2 = bf2 - nbody;
-            let group = if flex_reducible(model, f1) && flex_reducible(model, f2) {
-                let grp = arena.ngroup;
-                arena.ngroup += 1;
-                grp
-            } else {
-                -1
-            };
-
-            let elemnum1 = idx(model.flex_elemnum[f1]);
-            let elemnum2 = idx(model.flex_elemnum[f2]);
-            for e1 in 0..elemnum1 {
-                if is_elem_active(model, f1, e1) {
-                    for e2 in 0..elemnum2 {
-                        if is_elem_active(model, f2, e2) {
-                            push_elem_elem(data, &mut arena, f1, e1, f2, e2, group);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let _ = data.arena.free_stack(stack_mark);
-
-    while pairadr < npair {
-        let g1 = idx(model.pair_geom1[pairadr]);
-        let g2 = idx(model.pair_geom2[pairadr]);
-        let ipair = to_i32(pairadr);
-        if filter_collision_pair(model, data, g1, g2, ipair, false, 0, 0) {
-            push_geom_geom(model, data, &mut arena, g1, g2, ipair);
-        }
-        pairadr += 1;
-    }
-
-    for f in 0..nflex {
-        if !model.flex_rigid[f] && (model.flex_contype[f] & model.flex_conaffinity[f]) != 0 {
-            if !has_awake_dofs(model, data, nbody + f, nbody, sleep_filter) {
-                continue;
-            }
-            if continuous::ipc_owns_flex_flex(model, f, f) {
-                continue;
-            }
-
-            let cellnum = &model.flex_cellnum[3 * f..3 * f + 3];
-            let all_excluded =
-                model.flex_interp[f] > 0 && cellnum[0] <= 2 && cellnum[1] <= 2 && cellnum[2] <= 2;
-            let selfcollide = model.flex_selfcollide[f];
-            if selfcollide != (FlexSelf::None as i32) && !all_excluded {
-                let group = if flex_reducible(model, f) {
-                    let grp = arena.ngroup;
-                    arena.ngroup += 1;
-                    grp
-                } else {
-                    -1
-                };
-
-                if !model_disabled(model, DisableFlags::MIDPHASE)
-                    && selfcollide != (FlexSelf::Narrow as i32)
-                    && (model.flex_bvhadr[f] >= 0
-                        || (selfcollide == (FlexSelf::Auto as i32) && model.flex_interp[f] > 0))
-                {
-                    if selfcollide == (FlexSelf::Auto as i32) && model.flex_interp[f] > 0 {
-                        collide_flex_cell_pairs(model, data, &mut arena, f, group);
-                    } else if selfcollide == (FlexSelf::Bvh as i32)
-                        || (selfcollide == (FlexSelf::Auto as i32) && model.flex_dim[f] == 3)
+                    if !model_disabled(model, DisableFlags::MIDPHASE)
+                        && selfcollide != (FlexSelf::Narrow as i32)
+                        && (model.flex_bvhadr[f] >= 0
+                            || (selfcollide == (FlexSelf::Auto as i32) && model.flex_interp[f] > 0))
                     {
-                        collide_tree(
-                            model,
-                            data,
-                            &mut arena,
-                            nbody + f,
-                            nbody + f,
-                            false,
-                            0,
-                            0,
-                            group,
-                            None,
-                        );
+                        if selfcollide == (FlexSelf::Auto as i32) && model.flex_interp[f] > 0 {
+                            collide_flex_cell_pairs(
+                                model,
+                                data,
+                                &mut arena,
+                                f,
+                                group,
+                                &mut sc.flex_cell,
+                                &mut sc.pair_sort_buf,
+                            );
+                        } else if selfcollide == (FlexSelf::Bvh as i32)
+                            || (selfcollide == (FlexSelf::Auto as i32) && model.flex_dim[f] == 3)
+                        {
+                            collide_tree(
+                                model,
+                                data,
+                                &mut arena,
+                                nbody + f,
+                                nbody + f,
+                                false,
+                                0,
+                                0,
+                                group,
+                                None,
+                                &mut sc.local_tree_stack,
+                                &mut sc.pair_sort_buf,
+                            );
+                        } else {
+                            collide_flex_sap_pairs(
+                                model,
+                                data,
+                                &mut arena,
+                                f,
+                                group,
+                                &mut sc.elid,
+                                &mut sc.bp,
+                            );
+                        }
                     } else {
-                        collide_flex_sap_pairs(model, data, &mut arena, f, group);
-                    }
-                } else {
-                    let flex_elemnum = idx(model.flex_elemnum[f]);
-                    for e1 in 0..flex_elemnum {
-                        if is_elem_active(model, f, e1) {
-                            for e2 in (e1 + 1)..flex_elemnum {
-                                if is_elem_active(model, f, e2) {
-                                    push_self_elem_elem(model, data, &mut arena, f, e1, e2, group);
+                        let flex_elemnum = idx(model.flex_elemnum[f]);
+                        for e1 in 0..flex_elemnum {
+                            if is_elem_active(model, f, e1) {
+                                for e2 in (e1 + 1)..flex_elemnum {
+                                    if is_elem_active(model, f, e2) {
+                                        push_self_elem_elem(
+                                            model, data, &mut arena, f, e1, e2, group,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4779,18 +4939,16 @@ pub fn collision(model: &MjModel, data: &mut MjData) {
                 }
             }
         }
-    }
 
-    let npair_arena = arena.len();
-    if arena.npair_attempted > npair_arena {
-        warning(
-            data,
-            WarningType::ContactFull,
-            to_i32(arena.npair_attempted),
-        );
-    }
+        let npair_arena = arena.len();
+        let npair_attempted = arena.npair_attempted;
+        let parena_start = arena.parena_start;
+        if npair_attempted > npair_arena {
+            warning(data, WarningType::ContactFull, to_i32(npair_attempted));
+        }
 
-    if npair_arena > 0 {
-        narrowphase(model, data, arena.pairs, arena.parena_start);
-    }
+        if npair_arena > 0 {
+            narrowphase(model, data, &mut sc.pairs, parena_start, &mut sc.np);
+        }
+    });
 }

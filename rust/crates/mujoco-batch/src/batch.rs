@@ -8,6 +8,7 @@
     clippy::cast_sign_loss,
     clippy::many_single_char_names,
     clippy::needless_range_loop,
+    clippy::similar_names,
     clippy::too_many_arguments,
     clippy::too_many_lines
 )]
@@ -18,8 +19,14 @@ use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, MutexGuard};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
 
 use mujoco_engine::core_util::check_discrete;
 use mujoco_engine::forward::{check_pos, check_vel, forward, fwd_position, fwd_velocity};
@@ -129,13 +136,17 @@ pub enum BatchRecord<'a> {
     },
 }
 
-/// Per-simulation storage for one registered output or expanded model field (`Slot`).
+/// Per-simulation storage for one registered output field (`Slot`).
 struct OutputSlot {
     name: &'static str,
     meta: DataFieldMeta,
     buf: FieldData,
 }
 
+/// Per-simulation storage for one expanded [`MjModel`] field.
+///
+/// `applied` tracks shard 0's last applied values (`0..shard0_hi`) when `persistent` is enabled;
+/// worker shards `1..nthread` store their own `applied_bufs` internally.
 struct ExpandedSlot {
     meta: ModelFieldMeta,
     buf: FieldData,
@@ -150,31 +161,572 @@ enum BatchOp {
     Reset,
 }
 
-enum ResolvedRecord<'a> {
-    Field {
-        meta: DataFieldMeta,
-        buf: &'a mut FieldData,
-    },
-    State {
-        spec: StateSpec,
-        row_len: usize,
-        buf: &'a mut [Real],
-    },
-}
-
-enum RecordChunk<'a> {
-    Field {
-        meta: DataFieldMeta,
-        buf: FieldSliceMut<'a>,
-    },
-    State {
-        spec: StateSpec,
-        row_len: usize,
-        buf: &'a mut [Real],
-    },
+/// Resolved rollout record descriptor stored in a reusable scratch buffer to avoid per-call
+/// heap allocations in [`MjBatch::rollout`].
+#[derive(Clone, Copy)]
+enum RecordDesc {
+    Field { meta: DataFieldMeta },
+    State { spec: StateSpec, row_len: usize },
 }
 
 type PartitionRanges = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+#[inline]
+const fn shard_bounds(nsim: usize, nthread: usize, shard_idx: usize) -> (usize, usize) {
+    (shard_idx * nsim / nthread, (shard_idx + 1) * nsim / nthread)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shard_of_sim(nsim: usize, nthread: usize, sim: usize) -> (usize, usize) {
+    let mut lo = 0_usize;
+    let mut hi = nthread;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if shard_bounds(nsim, nthread, mid).0 <= sim {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let sim_lo = shard_bounds(nsim, nthread, lo).0;
+    (lo, sim - sim_lo)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_unpoison<'a, T>(cond: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cond.wait(guard)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ------------------------------------ Persistent Worker Pool -------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+const CMD_HAS_IDS: u8 = 1 << 0;
+#[cfg(not(target_arch = "wasm32"))]
+const CMD_HAS_KEYS: u8 = 1 << 1;
+#[cfg(not(target_arch = "wasm32"))]
+const CMD_HAS_CTRL: u8 = 1 << 2;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolTask {
+    Idle,
+    Op(BatchOp),
+    Rollout,
+    Shutdown,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct PoolCmd {
+    generation: u64,
+    task: PoolTask,
+    nstep: usize,
+    stage: Stage,
+    flags: u8,
+    ctrl_spec: StateSpec,
+    ncontrol: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PoolCmd {
+    const fn idle() -> Self {
+        Self {
+            generation: 0,
+            task: PoolTask::Idle,
+            nstep: 0,
+            stage: Stage::None,
+            flags: 0,
+            ctrl_spec: StateSpec::from_bits_retain(0),
+            ncontrol: 0,
+        }
+    }
+
+    const fn has_ids(&self) -> bool {
+        (self.flags & CMD_HAS_IDS) != 0
+    }
+
+    const fn has_keys(&self) -> bool {
+        (self.flags & CMD_HAS_KEYS) != 0
+    }
+
+    const fn has_ctrl(&self) -> bool {
+        (self.flags & CMD_HAS_CTRL) != 0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ShardRecordBuf {
+    Field {
+        meta: DataFieldMeta,
+        buf: FieldData,
+    },
+    State {
+        spec: StateSpec,
+        row_len: usize,
+        buf: Vec<Real>,
+    },
+}
+
+/// Per-worker persistent shard owning static simulation slice `sim_lo..sim_hi` and pre-allocated
+/// reusable transfer buffers (zero steady-state heap allocations).
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerShard {
+    sim_lo: usize,
+    sim_hi: usize,
+    nstate: usize,
+    persistent: bool,
+    input_adr: usize,
+    input_end: usize,
+    batch_id: u64,
+    data: Vec<MjData>,
+    scratch_data: Option<MjData>,
+    current: Vec<bool>,
+    loaded: Vec<Real>,
+    own_model: Option<MjModel>,
+    ext_models: Vec<Arc<MjModel>>,
+    state_buf: Vec<Real>,
+    warning_buf: Vec<MjWarningStat>,
+    status_buf: Vec<i32>,
+    error_buf: Vec<String>,
+    fail_count: usize,
+    pos_lo: usize,
+    pos_hi: usize,
+    ids_buf: Vec<usize>,
+    keys_buf: Vec<Option<usize>>,
+    output_bufs: Vec<(DataFieldMeta, FieldData)>,
+    expanded_bufs: Vec<(ModelFieldMeta, FieldData)>,
+    applied_bufs: Vec<FieldData>,
+    scalars_buf: Vec<SetConstScalars>,
+    ctrl_buf: Vec<Real>,
+    rec_bufs: Vec<ShardRecordBuf>,
+    rec_active_len: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkerShard {
+    fn exec_op(&mut self, template: &MjModel, op: BatchOp, cmd: &PoolCmd) {
+        let Self {
+            sim_lo,
+            pos_lo,
+            pos_hi,
+            nstate,
+            persistent,
+            input_adr,
+            input_end,
+            batch_id,
+            data,
+            current,
+            loaded,
+            own_model,
+            ext_models,
+            state_buf,
+            warning_buf,
+            status_buf,
+            error_buf,
+            fail_count,
+            ids_buf,
+            keys_buf,
+            output_bufs,
+            expanded_bufs,
+            applied_bufs,
+            scalars_buf,
+            ..
+        } = self;
+
+        let _guard = ActiveBatchGuard::enter(*batch_id);
+        let sim_lo = *sim_lo;
+        let nstate = *nstate;
+        let persistent = *persistent;
+        let input_adr = *input_adr;
+        let input_end = *input_end;
+        let count = *pos_hi - *pos_lo;
+        let has_ids = cmd.has_ids();
+        let has_keys = cmd.has_keys();
+        let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
+        let mut nfail = 0_usize;
+
+        for local_j in 0..count {
+            let sim_idx = if has_ids {
+                ids_buf[local_j]
+            } else {
+                sim_lo + local_j
+            };
+            let local_i = sim_idx - sim_lo;
+            status_buf[local_i] = 0;
+
+            let d = if persistent {
+                &mut data[local_i]
+            } else {
+                &mut data[0]
+            };
+            let key = if has_keys { keys_buf[local_j] } else { None };
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let m: &MjModel = if !ext_models.is_empty() {
+                    &ext_models[local_i]
+                } else if !expanded_bufs.is_empty()
+                    && let Some(own) = own_model.as_mut()
+                {
+                    for (meta, expanded_buf) in &*expanded_bufs {
+                        copy_model_field_in(own, *meta, expanded_buf.as_slice(), local_i);
+                    }
+                    scalars_buf[local_i].apply(own);
+                    own
+                } else {
+                    template
+                };
+
+                assert_runtime_persistent(persistent, m, sleep_or_ipc);
+
+                let row = &mut state_buf[local_i * nstate..(local_i + 1) * nstate];
+                let warn_row = &mut warning_buf[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING];
+                let continues = op == BatchOp::Step
+                    && persistent
+                    && current[local_i]
+                    && m.opt.integrator != (Integrator::Rk4 as i32)
+                    && m.callbacks.is_empty()
+                    && shard_expanded_matches_applied(expanded_bufs, applied_bufs, local_i)
+                    && state_matches_for_continuation(
+                        m, d, row, loaded, input_adr, input_end, nstate,
+                    );
+
+                run_single_op(
+                    op, cmd.nstep, cmd.stage, m, d, row, warn_row, key, continues,
+                );
+
+                for (meta, out_buf) in &mut *output_bufs {
+                    let mut slice = out_buf.as_slice_mut();
+                    copy_data_field_out(d, *meta, &mut slice, local_i);
+                }
+                if persistent {
+                    let is_cur = (cmd.stage as i32) >= (Stage::Vel as i32);
+                    current[local_i] = is_cur;
+                    if is_cur {
+                        for ((meta, expanded_buf), applied_buf) in
+                            expanded_bufs.iter().zip(applied_bufs.iter_mut())
+                        {
+                            applied_buf.copy_range_from(
+                                local_i * meta.size,
+                                expanded_buf,
+                                local_i * meta.size,
+                                meta.size,
+                            );
+                        }
+                    }
+                }
+            }));
+
+            match res {
+                Ok(()) => {
+                    if !error_buf[local_i].is_empty() {
+                        error_buf[local_i].clear();
+                    }
+                }
+                Err(payload) => {
+                    let reset_m: &MjModel = if !ext_models.is_empty() {
+                        &ext_models[local_i]
+                    } else if let Some(own) = own_model.as_ref() {
+                        own
+                    } else {
+                        template
+                    };
+                    reset_data(reset_m, d);
+                    if persistent {
+                        current[local_i] = false;
+                    }
+                    status_buf[local_i] = 1;
+                    error_buf[local_i] = panic_to_string(&*payload);
+                    nfail += 1;
+                }
+            }
+        }
+        *fail_count = nfail;
+    }
+
+    fn exec_rollout(&mut self, template: &MjModel, cmd: &PoolCmd) {
+        let Self {
+            sim_lo,
+            pos_lo,
+            pos_hi,
+            nstate,
+            persistent,
+            batch_id,
+            data,
+            current,
+            own_model,
+            ext_models,
+            state_buf,
+            warning_buf,
+            status_buf,
+            error_buf,
+            fail_count,
+            ids_buf,
+            output_bufs,
+            expanded_bufs,
+            scalars_buf,
+            ctrl_buf,
+            rec_bufs,
+            rec_active_len,
+            ..
+        } = self;
+
+        let _guard = ActiveBatchGuard::enter(*batch_id);
+        let sim_lo = *sim_lo;
+        let nstate = *nstate;
+        let persistent = *persistent;
+        let count = *pos_hi - *pos_lo;
+        let nstep = cmd.nstep;
+        let has_ids = cmd.has_ids();
+        let has_ctrl = cmd.has_ctrl();
+        let ctrl_spec = cmd.ctrl_spec;
+        let ncontrol = cmd.ncontrol;
+        let active_recs = &mut rec_bufs[..*rec_active_len];
+        let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
+        let mut nfail = 0_usize;
+
+        for local_j in 0..count {
+            let sim_idx = if has_ids {
+                ids_buf[local_j]
+            } else {
+                sim_lo + local_j
+            };
+            let local_i = sim_idx - sim_lo;
+            status_buf[local_i] = 0;
+
+            let d = if persistent {
+                &mut data[local_i]
+            } else {
+                &mut data[0]
+            };
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let m: &MjModel = if !ext_models.is_empty() {
+                    &ext_models[local_i]
+                } else if !expanded_bufs.is_empty()
+                    && let Some(own) = own_model.as_mut()
+                {
+                    for (meta, expanded_buf) in &*expanded_bufs {
+                        copy_model_field_in(own, *meta, expanded_buf.as_slice(), local_i);
+                    }
+                    scalars_buf[local_i].apply(own);
+                    own
+                } else {
+                    template
+                };
+
+                assert_runtime_persistent(persistent, m, sleep_or_ipc);
+
+                let row = &mut state_buf[local_i * nstate..(local_i + 1) * nstate];
+                let warn_row = &mut warning_buf[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING];
+                d.set_state(m, row, StateSpec::INTEGRATION)
+                    .expect("valid integration state");
+                d.warning.copy_from_slice(warn_row);
+
+                let init_warnings = warning_count(d);
+                let mut stopped = false;
+                for k in 0..nstep {
+                    if !stopped {
+                        if has_ctrl {
+                            let crow = local_j * nstep + k;
+                            let csub = &ctrl_buf[crow * ncontrol..(crow + 1) * ncontrol];
+                            d.set_state(m, csub, ctrl_spec)
+                                .expect("valid rollout control slice");
+                        }
+                        step(m, d);
+                    }
+                    let rec_row = local_j * nstep + k;
+                    for rc in &mut *active_recs {
+                        match rc {
+                            ShardRecordBuf::Field { meta, buf } => {
+                                record_field_substep(d, *meta, buf, rec_row, stopped);
+                            }
+                            ShardRecordBuf::State { spec, row_len, buf } => {
+                                record_state_substep(m, d, *spec, *row_len, buf, rec_row, stopped);
+                            }
+                        }
+                    }
+                    stopped = stopped || warning_count(d) > init_warnings;
+                }
+
+                d.get_state_into(m, row, StateSpec::INTEGRATION)
+                    .expect("valid integration state");
+                warn_row.copy_from_slice(&d.warning);
+                for (meta, out_buf) in &mut *output_bufs {
+                    let mut slice = out_buf.as_slice_mut();
+                    copy_data_field_out(d, *meta, &mut slice, local_i);
+                }
+                if persistent {
+                    current[local_i] = false;
+                }
+            }));
+
+            match res {
+                Ok(()) => {
+                    if !error_buf[local_i].is_empty() {
+                        error_buf[local_i].clear();
+                    }
+                }
+                Err(payload) => {
+                    let reset_m: &MjModel = if !ext_models.is_empty() {
+                        &ext_models[local_i]
+                    } else if let Some(own) = own_model.as_ref() {
+                        own
+                    } else {
+                        template
+                    };
+                    reset_data(reset_m, d);
+                    if persistent {
+                        current[local_i] = false;
+                    }
+                    status_buf[local_i] = 1;
+                    error_buf[local_i] = panic_to_string(&*payload);
+                    nfail += 1;
+                }
+            }
+        }
+        *fail_count = nfail;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PoolSignal {
+    start_mu: Mutex<PoolCmd>,
+    cond_start: Condvar,
+    remaining: AtomicUsize,
+    done_mu: Mutex<()>,
+    cond_done: Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DoneGuard<'a>(&'a PoolSignal);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = lock_unpoison(&self.0.done_mu);
+            self.0.cond_done.notify_one();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_loop(signal: &PoolSignal, shard_arc: &Mutex<WorkerShard>, template: &MjModel) {
+    // Signal completion of OS thread startup before entering the steady-state wait loop.
+    drop(DoneGuard(signal));
+    let mut local_gen = 0_u64;
+    loop {
+        let cmd = {
+            let mut guard = lock_unpoison(&signal.start_mu);
+            while guard.generation == local_gen && guard.task != PoolTask::Shutdown {
+                guard = wait_unpoison(&signal.cond_start, guard);
+            }
+            if guard.task == PoolTask::Shutdown {
+                break;
+            }
+            local_gen = guard.generation;
+            *guard
+        };
+
+        let _done = DoneGuard(signal);
+        let mut shard = lock_unpoison(shard_arc);
+        if shard.pos_lo < shard.pos_hi {
+            match cmd.task {
+                PoolTask::Op(op) => shard.exec_op(template, op, &cmd),
+                PoolTask::Rollout => shard.exec_rollout(template, &cmd),
+                PoolTask::Idle | PoolTask::Shutdown => {}
+            }
+        }
+        // Release shard lock before `_done` signals completion to the caller thread.
+        drop(shard);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerPool {
+    signal: Arc<PoolSignal>,
+    shards: Vec<Arc<Mutex<WorkerShard>>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkerPool {
+    fn new(
+        shards: Vec<Arc<Mutex<WorkerShard>>>,
+        template: &Arc<MjModel>,
+    ) -> Result<Self, BatchError> {
+        let nworkers = shards.len();
+        let signal = Arc::new(PoolSignal {
+            start_mu: Mutex::new(PoolCmd::idle()),
+            cond_start: Condvar::new(),
+            remaining: AtomicUsize::new(nworkers),
+            done_mu: Mutex::new(()),
+            cond_done: Condvar::new(),
+        });
+        let mut pool = Self {
+            signal: Arc::clone(&signal),
+            shards,
+            handles: Vec::with_capacity(nworkers),
+        };
+        for shard_arc in &pool.shards {
+            let sig = Arc::clone(&signal);
+            let shard = Arc::clone(shard_arc);
+            let tmpl = Arc::clone(template);
+            let handle = std::thread::Builder::new()
+                .spawn(move || worker_loop(&sig, &shard, &tmpl))
+                .map_err(|e| {
+                    BatchError::AllocationFailed(format!("failed to spawn batch worker: {e}"))
+                })?;
+            pool.handles.push(handle);
+        }
+        pool.wait_done();
+        Ok(pool)
+    }
+
+    fn dispatch(&self, mut cmd: PoolCmd) {
+        self.signal
+            .remaining
+            .store(self.shards.len(), Ordering::Release);
+        {
+            let mut guard = lock_unpoison(&self.signal.start_mu);
+            cmd.generation = guard.generation.wrapping_add(1);
+            *guard = cmd;
+        }
+        self.signal.cond_start.notify_all();
+    }
+
+    fn wait_done(&self) {
+        if self.signal.remaining.load(Ordering::Acquire) > 0 {
+            let mut guard = lock_unpoison(&self.signal.done_mu);
+            while self.signal.remaining.load(Ordering::Acquire) > 0 {
+                guard = wait_unpoison(&self.signal.cond_done, guard);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut guard = lock_unpoison(&self.signal.start_mu);
+            guard.task = PoolTask::Shutdown;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        self.signal.cond_start.notify_all();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Pure-Rust MuJoCo 4.1+ batched multi-environment simulator (`mjBatch`).
 ///
@@ -186,7 +738,9 @@ pub struct MjBatch {
     nsim: usize,
     nthread: usize,
     nstate: usize,
+    shard0_hi: usize,
     persistent: bool,
+    has_any_error: bool,
     model: MjModel,
     data_fields: HashMap<&'static str, DataFieldMeta>,
     model_fields: HashMap<&'static str, ModelFieldMeta>,
@@ -200,14 +754,18 @@ pub struct MjBatch {
     outputs: Vec<OutputSlot>,
     expanded: Vec<ExpandedSlot>,
     expanded_set: HashSet<ModelFieldId>,
-    data: Vec<MjData>,
-    scratch: Vec<MjData>,
-    current: Vec<bool>,
-    loaded: Vec<Vec<Real>>,
+    // Caller-thread shard 0 (`0..shard0_hi`), owned directly without mutex overhead.
+    data0: Vec<MjData>,
+    scratch0: Option<MjData>,
+    current0: Vec<bool>,
+    loaded0: Vec<Real>,
+    own_model0: Option<MjModel>,
     input_adr: usize,
     input_end: usize,
-    models: Vec<MjModel>,
     ext_models: Vec<Arc<MjModel>>,
+    rollout_descs: Vec<RecordDesc>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: Option<WorkerPool>,
 }
 
 impl MjBatch {
@@ -246,6 +804,7 @@ impl MjBatch {
             raw_threads.max(1).min(nsim)
         };
 
+        let batch_id = NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed);
         let data_fields = build_data_field_table(&model_copy);
         let model_fields = build_model_field_table(&model_copy);
         let mut restorable = Vec::new();
@@ -261,35 +820,6 @@ impl MjBatch {
         restorable.sort_by_key(|m| m.id);
         setconst_out.sort_by_key(|m| m.id);
 
-        let ndata = if config.persistent { nsim } else { nthread };
-        let mut data = Vec::with_capacity(ndata);
-        for _ in 0..ndata {
-            let mut d = try_make_data(&model_copy)
-                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
-            reset_data(&model_copy, &mut d);
-            data.push(d);
-        }
-
-        let nscratch = if config.persistent { nthread } else { 0 };
-        let mut scratch = Vec::with_capacity(nscratch);
-        for _ in 0..nscratch {
-            let mut d = try_make_data(&model_copy)
-                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
-            reset_data(&model_copy, &mut d);
-            scratch.push(d);
-        }
-
-        let mut state = vec![0.0 as Real; nsim * nstate];
-        if nstate > 0 {
-            let mut init_row = vec![0.0 as Real; nstate];
-            data[0]
-                .get_state_into(&model_copy, &mut init_row, StateSpec::INTEGRATION)
-                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
-            for i in 0..nsim {
-                state[i * nstate..(i + 1) * nstate].copy_from_slice(&init_row);
-            }
-        }
-
         let before_ctrl = StateSpec::from_bits_retain(
             StateSpec::INTEGRATION.bits() & (StateSpec::CTRL.bits() - 1),
         );
@@ -302,24 +832,126 @@ impl MjBatch {
             )
             .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
 
-        let scalars = vec![SetConstScalars::of(&model_copy); nsim];
-        let current = if config.persistent {
-            vec![false; nsim]
+        // Allocate shard 0 (`0..shard0_hi`) owned directly by `MjBatch`.
+        let shard0_hi = shard_bounds(nsim, nthread, 0).1;
+        let ndata0 = if config.persistent { shard0_hi } else { 1 };
+        let mut data0 = Vec::with_capacity(ndata0);
+        for _ in 0..ndata0 {
+            let mut d = try_make_data(&model_copy)
+                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
+            reset_data(&model_copy, &mut d);
+            data0.push(d);
+        }
+        let scratch0 = if config.persistent {
+            let mut d = try_make_data(&model_copy)
+                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
+            reset_data(&model_copy, &mut d);
+            Some(d)
+        } else {
+            None
+        };
+
+        let mut state = vec![0.0 as Real; nsim * nstate];
+        if nstate > 0 {
+            let mut init_row = vec![0.0 as Real; nstate];
+            data0[0]
+                .get_state_into(&model_copy, &mut init_row, StateSpec::INTEGRATION)
+                .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
+            for i in 0..nsim {
+                state[i * nstate..(i + 1) * nstate].copy_from_slice(&init_row);
+            }
+        }
+
+        let init_scalars = SetConstScalars::of(&model_copy);
+        let scalars = vec![init_scalars; nsim];
+        let current0 = if config.persistent {
+            vec![false; shard0_hi]
         } else {
             Vec::new()
         };
-        let loaded = if config.persistent {
-            vec![vec![0.0 as Real; nstate]; nthread]
+        let loaded0 = if config.persistent {
+            vec![0.0 as Real; nstate]
         } else {
             Vec::new()
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let pool = if nthread > 1 {
+            let mut shards = Vec::with_capacity(nthread - 1);
+            for t in 1..nthread {
+                let (sim_lo, sim_hi) = shard_bounds(nsim, nthread, t);
+                let shard_len = sim_hi - sim_lo;
+                let shard_ndata = if config.persistent { shard_len } else { 1 };
+                let mut shard_data = Vec::with_capacity(shard_ndata);
+                for _ in 0..shard_ndata {
+                    let mut d = try_make_data(&model_copy)
+                        .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
+                    reset_data(&model_copy, &mut d);
+                    shard_data.push(d);
+                }
+                let scratch_data = if config.persistent {
+                    let mut d = try_make_data(&model_copy)
+                        .map_err(|e| BatchError::AllocationFailed(e.to_string()))?;
+                    reset_data(&model_copy, &mut d);
+                    Some(d)
+                } else {
+                    None
+                };
+                let shard = WorkerShard {
+                    sim_lo,
+                    sim_hi,
+                    nstate,
+                    persistent: config.persistent,
+                    input_adr,
+                    input_end,
+                    batch_id,
+                    data: shard_data,
+                    scratch_data,
+                    current: if config.persistent {
+                        vec![false; shard_len]
+                    } else {
+                        Vec::new()
+                    },
+                    loaded: if config.persistent {
+                        vec![0.0 as Real; nstate]
+                    } else {
+                        Vec::new()
+                    },
+                    own_model: None,
+                    ext_models: Vec::new(),
+                    state_buf: vec![0.0 as Real; shard_len * nstate],
+                    warning_buf: vec![MjWarningStat::default(); shard_len * MJ_NWARNING],
+                    status_buf: vec![0_i32; shard_len],
+                    error_buf: vec![String::new(); shard_len],
+                    fail_count: 0,
+                    pos_lo: 0,
+                    pos_hi: 0,
+                    ids_buf: Vec::with_capacity(shard_len),
+                    keys_buf: Vec::with_capacity(shard_len),
+                    output_bufs: Vec::new(),
+                    expanded_bufs: Vec::new(),
+                    applied_bufs: Vec::new(),
+                    scalars_buf: vec![init_scalars; shard_len],
+                    ctrl_buf: Vec::new(),
+                    rec_bufs: Vec::new(),
+                    rec_active_len: 0,
+                };
+                shards.push(Arc::new(Mutex::new(shard)));
+            }
+            let template_arc = Arc::new(model_copy.clone());
+            Some(WorkerPool::new(shards, &template_arc)?)
+        } else {
+            None
+        };
+
         Ok(Self {
-            batch_id: NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed),
+            batch_id,
             nsim,
             nthread,
             nstate,
+            shard0_hi,
             persistent: config.persistent,
+            has_any_error: false,
             model: model_copy,
             data_fields,
             model_fields,
@@ -333,14 +965,17 @@ impl MjBatch {
             outputs: Vec::new(),
             expanded: Vec::new(),
             expanded_set: HashSet::new(),
-            data,
-            scratch,
-            current,
-            loaded,
+            data0,
+            scratch0,
+            current0,
+            loaded0,
+            own_model0: None,
             input_adr,
             input_end,
-            models: Vec::new(),
             ext_models: Vec::new(),
+            rollout_descs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pool,
         })
     }
 
@@ -534,8 +1169,24 @@ impl MjBatch {
         let mut buf = FieldData::zeros(meta.kind, meta.size * self.nsim);
         if self.persistent {
             let mut slice = buf.as_slice_mut();
-            for i in 0..self.nsim {
-                copy_data_field_out(&self.data[i], meta, &mut slice, i);
+            for i in 0..self.shard0_hi {
+                copy_data_field_out(&self.data0[i], meta, &mut slice, i);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let mut slice = buf.as_slice_mut();
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                if self.persistent {
+                    for (local_i, d) in shard.data.iter().enumerate() {
+                        copy_data_field_out(d, meta, &mut slice, shard.sim_lo + local_i);
+                    }
+                }
+                let shard_len = shard.sim_hi - shard.sim_lo;
+                shard
+                    .output_bufs
+                    .push((meta, FieldData::zeros(meta.kind, meta.size * shard_len)));
             }
         }
         self.outputs.push(OutputSlot {
@@ -624,7 +1275,9 @@ impl MjBatch {
             }
         }
         let applied = if self.persistent {
-            Some(buf.clone())
+            let mut app0 = FieldData::zeros(meta.kind, meta.size * self.shard0_hi);
+            app0.copy_range_from(0, &buf, 0, meta.size * self.shard0_hi);
+            Some(app0)
         } else {
             None
         };
@@ -635,8 +1288,30 @@ impl MjBatch {
             applied,
         });
         self.expanded_set.insert(meta.id);
-        if self.models.is_empty() {
-            self.models = (0..self.nthread).map(|_| self.model.clone()).collect();
+        if self.own_model0.is_none() {
+            self.own_model0 = Some(self.model.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let full_buf = &self.expanded.last().expect("expanded slot").buf;
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                let shard_len = shard.sim_hi - shard.sim_lo;
+                let mut shard_buf = FieldData::zeros(meta.kind, meta.size * shard_len);
+                shard_buf.copy_range_from(
+                    0,
+                    full_buf,
+                    shard.sim_lo * meta.size,
+                    meta.size * shard_len,
+                );
+                if self.persistent {
+                    shard.applied_bufs.push(shard_buf.clone());
+                }
+                shard.expanded_bufs.push((meta, shard_buf));
+                if shard.own_model.is_none() {
+                    shard.own_model = Some(self.model.clone());
+                }
+            }
         }
     }
 
@@ -682,7 +1357,21 @@ impl MjBatch {
         } else {
             self.ext_models.clear();
         }
-        self.current.fill(false);
+        self.current0.fill(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                let (sim_lo, sim_hi) = (shard.sim_lo, shard.sim_hi);
+                shard.current.fill(false);
+                shard.ext_models.clear();
+                if !self.ext_models.is_empty() {
+                    shard
+                        .ext_models
+                        .extend(self.ext_models[sim_lo..sim_hi].iter().cloned());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -707,7 +1396,7 @@ impl MjBatch {
             ));
         }
         self.check_ids("step", ids)?;
-        Ok(self.run_op(BatchOp::Step, ids, nstep, stage, None, 0))
+        Ok(self.run_op(BatchOp::Step, ids, nstep, stage, None))
     }
 
     /// Compute forward stages up to `stage` on selected simulations (`mjb_forward`).
@@ -718,7 +1407,7 @@ impl MjBatch {
     /// Returns [`BatchError`] if `ids` is invalid or called re-entrantly.
     pub fn forward(&mut self, ids: Option<&[usize]>, stage: Stage) -> Result<usize, BatchError> {
         self.check_ids("forward", ids)?;
-        Ok(self.run_op(BatchOp::Forward, ids, 0, stage, None, 0))
+        Ok(self.run_op(BatchOp::Forward, ids, 0, stage, None))
     }
 
     /// Reset selected simulations to defaults (`None`) or per-selection keyframes (`Some(keys)`),
@@ -756,7 +1445,7 @@ impl MjBatch {
                 }
             }
         }
-        Ok(self.run_op(BatchOp::Reset, ids, 0, stage, keys, 0))
+        Ok(self.run_op(BatchOp::Reset, ids, 0, stage, keys))
     }
 
     /// Recompute derived model constants (`mj_setConst`) for selected simulations (`mjb_setConst`).
@@ -789,12 +1478,30 @@ impl MjBatch {
                     }
                 }
             }
+            if self.has_any_error {
+                self.has_any_error = self.errors.iter().any(|e| !e.is_empty());
+            }
             return Ok(0);
         }
 
         loop {
             let (nfail, newly_changed) = self.run_set_const_round(ids, groups);
             if newly_changed.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(pool) = &self.pool {
+                    for shard_arc in &pool.shards {
+                        let mut shard = lock_unpoison(shard_arc);
+                        let (sim_lo, sim_hi) = (shard.sim_lo, shard.sim_hi);
+                        shard
+                            .scalars_buf
+                            .copy_from_slice(&self.scalars[sim_lo..sim_hi]);
+                    }
+                }
+                if nfail > 0 {
+                    self.has_any_error = true;
+                } else if self.has_any_error {
+                    self.has_any_error = self.errors.iter().any(|e| !e.is_empty());
+                }
                 return Ok(nfail);
             }
             for field_id in newly_changed {
@@ -856,9 +1563,9 @@ impl MjBatch {
             (None, StateSpec::from_bits_retain(0), 0)
         };
 
-        // Resolve and validate all records before running.
-        let mut resolved = Vec::with_capacity(records.len());
-        for (idx, rec) in records.iter_mut().enumerate() {
+        // Resolve and validate all records into reusable scratch metadata (0 allocs after warmup).
+        self.rollout_descs.clear();
+        for (idx, rec) in records.iter().enumerate() {
             match rec {
                 BatchRecord::Field { name, buf } => {
                     let Some(&meta) = self.data_fields.get(*name) else {
@@ -880,7 +1587,7 @@ impl MjBatch {
                             buf.len()
                         )));
                     }
-                    resolved.push(ResolvedRecord::Field { meta, buf });
+                    self.rollout_descs.push(RecordDesc::Field { meta });
                 }
                 BatchRecord::State { spec, buf } => {
                     let sz = state_size(&self.model, *spec).map_err(|e| {
@@ -893,10 +1600,9 @@ impl MjBatch {
                             buf.len()
                         )));
                     }
-                    resolved.push(ResolvedRecord::State {
+                    self.rollout_descs.push(RecordDesc::State {
                         spec: *spec,
                         row_len: sz,
-                        buf,
                     });
                 }
             }
@@ -906,257 +1612,136 @@ impl MjBatch {
             return Ok(0);
         }
 
-        let (sim_ranges, pos_ranges) = partition_ids(ids, self.nsim, self.nthread);
-        let p = sim_ranges.len();
+        let pos0_hi = ids.map_or(self.shard0_hi, |sel| {
+            sel.partition_point(|&id| id < self.shard0_hi)
+        });
 
-        // Split record buffers into `p` disjoint per-chunk mutable slices.
-        let mut per_chunk_records: Vec<Vec<RecordChunk<'_>>> =
-            (0..p).map(|_| Vec::with_capacity(resolved.len())).collect();
-        for rec in resolved {
-            match rec {
-                ResolvedRecord::Field { meta, buf } => {
-                    let parts = buf.split_ranges_mut(nstep * meta.size, &pos_ranges);
-                    for (t, part) in parts.into_iter().enumerate() {
-                        per_chunk_records[t].push(RecordChunk::Field { meta, buf: part });
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut any_worker_work = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let mut cursor = pos0_hi;
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                let has_work = prepare_shard_common(
+                    &mut shard,
+                    ids,
+                    &mut cursor,
+                    true,
+                    self.nstate,
+                    &self.state,
+                    &self.warning,
+                    &self.expanded,
+                );
+                if !has_work {
+                    continue;
+                }
+                any_worker_work = true;
+                let count = shard.pos_hi - shard.pos_lo;
+                if let Some(cbuf) = ctrl_slice {
+                    let ctrl_needed = count * nstep * ncontrol;
+                    if ctrl_needed > 0 {
+                        if shard.ctrl_buf.len() < ctrl_needed {
+                            shard.ctrl_buf.resize(ctrl_needed, 0.0 as Real);
+                        }
+                        let ctrl_lo = shard.pos_lo * nstep * ncontrol;
+                        shard.ctrl_buf[..ctrl_needed]
+                            .copy_from_slice(&cbuf[ctrl_lo..ctrl_lo + ctrl_needed]);
                     }
                 }
-                ResolvedRecord::State { spec, row_len, buf } => {
-                    let parts = split_slice_ranges(buf, nstep * row_len, &pos_ranges);
-                    for (t, part) in parts.into_iter().enumerate() {
-                        per_chunk_records[t].push(RecordChunk::State {
-                            spec,
-                            row_len,
-                            buf: part,
-                        });
-                    }
+                prepare_shard_records(&mut shard, &self.rollout_descs, count, nstep);
+            }
+
+            if any_worker_work {
+                let mut flags = 0_u8;
+                if ids.is_some() {
+                    flags |= CMD_HAS_IDS;
                 }
-            }
-        }
-
-        let template = &self.model;
-        let ext_models = &self.ext_models;
-        let persistent = self.persistent;
-        let nstate = self.nstate;
-        let batch_id = self.batch_id;
-
-        let expanded_ro: Vec<(ModelFieldMeta, FieldSlice<'_>)> = self
-            .expanded
-            .iter()
-            .map(|s| (s.meta, s.buf.as_slice()))
-            .collect();
-
-        let state_chunks = split_slice_ranges(&mut self.state, nstate, &sim_ranges);
-        let warning_chunks = split_slice_ranges(&mut self.warning, MJ_NWARNING, &sim_ranges);
-        let status_chunks = split_slice_ranges(&mut self.status, 1, &sim_ranges);
-        let error_chunks = split_slice_ranges(&mut self.errors, 1, &sim_ranges);
-        let current_chunks: Vec<&mut [bool]> = if persistent {
-            split_slice_ranges(&mut self.current, 1, &sim_ranges)
-        } else {
-            (0..p).map(|_| &mut [][..]).collect()
-        };
-
-        let mut output_chunks: Vec<Vec<(DataFieldMeta, FieldSliceMut<'_>)>> = (0..p)
-            .map(|_| Vec::with_capacity(self.outputs.len()))
-            .collect();
-        for out in &mut self.outputs {
-            let parts = out.buf.split_ranges_mut(out.meta.size, &sim_ranges);
-            for (t, part) in parts.into_iter().enumerate() {
-                output_chunks[t].push((out.meta, part));
-            }
-        }
-
-        let mut data_chunks: Vec<&mut [MjData]> = if persistent {
-            split_slice_ranges(&mut self.data, 1, &sim_ranges)
-        } else {
-            self.data[..p].chunks_mut(1).collect()
-        };
-        let mut model_chunks: Vec<Option<&mut MjModel>> = if self.models.is_empty() {
-            (0..p).map(|_| None).collect()
-        } else {
-            self.models[..p].iter_mut().map(Some).collect()
-        };
-
-        let scalars = &self.scalars;
-        let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
-
-        let run_chunk = |sim_range: (usize, usize),
-                         pos_range: (usize, usize),
-                         mut own_model: Option<&mut MjModel>,
-                         d_slice: &mut [MjData],
-                         state_slice: &mut [Real],
-                         warn_slice: &mut [MjWarningStat],
-                         status_slice: &mut [i32],
-                         err_slice: &mut [String],
-                         cur_slice: &mut [bool],
-                         out_slices: &mut [(DataFieldMeta, FieldSliceMut<'_>)],
-                         rec_slices: &mut [RecordChunk<'_>]| {
-            let _guard = ActiveBatchGuard::enter(batch_id);
-            let sim_lo = sim_range.0;
-            let (pos_lo, pos_hi) = pos_range;
-
-            for j in pos_lo..pos_hi {
-                let i = ids.map_or(j, |s| s[j]);
-                let local_i = i - sim_lo;
-                let local_j = j - pos_lo;
-                status_slice[local_i] = 0;
-
-                let d = if persistent {
-                    &mut d_slice[local_i]
-                } else {
-                    &mut d_slice[0]
-                };
-
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    let m: &MjModel = if !ext_models.is_empty() {
-                        &ext_models[i]
-                    } else if let Some(ref mut own) = own_model {
-                        for &(meta, src) in &expanded_ro {
-                            copy_model_field_in(own, meta, src, i);
-                        }
-                        scalars[i].apply(own);
-                        own
-                    } else {
-                        template
-                    };
-
-                    assert_runtime_persistent(persistent, m, sleep_or_ipc);
-
-                    let row = &mut state_slice[local_i * nstate..(local_i + 1) * nstate];
-                    d.set_state(m, row, StateSpec::INTEGRATION)
-                        .expect("valid integration state");
-                    d.warning.copy_from_slice(
-                        &warn_slice[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING],
-                    );
-
-                    let init_warnings = warning_count(d);
-                    let mut stopped = false;
-                    for k in 0..nstep {
-                        if !stopped {
-                            if let Some(cbuf) = ctrl_slice {
-                                let crow = j * nstep + k;
-                                let csub = &cbuf[crow * ncontrol..(crow + 1) * ncontrol];
-                                d.set_state(m, csub, ctrl_spec)
-                                    .expect("valid rollout control slice");
-                            }
-                            step(m, d);
-                        }
-                        let rec_row = local_j * nstep + k;
-                        for rc in rec_slices.iter_mut() {
-                            match rc {
-                                RecordChunk::Field { meta, buf } => {
-                                    if stopped {
-                                        buf.copy_row_from_prev(rec_row, rec_row - 1, meta.size);
-                                    } else {
-                                        copy_data_field_out(d, *meta, buf, rec_row);
-                                    }
-                                }
-                                RecordChunk::State { spec, row_len, buf } => {
-                                    let rlen = *row_len;
-                                    if rlen > 0 {
-                                        if stopped {
-                                            let prev_lo = (rec_row - 1) * rlen;
-                                            let prev_hi = prev_lo + rlen;
-                                            buf.copy_within(prev_lo..prev_hi, rec_row * rlen);
-                                        } else {
-                                            d.get_state_into(
-                                                m,
-                                                &mut buf[rec_row * rlen..(rec_row + 1) * rlen],
-                                                *spec,
-                                            )
-                                            .expect("valid rollout state spec");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        stopped = stopped || warning_count(d) > init_warnings;
-                    }
-
-                    d.get_state_into(m, row, StateSpec::INTEGRATION)
-                        .expect("valid integration state");
-                    warn_slice[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING]
-                        .copy_from_slice(&d.warning);
-                    for (meta, obuf) in out_slices.iter_mut() {
-                        copy_data_field_out(d, *meta, obuf, local_i);
-                    }
-                    if persistent {
-                        cur_slice[local_i] = false;
-                    }
-                }));
-
-                match res {
-                    Ok(()) => err_slice[local_i].clear(),
-                    Err(payload) => {
-                        let reset_m: &MjModel = if !ext_models.is_empty() {
-                            &ext_models[i]
-                        } else if let Some(ref own) = own_model {
-                            own
-                        } else {
-                            template
-                        };
-                        reset_data(reset_m, d);
-                        if persistent {
-                            cur_slice[local_i] = false;
-                        }
-                        status_slice[local_i] = 1;
-                        err_slice[local_i] = panic_to_string(&*payload);
-                    }
+                if ctrl_slice.is_some() {
+                    flags |= CMD_HAS_CTRL;
                 }
-            }
-        };
-
-        if cfg!(target_arch = "wasm32") || p == 1 {
-            run_chunk(
-                sim_ranges[0],
-                pos_ranges[0],
-                model_chunks.remove(0),
-                data_chunks.remove(0),
-                state_chunks.into_iter().next().expect("chunk 0"),
-                warning_chunks.into_iter().next().expect("chunk 0"),
-                status_chunks.into_iter().next().expect("chunk 0"),
-                error_chunks.into_iter().next().expect("chunk 0"),
-                current_chunks.into_iter().next().expect("chunk 0"),
-                &mut output_chunks.remove(0),
-                &mut per_chunk_records.remove(0),
-            );
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let items: Vec<_> = sim_ranges
-                    .into_iter()
-                    .zip(pos_ranges)
-                    .zip(model_chunks)
-                    .zip(data_chunks)
-                    .zip(state_chunks)
-                    .zip(warning_chunks)
-                    .zip(status_chunks)
-                    .zip(error_chunks)
-                    .zip(current_chunks)
-                    .zip(output_chunks)
-                    .zip(per_chunk_records)
-                    .collect();
-                std::thread::scope(|scope| {
-                    let mut iter = items.into_iter();
-                    let first = iter.next().expect("p >= 2");
-                    let mut handles = Vec::with_capacity(p - 1);
-                    for ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) in
-                        iter
-                    {
-                        handles.push(scope.spawn(move || {
-                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
-                        }));
-                    }
-                    let ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), mut os), mut rs) =
-                        first;
-                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, &mut os, &mut rs);
-                    for h in handles {
-                        h.join().expect("batch worker thread");
-                    }
+                pool.dispatch(PoolCmd {
+                    generation: 0,
+                    task: PoolTask::Rollout,
+                    nstep,
+                    stage: Stage::None,
+                    flags,
+                    ctrl_spec,
+                    ncontrol,
                 });
             }
         }
 
-        Ok(self.count_failures(ids))
+        let shard0_fail = if pos0_hi > 0 {
+            exec_rollout_shard0(
+                self.batch_id,
+                self.persistent,
+                self.nstate,
+                nstep,
+                ids,
+                0,
+                pos0_hi,
+                ctrl_slice,
+                ctrl_spec,
+                ncontrol,
+                &self.rollout_descs,
+                records,
+                &self.model,
+                &self.ext_models,
+                &mut self.own_model0,
+                &self.expanded,
+                &self.scalars,
+                &mut self.data0,
+                &mut self.current0,
+                &mut self.state,
+                &mut self.warning,
+                &mut self.status,
+                &mut self.errors,
+                &mut self.outputs,
+            )
+        } else {
+            0
+        };
+        if shard0_fail > 0 {
+            self.has_any_error = true;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker_fail = if any_worker_work && let Some(pool) = &self.pool {
+            pool.wait_done();
+            let mut failed = 0_usize;
+            for shard_arc in &pool.shards {
+                let shard = lock_unpoison(shard_arc);
+                if shard.pos_lo == shard.pos_hi {
+                    continue;
+                }
+                failed += copy_back_shard_common(
+                    &shard,
+                    ids,
+                    self.nstate,
+                    &mut self.state,
+                    &mut self.warning,
+                    &mut self.status,
+                    &mut self.errors,
+                    &mut self.outputs,
+                    &mut self.has_any_error,
+                );
+                copy_back_shard_records(&shard, ids, nstep, records);
+            }
+            failed
+        } else {
+            0
+        };
+        #[cfg(target_arch = "wasm32")]
+        let worker_fail = 0_usize;
+
+        let total_fail = shard0_fail + worker_fail;
+        if self.has_any_error && total_fail == 0 {
+            self.has_any_error = self.errors.iter().any(|e| !e.is_empty());
+        }
+
+        Ok(total_fail)
     }
 
     /// Run `func(&MjModel, &mut MjData, sim_index)` in parallel on selected simulations
@@ -1186,7 +1771,7 @@ impl MjBatch {
             return Ok(0);
         }
 
-        let (sim_ranges, pos_ranges) = partition_ids(ids, self.nsim, self.nthread);
+        let (sim_ranges, pos_ranges) = partition_static_shards(ids, self.nsim, self.nthread);
         let p = sim_ranges.len();
 
         let template = &self.model;
@@ -1207,22 +1792,6 @@ impl MjBatch {
         let warning_chunks = split_slice_ranges(&mut self.warning, MJ_NWARNING, &sim_ranges);
         let status_chunks = split_slice_ranges(&mut self.status, 1, &sim_ranges);
         let error_chunks = split_slice_ranges(&mut self.errors, 1, &sim_ranges);
-        let current_chunks: Vec<&mut [bool]> = if persistent {
-            split_slice_ranges(&mut self.current, 1, &sim_ranges)
-        } else {
-            (0..p).map(|_| &mut [][..]).collect()
-        };
-
-        let mut data_chunks: Vec<&mut [MjData]> = if persistent {
-            split_slice_ranges(&mut self.data, 1, &sim_ranges)
-        } else {
-            self.data[..p].chunks_mut(1).collect()
-        };
-        let mut model_chunks: Vec<Option<&mut MjModel>> = if self.models.is_empty() {
-            (0..p).map(|_| None).collect()
-        } else {
-            self.models[..p].iter_mut().map(Some).collect()
-        };
 
         let run_chunk = |sim_range: (usize, usize),
                          pos_range: (usize, usize),
@@ -1308,39 +1877,68 @@ impl MjBatch {
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
-                model_chunks.remove(0),
-                data_chunks.remove(0),
+                self.own_model0.as_mut(),
+                &mut self.data0,
                 state_chunks.into_iter().next().expect("chunk 0"),
                 warning_chunks.into_iter().next().expect("chunk 0"),
                 status_chunks.into_iter().next().expect("chunk 0"),
                 error_chunks.into_iter().next().expect("chunk 0"),
-                current_chunks.into_iter().next().expect("chunk 0"),
+                &mut self.current0,
             );
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let items: Vec<_> = sim_ranges
-                    .into_iter()
-                    .zip(pos_ranges)
-                    .zip(model_chunks)
-                    .zip(data_chunks)
-                    .zip(state_chunks)
-                    .zip(warning_chunks)
-                    .zip(status_chunks)
-                    .zip(error_chunks)
-                    .zip(current_chunks)
+                let pool = self.pool.as_ref().expect("worker pool when p >= 2");
+                let mut state_iter = state_chunks.into_iter();
+                let mut warn_iter = warning_chunks.into_iter();
+                let mut status_iter = status_chunks.into_iter();
+                let mut err_iter = error_chunks.into_iter();
+
+                let state0 = state_iter.next().expect("chunk 0");
+                let warn0 = warn_iter.next().expect("chunk 0");
+                let status0 = status_iter.next().expect("chunk 0");
+                let err0 = err_iter.next().expect("chunk 0");
+
+                let own0 = self.own_model0.as_mut();
+                let data0 = &mut self.data0;
+                let cur0 = &mut self.current0;
+                let sim_range0 = sim_ranges[0];
+                let pos_range0 = pos_ranges[0];
+
+                let items: Vec<_> = pool
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .zip(state_iter)
+                    .zip(warn_iter)
+                    .zip(status_iter)
+                    .zip(err_iter)
                     .collect();
+
                 std::thread::scope(|scope| {
-                    let mut iter = items.into_iter();
-                    let first = iter.next().expect("p >= 2");
-                    let mut handles = Vec::with_capacity(p - 1);
-                    for ((((((((sr, pr), om), ds), ss), ws), st), es), cs) in iter {
+                    let mut handles = Vec::with_capacity(items.len());
+                    for (((((w, shard_arc), ss), ws), st), es) in items {
+                        let sr = sim_ranges[w + 1];
+                        let pr = pos_ranges[w + 1];
+                        if pr.0 == pr.1 {
+                            continue;
+                        }
                         handles.push(scope.spawn(move || {
-                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
+                            let mut shard = lock_unpoison(shard_arc);
+                            let WorkerShard {
+                                own_model,
+                                data,
+                                current,
+                                ..
+                            } = &mut *shard;
+                            run_chunk(sr, pr, own_model.as_mut(), data, ss, ws, st, es, current);
                         }));
                     }
-                    let ((((((((sr, pr), om), ds), ss), ws), st), es), cs) = first;
-                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs);
+                    if pos_range0.0 < pos_range0.1 {
+                        run_chunk(
+                            sim_range0, pos_range0, own0, data0, state0, warn0, status0, err0, cur0,
+                        );
+                    }
                     for h in handles {
                         h.join().expect("batch worker thread");
                     }
@@ -1348,7 +1946,13 @@ impl MjBatch {
             }
         }
 
-        Ok(self.count_failures(ids))
+        let nfail = self.count_failures(ids);
+        if nfail > 0 {
+            self.has_any_error = true;
+        } else if self.has_any_error {
+            self.has_any_error = self.errors.iter().any(|e| !e.is_empty());
+        }
+        Ok(nfail)
     }
 
     /// Materialize simulation `sim`'s [`MjModel`] (template + per-simulation expanded fields and
@@ -1399,13 +2003,22 @@ impl MjBatch {
                 self.nsim
             )));
         }
-        if dst.nbuffer != self.data[0].nbuffer || dst.narena != self.data[0].narena {
+        if dst.nbuffer != self.data0[0].nbuffer || dst.narena != self.data0[0].narena {
             return Err(BatchError::InvalidArgument(
                 "get_data: data sizes differ from the batch's".to_owned(),
             ));
         }
         if self.persistent {
-            dst.clone_from(&self.data[sim]);
+            if sim < self.shard0_hi {
+                dst.clone_from(&self.data0[sim]);
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(pool) = &self.pool {
+                    let (t, local_i) = shard_of_sim(self.nsim, self.nthread, sim);
+                    let shard = lock_unpoison(&pool.shards[t - 1]);
+                    dst.clone_from(&shard.data[local_i]);
+                }
+            }
         }
         dst.set_state(
             &self.model,
@@ -1500,305 +2113,136 @@ impl MjBatch {
         nstep: usize,
         stage: Stage,
         keys: Option<&[Option<usize>]>,
-        _groups: u32,
     ) -> usize {
         let n = ids.map_or(self.nsim, <[usize]>::len);
         if n == 0 {
             return 0;
         }
-        let (sim_ranges, pos_ranges) = partition_ids(ids, self.nsim, self.nthread);
-        let p = sim_ranges.len();
 
-        let template = &self.model;
-        let ext_models = &self.ext_models;
-        let persistent = self.persistent;
-        let nstate = self.nstate;
-        let input_adr = self.input_adr;
-        let input_end = self.input_end;
-        let batch_id = self.batch_id;
-        let scalars = &self.scalars;
-        let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
+        let pos0_hi = ids.map_or(self.shard0_hi, |sel| {
+            sel.partition_point(|&id| id < self.shard0_hi)
+        });
 
-        // Snapshot whether each simulation's expanded fields match `applied` before launching.
-        let mut expanded_matches_applied = if persistent && op == BatchOp::Step {
-            let mut flags = vec![true; self.nsim];
-            for slot in &self.expanded {
-                if let Some(ref app) = slot.applied {
-                    for j in 0..n {
-                        let i = ids.map_or(j, |s| s[j]);
-                        if flags[i] && slot.buf.row_differs_from(app, i, slot.meta.size) {
-                            flags[i] = false;
-                        }
-                    }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut any_worker_work = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let mut cursor = pos0_hi;
+            let copy_in_state = op != BatchOp::Reset;
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                let has_work = prepare_shard_common(
+                    &mut shard,
+                    ids,
+                    &mut cursor,
+                    copy_in_state,
+                    self.nstate,
+                    &self.state,
+                    &self.warning,
+                    &self.expanded,
+                );
+                if !has_work {
+                    continue;
+                }
+                any_worker_work = true;
+                if let Some(ks) = keys {
+                    let pos_lo = shard.pos_lo;
+                    let pos_hi = shard.pos_hi;
+                    shard.keys_buf.clear();
+                    shard.keys_buf.extend_from_slice(&ks[pos_lo..pos_hi]);
                 }
             }
-            flags
-        } else {
-            Vec::new()
-        };
-        let exp_match_ref = &expanded_matches_applied;
 
-        // Split disjoint borrows of `slot.buf` (shared) and `slot.applied` (mutable per-chunk).
-        let mut expanded_ro: Vec<(ModelFieldMeta, FieldSlice<'_>)> =
-            Vec::with_capacity(self.expanded.len());
-        let mut applied_chunks: Vec<Vec<(ModelFieldMeta, FieldSliceMut<'_>)>> =
-            (0..p).map(|_| Vec::new()).collect();
-        for slot in &mut self.expanded {
-            expanded_ro.push((slot.meta, slot.buf.as_slice()));
-            if persistent && let Some(ref mut app) = slot.applied {
-                let parts = app.split_ranges_mut(slot.meta.size, &sim_ranges);
-                for (t, part) in parts.into_iter().enumerate() {
-                    applied_chunks[t].push((slot.meta, part));
+            if any_worker_work {
+                let mut flags = 0_u8;
+                if ids.is_some() {
+                    flags |= CMD_HAS_IDS;
                 }
-            }
-        }
-
-        let state_chunks = split_slice_ranges(&mut self.state, nstate, &sim_ranges);
-        let warning_chunks = split_slice_ranges(&mut self.warning, MJ_NWARNING, &sim_ranges);
-        let status_chunks = split_slice_ranges(&mut self.status, 1, &sim_ranges);
-        let error_chunks = split_slice_ranges(&mut self.errors, 1, &sim_ranges);
-        let current_chunks: Vec<&mut [bool]> = if persistent {
-            split_slice_ranges(&mut self.current, 1, &sim_ranges)
-        } else {
-            (0..p).map(|_| &mut [][..]).collect()
-        };
-        let mut loaded_chunks: Vec<&mut [Real]> = if persistent {
-            self.loaded[..p].iter_mut().map(Vec::as_mut_slice).collect()
-        } else {
-            (0..p).map(|_| &mut [][..]).collect()
-        };
-
-        let mut output_chunks: Vec<Vec<(DataFieldMeta, FieldSliceMut<'_>)>> = (0..p)
-            .map(|_| Vec::with_capacity(self.outputs.len()))
-            .collect();
-        for out in &mut self.outputs {
-            let parts = out.buf.split_ranges_mut(out.meta.size, &sim_ranges);
-            for (t, part) in parts.into_iter().enumerate() {
-                output_chunks[t].push((out.meta, part));
-            }
-        }
-
-        let mut data_chunks: Vec<&mut [MjData]> = if persistent {
-            split_slice_ranges(&mut self.data, 1, &sim_ranges)
-        } else {
-            self.data[..p].chunks_mut(1).collect()
-        };
-        let mut model_chunks: Vec<Option<&mut MjModel>> = if self.models.is_empty() {
-            (0..p).map(|_| None).collect()
-        } else {
-            self.models[..p].iter_mut().map(Some).collect()
-        };
-
-        let run_chunk =
-            |sim_range: (usize, usize),
-             pos_range: (usize, usize),
-             mut own_model: Option<&mut MjModel>,
-             d_slice: &mut [MjData],
-             state_slice: &mut [Real],
-             warn_slice: &mut [MjWarningStat],
-             status_slice: &mut [i32],
-             err_slice: &mut [String],
-             cur_slice: &mut [bool],
-             loaded_row: &mut [Real],
-             out_slices: &mut [(DataFieldMeta, FieldSliceMut<'_>)],
-             app_slices: &mut [(ModelFieldMeta, FieldSliceMut<'_>)]| {
-                let _guard = ActiveBatchGuard::enter(batch_id);
-                let sim_lo = sim_range.0;
-                let (pos_lo, pos_hi) = pos_range;
-
-                for j in pos_lo..pos_hi {
-                    let i = ids.map_or(j, |s| s[j]);
-                    let local_i = i - sim_lo;
-                    status_slice[local_i] = 0;
-
-                    let d = if persistent {
-                        &mut d_slice[local_i]
-                    } else {
-                        &mut d_slice[0]
-                    };
-
-                    let res = catch_unwind(AssertUnwindSafe(|| {
-                        let m: &MjModel = if !ext_models.is_empty() {
-                            &ext_models[i]
-                        } else if let Some(ref mut own) = own_model {
-                            for &(meta, src) in &expanded_ro {
-                                copy_model_field_in(own, meta, src, i);
-                            }
-                            scalars[i].apply(own);
-                            own
-                        } else {
-                            template
-                        };
-
-                        assert_runtime_persistent(persistent, m, sleep_or_ipc);
-
-                        let row = &mut state_slice[local_i * nstate..(local_i + 1) * nstate];
-                        let continues = if op == BatchOp::Step
-                            && persistent
-                            && cur_slice[local_i]
-                            && m.opt.integrator != (Integrator::Rk4 as i32)
-                            && m.callbacks.is_empty()
-                            && exp_match_ref.get(i).copied().unwrap_or(false)
-                        {
-                            d.get_state_into(m, loaded_row, StateSpec::INTEGRATION)
-                                .expect("valid integration state");
-                            let asleep =
-                                (m.opt.enableflags & EnableFlags::SLEEP.bits().cast_signed()) != 0
-                                    && i64::from(d.ntree_awake) < m.ntree;
-                            let end = if asleep {
-                                input_adr + usize::try_from(m.nu).unwrap_or(0)
-                            } else {
-                                input_end
-                            };
-                            let head_eq = loaded_row[..input_adr]
-                                .iter()
-                                .zip(&row[..input_adr])
-                                .all(|(a, b)| a.to_bits() == b.to_bits());
-                            let tail_eq = loaded_row[end..nstate]
-                                .iter()
-                                .zip(&row[end..nstate])
-                                .all(|(a, b)| a.to_bits() == b.to_bits());
-                            head_eq && tail_eq
-                        } else {
-                            false
-                        };
-
-                        if op == BatchOp::Reset {
-                            if let Some(k) = keys.and_then(|ks| ks[j]) {
-                                reset_data_keyframe(m, d, k);
-                            } else {
-                                reset_data(m, d);
-                            }
-                        } else {
-                            d.set_state(m, row, StateSpec::INTEGRATION)
-                                .expect("valid integration state");
-                            d.warning.copy_from_slice(
-                                &warn_slice[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING],
-                            );
-                        }
-
-                        match op {
-                            BatchOp::Step => {
-                                let mut k = 0_usize;
-                                if continues {
-                                    d.timer[TimerType::Step as usize].number += 1;
-                                    step2(m, d);
-                                    k = 1;
-                                }
-                                while k < nstep {
-                                    step(m, d);
-                                    k += 1;
-                                }
-                                forward_stage(m, d, stage);
-                            }
-                            BatchOp::Forward | BatchOp::Reset => {
-                                forward_stage(m, d, stage);
-                            }
-                        }
-
-                        d.get_state_into(m, row, StateSpec::INTEGRATION)
-                            .expect("valid integration state");
-                        warn_slice[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING]
-                            .copy_from_slice(&d.warning);
-                        for (meta, obuf) in out_slices.iter_mut() {
-                            copy_data_field_out(d, *meta, obuf, local_i);
-                        }
-                        if persistent {
-                            let is_cur = (stage as i32) >= (Stage::Vel as i32);
-                            cur_slice[local_i] = is_cur;
-                            if is_cur {
-                                for (slot_idx, (meta, abuf)) in app_slices.iter_mut().enumerate() {
-                                    abuf.copy_row_from_slice(
-                                        local_i,
-                                        expanded_ro[slot_idx].1,
-                                        i,
-                                        meta.size,
-                                    );
-                                }
-                            }
-                        }
-                    }));
-
-                    match res {
-                        Ok(()) => err_slice[local_i].clear(),
-                        Err(payload) => {
-                            let reset_m: &MjModel = if !ext_models.is_empty() {
-                                &ext_models[i]
-                            } else if let Some(ref own) = own_model {
-                                own
-                            } else {
-                                template
-                            };
-                            reset_data(reset_m, d);
-                            if persistent {
-                                cur_slice[local_i] = false;
-                            }
-                            status_slice[local_i] = 1;
-                            err_slice[local_i] = panic_to_string(&*payload);
-                        }
-                    }
+                if keys.is_some() {
+                    flags |= CMD_HAS_KEYS;
                 }
-            };
-
-        if cfg!(target_arch = "wasm32") || p == 1 {
-            run_chunk(
-                sim_ranges[0],
-                pos_ranges[0],
-                model_chunks.remove(0),
-                data_chunks.remove(0),
-                state_chunks.into_iter().next().expect("chunk 0"),
-                warning_chunks.into_iter().next().expect("chunk 0"),
-                status_chunks.into_iter().next().expect("chunk 0"),
-                error_chunks.into_iter().next().expect("chunk 0"),
-                current_chunks.into_iter().next().expect("chunk 0"),
-                loaded_chunks.remove(0),
-                &mut output_chunks.remove(0),
-                &mut applied_chunks.remove(0),
-            );
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let items: Vec<_> = sim_ranges
-                    .into_iter()
-                    .zip(pos_ranges)
-                    .zip(model_chunks)
-                    .zip(data_chunks)
-                    .zip(state_chunks)
-                    .zip(warning_chunks)
-                    .zip(status_chunks)
-                    .zip(error_chunks)
-                    .zip(current_chunks)
-                    .zip(loaded_chunks)
-                    .zip(output_chunks)
-                    .zip(applied_chunks)
-                    .collect();
-                std::thread::scope(|scope| {
-                    let mut iter = items.into_iter();
-                    let first = iter.next().expect("p >= 2");
-                    let mut handles = Vec::with_capacity(p - 1);
-                    for (
-                        ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os),
-                        mut aps,
-                    ) in iter
-                    {
-                        handles.push(scope.spawn(move || {
-                            run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
-                        }));
-                    }
-                    let (
-                        ((((((((((sr, pr), om), ds), ss), ws), st), es), cs), lr), mut os),
-                        mut aps,
-                    ) = first;
-                    run_chunk(sr, pr, om, ds, ss, ws, st, es, cs, lr, &mut os, &mut aps);
-                    for h in handles {
-                        h.join().expect("batch worker thread");
-                    }
+                pool.dispatch(PoolCmd {
+                    generation: 0,
+                    task: PoolTask::Op(op),
+                    nstep,
+                    stage,
+                    flags,
+                    ctrl_spec: StateSpec::from_bits_retain(0),
+                    ncontrol: 0,
                 });
             }
         }
 
-        expanded_matches_applied.clear();
-        self.count_failures(ids)
+        let shard0_fail = if pos0_hi > 0 {
+            exec_op_shard0(
+                self.batch_id,
+                self.persistent,
+                self.nstate,
+                self.input_adr,
+                self.input_end,
+                op,
+                nstep,
+                stage,
+                ids,
+                keys,
+                0,
+                pos0_hi,
+                &self.model,
+                &self.ext_models,
+                &mut self.own_model0,
+                &mut self.expanded,
+                &self.scalars,
+                &mut self.data0,
+                &mut self.current0,
+                &mut self.loaded0,
+                &mut self.state,
+                &mut self.warning,
+                &mut self.status,
+                &mut self.errors,
+                &mut self.outputs,
+            )
+        } else {
+            0
+        };
+        if shard0_fail > 0 {
+            self.has_any_error = true;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker_fail = if any_worker_work && let Some(pool) = &self.pool {
+            pool.wait_done();
+            let mut failed = 0_usize;
+            for shard_arc in &pool.shards {
+                let shard = lock_unpoison(shard_arc);
+                if shard.pos_lo == shard.pos_hi {
+                    continue;
+                }
+                failed += copy_back_shard_common(
+                    &shard,
+                    ids,
+                    self.nstate,
+                    &mut self.state,
+                    &mut self.warning,
+                    &mut self.status,
+                    &mut self.errors,
+                    &mut self.outputs,
+                    &mut self.has_any_error,
+                );
+            }
+            failed
+        } else {
+            0
+        };
+        #[cfg(target_arch = "wasm32")]
+        let worker_fail = 0_usize;
+
+        let total_fail = shard0_fail + worker_fail;
+        if self.has_any_error && total_fail == 0 {
+            self.has_any_error = self.errors.iter().any(|e| !e.is_empty());
+        }
+
+        total_fail
     }
 
     fn run_set_const_round(
@@ -1810,10 +2254,20 @@ impl MjBatch {
         if n == 0 {
             return (0, BTreeSet::new());
         }
-        if self.models.is_empty() {
-            self.models = (0..self.nthread).map(|_| self.model.clone()).collect();
+        if self.own_model0.is_none() {
+            self.own_model0 = Some(self.model.clone());
         }
-        let (sim_ranges, pos_ranges) = partition_ids(ids, self.nsim, self.nthread);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            for shard_arc in &pool.shards {
+                let mut shard = lock_unpoison(shard_arc);
+                if shard.own_model.is_none() {
+                    shard.own_model = Some(self.model.clone());
+                }
+            }
+        }
+
+        let (sim_ranges, pos_ranges) = partition_static_shards(ids, self.nsim, self.nthread);
         let p = sim_ranges.len();
 
         let template = &self.model;
@@ -1838,18 +2292,6 @@ impl MjBatch {
         let scalar_chunks = split_slice_ranges(&mut self.scalars, 1, &sim_ranges);
         let status_chunks = split_slice_ranges(&mut self.status, 1, &sim_ranges);
         let error_chunks = split_slice_ranges(&mut self.errors, 1, &sim_ranges);
-        let current_chunks: Vec<&mut [bool]> = if persistent {
-            split_slice_ranges(&mut self.current, 1, &sim_ranges)
-        } else {
-            (0..p).map(|_| &mut [][..]).collect()
-        };
-
-        let mut data_chunks: Vec<&mut MjData> = if persistent {
-            self.scratch[..p].iter_mut().collect()
-        } else {
-            self.data[..p].iter_mut().collect()
-        };
-        let mut model_chunks: Vec<&mut MjModel> = self.models[..p].iter_mut().collect();
 
         let run_chunk = |sim_range: (usize, usize),
                          pos_range: (usize, usize),
@@ -1928,42 +2370,89 @@ impl MjBatch {
         };
 
         if cfg!(target_arch = "wasm32") || p == 1 {
+            let own0 = self.own_model0.as_mut().expect("own_model0");
+            let d0 = if persistent {
+                self.scratch0.as_mut().expect("scratch0")
+            } else {
+                &mut self.data0[0]
+            };
             run_chunk(
                 sim_ranges[0],
                 pos_ranges[0],
-                model_chunks.remove(0),
-                data_chunks.remove(0),
+                own0,
+                d0,
                 &mut expanded_chunks.remove(0),
                 scalar_chunks.into_iter().next().expect("chunk 0"),
                 status_chunks.into_iter().next().expect("chunk 0"),
                 error_chunks.into_iter().next().expect("chunk 0"),
-                current_chunks.into_iter().next().expect("chunk 0"),
+                &mut self.current0,
             );
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let items: Vec<_> = sim_ranges
-                    .into_iter()
-                    .zip(pos_ranges)
-                    .zip(model_chunks)
-                    .zip(data_chunks)
-                    .zip(expanded_chunks)
-                    .zip(scalar_chunks)
-                    .zip(status_chunks)
-                    .zip(error_chunks)
-                    .zip(current_chunks)
+                let pool = self.pool.as_ref().expect("worker pool when p >= 2");
+                let mut exp_iter = expanded_chunks.into_iter();
+                let mut sc_iter = scalar_chunks.into_iter();
+                let mut st_iter = status_chunks.into_iter();
+                let mut err_iter = error_chunks.into_iter();
+
+                let mut exp0 = exp_iter.next().expect("chunk 0");
+                let scalars0 = sc_iter.next().expect("chunk 0");
+                let status0 = st_iter.next().expect("chunk 0");
+                let err0 = err_iter.next().expect("chunk 0");
+
+                let own0 = self.own_model0.as_mut().expect("own_model0");
+                let d0 = if persistent {
+                    self.scratch0.as_mut().expect("scratch0")
+                } else {
+                    &mut self.data0[0]
+                };
+                let cur0 = &mut self.current0;
+                let sim_range0 = sim_ranges[0];
+                let pos_range0 = pos_ranges[0];
+
+                let items: Vec<_> = pool
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .zip(exp_iter)
+                    .zip(sc_iter)
+                    .zip(st_iter)
+                    .zip(err_iter)
                     .collect();
+
                 std::thread::scope(|scope| {
-                    let mut iter = items.into_iter();
-                    let first = iter.next().expect("p >= 2");
-                    let mut handles = Vec::with_capacity(p - 1);
-                    for ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) in iter {
+                    let mut handles = Vec::with_capacity(items.len());
+                    for (((((w, shard_arc), mut ex), sc), st), es) in items {
+                        let sr = sim_ranges[w + 1];
+                        let pr = pos_ranges[w + 1];
+                        if pr.0 == pr.1 {
+                            continue;
+                        }
                         handles.push(scope.spawn(move || {
-                            run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
+                            let mut shard = lock_unpoison(shard_arc);
+                            let WorkerShard {
+                                own_model,
+                                data,
+                                scratch_data,
+                                current,
+                                ..
+                            } = &mut *shard;
+                            let own = own_model.as_mut().expect("shard own_model");
+                            let d = if persistent {
+                                scratch_data.as_mut().expect("shard scratch_data")
+                            } else {
+                                &mut data[0]
+                            };
+                            run_chunk(sr, pr, own, d, &mut ex, sc, st, es, current);
                         }));
                     }
-                    let ((((((((sr, pr), om), ds), mut ex), sc), st), es), cs) = first;
-                    run_chunk(sr, pr, om, ds, &mut ex, sc, st, es, cs);
+                    if pos_range0.0 < pos_range0.1 {
+                        run_chunk(
+                            sim_range0, pos_range0, own0, d0, &mut exp0, scalars0, status0, err0,
+                            cur0,
+                        );
+                    }
                     for h in handles {
                         h.join().expect("batch worker thread");
                     }
@@ -1978,32 +2467,738 @@ impl MjBatch {
     }
 }
 
-/// Partition `0..n` (call positions) and `0..nsim` (simulation indices) into `p = min(n, nthread)`
-/// strictly disjoint contiguous ranges, taking advantage of `ids` being sorted & unique.
-fn partition_ids(ids: Option<&[usize]>, nsim: usize, nthread: usize) -> PartitionRanges {
-    let n = ids.map_or(nsim, <[usize]>::len);
+// ------------------------------------ Shard 0 & Worker Helpers -----------------------------------
+
+fn expanded_matches_applied_at(expanded: &[ExpandedSlot], row_idx: usize) -> bool {
+    for slot in expanded {
+        if let Some(ref app) = slot.applied
+            && slot.buf.row_differs_from(app, row_idx, slot.meta.size)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shard_expanded_matches_applied(
+    expanded_bufs: &[(ModelFieldMeta, FieldData)],
+    applied_bufs: &[FieldData],
+    row_idx: usize,
+) -> bool {
+    for ((meta, expanded_buf), applied_buf) in expanded_bufs.iter().zip(applied_bufs) {
+        if expanded_buf.row_differs_from(applied_buf, row_idx, meta.size) {
+            return false;
+        }
+    }
+    true
+}
+
+fn state_matches_for_continuation(
+    m: &MjModel,
+    d: &MjData,
+    row: &[Real],
+    loaded: &mut [Real],
+    input_adr: usize,
+    input_end: usize,
+    nstate: usize,
+) -> bool {
+    d.get_state_into(m, loaded, StateSpec::INTEGRATION)
+        .expect("valid integration state");
+    let asleep = (m.opt.enableflags & EnableFlags::SLEEP.bits().cast_signed()) != 0
+        && i64::from(d.ntree_awake) < m.ntree;
+    let end = if asleep {
+        input_adr + usize::try_from(m.nu).unwrap_or(0)
+    } else {
+        input_end
+    };
+    let head_eq = loaded[..input_adr]
+        .iter()
+        .zip(&row[..input_adr])
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    let tail_eq = loaded[end..nstate]
+        .iter()
+        .zip(&row[end..nstate])
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    head_eq && tail_eq
+}
+
+fn run_single_op(
+    op: BatchOp,
+    nstep: usize,
+    stage: Stage,
+    m: &MjModel,
+    d: &mut MjData,
+    row: &mut [Real],
+    warn_row: &mut [MjWarningStat],
+    key: Option<usize>,
+    continues: bool,
+) {
+    if op == BatchOp::Reset {
+        if let Some(k) = key {
+            reset_data_keyframe(m, d, k);
+        } else {
+            reset_data(m, d);
+        }
+    } else {
+        d.set_state(m, row, StateSpec::INTEGRATION)
+            .expect("valid integration state");
+        d.warning.copy_from_slice(warn_row);
+    }
+
+    match op {
+        BatchOp::Step => {
+            let mut k = 0_usize;
+            if continues {
+                d.timer[TimerType::Step as usize].number += 1;
+                step2(m, d);
+                k = 1;
+            }
+            while k < nstep {
+                step(m, d);
+                k += 1;
+            }
+            forward_stage(m, d, stage);
+        }
+        BatchOp::Forward | BatchOp::Reset => {
+            forward_stage(m, d, stage);
+        }
+    }
+
+    d.get_state_into(m, row, StateSpec::INTEGRATION)
+        .expect("valid integration state");
+    warn_row.copy_from_slice(&d.warning);
+}
+
+fn record_field_substep(
+    d: &MjData,
+    meta: DataFieldMeta,
+    buf: &mut FieldData,
+    rec_row: usize,
+    stopped: bool,
+) {
+    let mut slice = buf.as_slice_mut();
+    if stopped {
+        slice.copy_row_from_prev(rec_row, rec_row - 1, meta.size);
+    } else {
+        copy_data_field_out(d, meta, &mut slice, rec_row);
+    }
+}
+
+fn record_state_substep(
+    m: &MjModel,
+    d: &MjData,
+    spec: StateSpec,
+    row_len: usize,
+    buf: &mut [Real],
+    rec_row: usize,
+    stopped: bool,
+) {
+    if row_len == 0 {
+        return;
+    }
+    if stopped {
+        let prev_lo = (rec_row - 1) * row_len;
+        buf.copy_within(prev_lo..prev_lo + row_len, rec_row * row_len);
+    } else {
+        d.get_state_into(
+            m,
+            &mut buf[rec_row * row_len..(rec_row + 1) * row_len],
+            spec,
+        )
+        .expect("valid rollout state spec");
+    }
+}
+
+/// Execute `step` / `forward` / `reset` in-place for shard 0 (`0..shard0_hi`) with zero copies
+/// and zero heap allocations.
+fn exec_op_shard0(
+    batch_id: u64,
+    persistent: bool,
+    nstate: usize,
+    input_adr: usize,
+    input_end: usize,
+    op: BatchOp,
+    nstep: usize,
+    stage: Stage,
+    ids: Option<&[usize]>,
+    keys: Option<&[Option<usize>]>,
+    pos_lo: usize,
+    pos_hi: usize,
+    template: &MjModel,
+    ext_models: &[Arc<MjModel>],
+    own_model0: &mut Option<MjModel>,
+    expanded: &mut [ExpandedSlot],
+    scalars: &[SetConstScalars],
+    data0: &mut [MjData],
+    current0: &mut [bool],
+    loaded0: &mut [Real],
+    state: &mut [Real],
+    warning: &mut [MjWarningStat],
+    status: &mut [i32],
+    errors: &mut [String],
+    outputs: &mut [OutputSlot],
+) -> usize {
+    let _guard = ActiveBatchGuard::enter(batch_id);
+    let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
+    let mut nfail = 0_usize;
+
+    for j in pos_lo..pos_hi {
+        let i = ids.map_or(j, |s| s[j]);
+        status[i] = 0;
+
+        let d = if persistent {
+            &mut data0[i]
+        } else {
+            &mut data0[0]
+        };
+        let key = keys.and_then(|ks| ks[j]);
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let m: &MjModel = if !ext_models.is_empty() {
+                &ext_models[i]
+            } else if !expanded.is_empty()
+                && let Some(own) = own_model0.as_mut()
+            {
+                for slot in &*expanded {
+                    copy_model_field_in(own, slot.meta, slot.buf.as_slice(), i);
+                }
+                scalars[i].apply(own);
+                own
+            } else {
+                template
+            };
+
+            assert_runtime_persistent(persistent, m, sleep_or_ipc);
+
+            let row = &mut state[i * nstate..(i + 1) * nstate];
+            let warn_row = &mut warning[i * MJ_NWARNING..(i + 1) * MJ_NWARNING];
+            let continues = op == BatchOp::Step
+                && persistent
+                && current0[i]
+                && m.opt.integrator != (Integrator::Rk4 as i32)
+                && m.callbacks.is_empty()
+                && expanded_matches_applied_at(expanded, i)
+                && state_matches_for_continuation(m, d, row, loaded0, input_adr, input_end, nstate);
+
+            run_single_op(op, nstep, stage, m, d, row, warn_row, key, continues);
+
+            for out in &mut *outputs {
+                let mut slice = out.buf.as_slice_mut();
+                copy_data_field_out(d, out.meta, &mut slice, i);
+            }
+            if persistent {
+                let is_cur = (stage as i32) >= (Stage::Vel as i32);
+                current0[i] = is_cur;
+                if is_cur {
+                    for slot in &mut *expanded {
+                        if let Some(app) = &mut slot.applied {
+                            app.copy_range_from(
+                                i * slot.meta.size,
+                                &slot.buf,
+                                i * slot.meta.size,
+                                slot.meta.size,
+                            );
+                        }
+                    }
+                }
+            }
+        }));
+
+        match res {
+            Ok(()) => {
+                if !errors[i].is_empty() {
+                    errors[i].clear();
+                }
+            }
+            Err(payload) => {
+                let reset_m: &MjModel = if !ext_models.is_empty() {
+                    &ext_models[i]
+                } else if let Some(own) = own_model0.as_ref() {
+                    own
+                } else {
+                    template
+                };
+                reset_data(reset_m, d);
+                if persistent {
+                    current0[i] = false;
+                }
+                status[i] = 1;
+                errors[i] = panic_to_string(&*payload);
+                nfail += 1;
+            }
+        }
+    }
+    nfail
+}
+
+/// Execute `rollout` in-place for shard 0 (`0..shard0_hi`) with zero copies and zero heap
+/// allocations.
+fn exec_rollout_shard0(
+    batch_id: u64,
+    persistent: bool,
+    nstate: usize,
+    nstep: usize,
+    ids: Option<&[usize]>,
+    pos_lo: usize,
+    pos_hi: usize,
+    ctrl_slice: Option<&[Real]>,
+    ctrl_spec: StateSpec,
+    ncontrol: usize,
+    rollout_descs: &[RecordDesc],
+    records: &mut [BatchRecord<'_>],
+    template: &MjModel,
+    ext_models: &[Arc<MjModel>],
+    own_model0: &mut Option<MjModel>,
+    expanded: &[ExpandedSlot],
+    scalars: &[SetConstScalars],
+    data0: &mut [MjData],
+    current0: &mut [bool],
+    state: &mut [Real],
+    warning: &mut [MjWarningStat],
+    status: &mut [i32],
+    errors: &mut [String],
+    outputs: &mut [OutputSlot],
+) -> usize {
+    let _guard = ActiveBatchGuard::enter(batch_id);
+    let sleep_or_ipc = (EnableFlags::SLEEP | EnableFlags::IPC).bits().cast_signed();
+    let mut nfail = 0_usize;
+
+    for j in pos_lo..pos_hi {
+        let i = ids.map_or(j, |s| s[j]);
+        status[i] = 0;
+
+        let d = if persistent {
+            &mut data0[i]
+        } else {
+            &mut data0[0]
+        };
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let m: &MjModel = if !ext_models.is_empty() {
+                &ext_models[i]
+            } else if !expanded.is_empty()
+                && let Some(own) = own_model0.as_mut()
+            {
+                for slot in expanded {
+                    copy_model_field_in(own, slot.meta, slot.buf.as_slice(), i);
+                }
+                scalars[i].apply(own);
+                own
+            } else {
+                template
+            };
+
+            assert_runtime_persistent(persistent, m, sleep_or_ipc);
+
+            let row = &mut state[i * nstate..(i + 1) * nstate];
+            let warn_row = &mut warning[i * MJ_NWARNING..(i + 1) * MJ_NWARNING];
+            d.set_state(m, row, StateSpec::INTEGRATION)
+                .expect("valid integration state");
+            d.warning.copy_from_slice(warn_row);
+
+            let init_warnings = warning_count(d);
+            let mut stopped = false;
+            for k in 0..nstep {
+                if !stopped {
+                    if let Some(cbuf) = ctrl_slice {
+                        let crow = j * nstep + k;
+                        let csub = &cbuf[crow * ncontrol..(crow + 1) * ncontrol];
+                        d.set_state(m, csub, ctrl_spec)
+                            .expect("valid rollout control slice");
+                    }
+                    step(m, d);
+                }
+                let rec_row = j * nstep + k;
+                for (desc, rec) in rollout_descs.iter().zip(records.iter_mut()) {
+                    match (desc, rec) {
+                        (RecordDesc::Field { meta }, BatchRecord::Field { buf, .. }) => {
+                            record_field_substep(d, *meta, buf, rec_row, stopped);
+                        }
+                        (RecordDesc::State { spec, row_len }, BatchRecord::State { buf, .. }) => {
+                            record_state_substep(m, d, *spec, *row_len, buf, rec_row, stopped);
+                        }
+                        _ => unreachable!("rollout_descs matches records"),
+                    }
+                }
+                stopped = stopped || warning_count(d) > init_warnings;
+            }
+
+            d.get_state_into(m, row, StateSpec::INTEGRATION)
+                .expect("valid integration state");
+            warn_row.copy_from_slice(&d.warning);
+            for out in &mut *outputs {
+                let mut slice = out.buf.as_slice_mut();
+                copy_data_field_out(d, out.meta, &mut slice, i);
+            }
+            if persistent {
+                current0[i] = false;
+            }
+        }));
+
+        match res {
+            Ok(()) => {
+                if !errors[i].is_empty() {
+                    errors[i].clear();
+                }
+            }
+            Err(payload) => {
+                let reset_m: &MjModel = if !ext_models.is_empty() {
+                    &ext_models[i]
+                } else if let Some(own) = own_model0.as_ref() {
+                    own
+                } else {
+                    template
+                };
+                reset_data(reset_m, d);
+                if persistent {
+                    current0[i] = false;
+                }
+                status[i] = 1;
+                errors[i] = panic_to_string(&*payload);
+                nfail += 1;
+            }
+        }
+    }
+    nfail
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_shard_common(
+    shard: &mut WorkerShard,
+    ids: Option<&[usize]>,
+    cursor: &mut usize,
+    copy_in_state: bool,
+    nstate: usize,
+    state: &[Real],
+    warning: &[MjWarningStat],
+    expanded: &[ExpandedSlot],
+) -> bool {
+    let sim_lo = shard.sim_lo;
+    let sim_hi = shard.sim_hi;
+    let shard_len = sim_hi - sim_lo;
+    let (pos_lo, pos_hi) = if let Some(sel) = ids {
+        let lo = *cursor;
+        let hi = lo + sel[lo..].partition_point(|&id| id < sim_hi);
+        *cursor = hi;
+        (lo, hi)
+    } else {
+        (sim_lo, sim_hi)
+    };
+    shard.pos_lo = pos_lo;
+    shard.pos_hi = pos_hi;
+    shard.fail_count = 0;
+    if pos_lo == pos_hi {
+        return false;
+    }
+
+    if let Some(sel) = ids {
+        shard.ids_buf.clear();
+        shard.ids_buf.extend_from_slice(&sel[pos_lo..pos_hi]);
+    }
+
+    if copy_in_state {
+        if let Some(sel) = ids {
+            for &i in &sel[pos_lo..pos_hi] {
+                let local_i = i - sim_lo;
+                if nstate > 0 {
+                    shard.state_buf[local_i * nstate..(local_i + 1) * nstate]
+                        .copy_from_slice(&state[i * nstate..(i + 1) * nstate]);
+                }
+                shard.warning_buf[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING]
+                    .copy_from_slice(&warning[i * MJ_NWARNING..(i + 1) * MJ_NWARNING]);
+            }
+        } else {
+            if nstate > 0 {
+                shard.state_buf[..shard_len * nstate]
+                    .copy_from_slice(&state[sim_lo * nstate..sim_hi * nstate]);
+            }
+            shard.warning_buf[..shard_len * MJ_NWARNING]
+                .copy_from_slice(&warning[sim_lo * MJ_NWARNING..sim_hi * MJ_NWARNING]);
+        }
+    }
+
+    for (slot_idx, slot) in expanded.iter().enumerate() {
+        let sz = slot.meta.size;
+        if sz == 0 {
+            continue;
+        }
+        if let Some(sel) = ids {
+            for &i in &sel[pos_lo..pos_hi] {
+                let local_i = i - sim_lo;
+                shard.expanded_bufs[slot_idx].1.copy_range_from(
+                    local_i * sz,
+                    &slot.buf,
+                    i * sz,
+                    sz,
+                );
+            }
+        } else {
+            shard.expanded_bufs[slot_idx].1.copy_range_from(
+                0,
+                &slot.buf,
+                sim_lo * sz,
+                shard_len * sz,
+            );
+        }
+    }
+
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_shard_records(
+    shard: &mut WorkerShard,
+    rollout_descs: &[RecordDesc],
+    count: usize,
+    nstep: usize,
+) {
+    shard.rec_active_len = rollout_descs.len();
+    for (r, &desc) in rollout_descs.iter().enumerate() {
+        match desc {
+            RecordDesc::Field { meta } => {
+                let needed = count * nstep * meta.size;
+                if r < shard.rec_bufs.len() {
+                    match &mut shard.rec_bufs[r] {
+                        ShardRecordBuf::Field {
+                            meta: slot_meta,
+                            buf,
+                        } if buf.kind() == meta.kind => {
+                            *slot_meta = meta;
+                            buf.ensure_len(needed);
+                        }
+                        slot => {
+                            *slot = ShardRecordBuf::Field {
+                                meta,
+                                buf: FieldData::zeros(meta.kind, needed),
+                            };
+                        }
+                    }
+                } else {
+                    shard.rec_bufs.push(ShardRecordBuf::Field {
+                        meta,
+                        buf: FieldData::zeros(meta.kind, needed),
+                    });
+                }
+            }
+            RecordDesc::State { spec, row_len } => {
+                let needed = count * nstep * row_len;
+                if r < shard.rec_bufs.len() {
+                    match &mut shard.rec_bufs[r] {
+                        ShardRecordBuf::State {
+                            spec: slot_spec,
+                            row_len: slot_rlen,
+                            buf,
+                        } => {
+                            *slot_spec = spec;
+                            *slot_rlen = row_len;
+                            if buf.len() < needed {
+                                buf.resize(needed, 0.0 as Real);
+                            }
+                        }
+                        slot @ ShardRecordBuf::Field { .. } => {
+                            *slot = ShardRecordBuf::State {
+                                spec,
+                                row_len,
+                                buf: vec![0.0 as Real; needed],
+                            };
+                        }
+                    }
+                } else {
+                    shard.rec_bufs.push(ShardRecordBuf::State {
+                        spec,
+                        row_len,
+                        buf: vec![0.0 as Real; needed],
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_back_shard_common(
+    shard: &WorkerShard,
+    ids: Option<&[usize]>,
+    nstate: usize,
+    state: &mut [Real],
+    warning: &mut [MjWarningStat],
+    status: &mut [i32],
+    errors: &mut [String],
+    outputs: &mut [OutputSlot],
+    has_any_error: &mut bool,
+) -> usize {
+    let sim_lo = shard.sim_lo;
+    let sim_hi = shard.sim_hi;
+    let shard_len = sim_hi - sim_lo;
+
+    if ids.is_none() && shard.fail_count == 0 {
+        if nstate > 0 {
+            state[sim_lo * nstate..sim_hi * nstate]
+                .copy_from_slice(&shard.state_buf[..shard_len * nstate]);
+        }
+        warning[sim_lo * MJ_NWARNING..sim_hi * MJ_NWARNING]
+            .copy_from_slice(&shard.warning_buf[..shard_len * MJ_NWARNING]);
+        status[sim_lo..sim_hi].fill(0);
+        if *has_any_error {
+            for e in &mut errors[sim_lo..sim_hi] {
+                if !e.is_empty() {
+                    e.clear();
+                }
+            }
+        }
+        for (out_idx, out) in outputs.iter_mut().enumerate() {
+            let sz = out.meta.size;
+            if sz > 0 {
+                out.buf.copy_range_from(
+                    sim_lo * sz,
+                    &shard.output_bufs[out_idx].1,
+                    0,
+                    shard_len * sz,
+                );
+            }
+        }
+    } else {
+        let count = shard.pos_hi - shard.pos_lo;
+        for local_j in 0..count {
+            let i = ids.map_or(sim_lo + local_j, |sel| sel[shard.pos_lo + local_j]);
+            let local_i = i - sim_lo;
+            let st = shard.status_buf[local_i];
+            status[i] = st;
+            if st == 0 {
+                if nstate > 0 {
+                    state[i * nstate..(i + 1) * nstate].copy_from_slice(
+                        &shard.state_buf[local_i * nstate..(local_i + 1) * nstate],
+                    );
+                }
+                warning[i * MJ_NWARNING..(i + 1) * MJ_NWARNING].copy_from_slice(
+                    &shard.warning_buf[local_i * MJ_NWARNING..(local_i + 1) * MJ_NWARNING],
+                );
+                if *has_any_error && !errors[i].is_empty() {
+                    errors[i].clear();
+                }
+                for (out_idx, out) in outputs.iter_mut().enumerate() {
+                    let sz = out.meta.size;
+                    if sz > 0 {
+                        out.buf.copy_range_from(
+                            i * sz,
+                            &shard.output_bufs[out_idx].1,
+                            local_i * sz,
+                            sz,
+                        );
+                    }
+                }
+            } else {
+                errors[i].clone_from(&shard.error_buf[local_i]);
+                *has_any_error = true;
+            }
+        }
+    }
+
+    shard.fail_count
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_back_shard_records(
+    shard: &WorkerShard,
+    ids: Option<&[usize]>,
+    nstep: usize,
+    records: &mut [BatchRecord<'_>],
+) {
+    let pos_lo = shard.pos_lo;
+    let count = shard.pos_hi - pos_lo;
+    let active_recs = &shard.rec_bufs[..shard.rec_active_len];
+
+    if shard.fail_count == 0 {
+        for (src_rec, dst_rec) in active_recs.iter().zip(records.iter_mut()) {
+            match (src_rec, dst_rec) {
+                (
+                    ShardRecordBuf::Field { meta, buf: src_buf },
+                    BatchRecord::Field { buf: dst_buf, .. },
+                ) => {
+                    let total = count * nstep * meta.size;
+                    dst_buf.copy_range_from(pos_lo * nstep * meta.size, src_buf, 0, total);
+                }
+                (
+                    ShardRecordBuf::State {
+                        row_len,
+                        buf: src_buf,
+                        ..
+                    },
+                    BatchRecord::State { buf: dst_buf, .. },
+                ) => {
+                    let total = count * nstep * *row_len;
+                    if total > 0 {
+                        let dst_lo = pos_lo * nstep * *row_len;
+                        dst_buf[dst_lo..dst_lo + total].copy_from_slice(&src_buf[..total]);
+                    }
+                }
+                _ => unreachable!("shard rec_bufs matches records"),
+            }
+        }
+    } else {
+        let sim_lo = shard.sim_lo;
+        for local_j in 0..count {
+            let j = pos_lo + local_j;
+            let i = ids.map_or(sim_lo + local_j, |sel| sel[j]);
+            let local_i = i - sim_lo;
+            if shard.status_buf[local_i] != 0 {
+                continue;
+            }
+            for (src_rec, dst_rec) in active_recs.iter().zip(records.iter_mut()) {
+                match (src_rec, dst_rec) {
+                    (
+                        ShardRecordBuf::Field { meta, buf: src_buf },
+                        BatchRecord::Field { buf: dst_buf, .. },
+                    ) => {
+                        let stride = nstep * meta.size;
+                        dst_buf.copy_range_from(j * stride, src_buf, local_j * stride, stride);
+                    }
+                    (
+                        ShardRecordBuf::State {
+                            row_len,
+                            buf: src_buf,
+                            ..
+                        },
+                        BatchRecord::State { buf: dst_buf, .. },
+                    ) => {
+                        let stride = nstep * *row_len;
+                        if stride > 0 {
+                            dst_buf[j * stride..(j + 1) * stride].copy_from_slice(
+                                &src_buf[local_j * stride..(local_j + 1) * stride],
+                            );
+                        }
+                    }
+                    _ => unreachable!("shard rec_bufs matches records"),
+                }
+            }
+        }
+    }
+}
+
+/// Partition `0..nsim` by static shard boundaries and map sorted `ids` into per-shard position
+/// intervals covering `0..n`.
+fn partition_static_shards(ids: Option<&[usize]>, nsim: usize, nthread: usize) -> PartitionRanges {
     let p = if cfg!(target_arch = "wasm32") {
         1
     } else {
-        n.min(nthread).max(1)
+        nthread
     };
     let mut sim_ranges = Vec::with_capacity(p);
     let mut pos_ranges = Vec::with_capacity(p);
+    let mut cursor = 0_usize;
     for t in 0..p {
-        let pos_lo = t * n / p;
-        let pos_hi = (t + 1) * n / p;
-        let sim_lo = if t == 0 {
-            0
+        let (sim_lo, sim_hi) = shard_bounds(nsim, p, t);
+        let (pos_lo, pos_hi) = if let Some(sel) = ids {
+            let lo = cursor;
+            let hi = lo + sel[lo..].partition_point(|&id| id < sim_hi);
+            cursor = hi;
+            (lo, hi)
         } else {
-            ids.map_or(pos_lo, |s| s[pos_lo])
+            (sim_lo, sim_hi)
         };
-        let sim_hi = if t + 1 == p {
-            nsim
-        } else {
-            ids.map_or(pos_hi, |s| s[pos_hi])
-        };
-        pos_ranges.push((pos_lo, pos_hi));
         sim_ranges.push((sim_lo, sim_hi));
+        pos_ranges.push((pos_lo, pos_hi));
     }
     (sim_ranges, pos_ranges)
 }

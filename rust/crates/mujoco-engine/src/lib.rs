@@ -16,6 +16,7 @@ pub mod math;
 pub mod metric;
 pub mod passive;
 pub mod ray;
+pub(crate) mod scratch;
 pub mod sensor;
 pub mod setconst;
 pub mod sleep;
