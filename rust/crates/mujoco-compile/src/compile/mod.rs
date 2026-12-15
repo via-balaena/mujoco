@@ -745,13 +745,63 @@ pub fn compile_spec_with_warnings(
     // Set compiled constant fields.
     set_compiled_const(&mut m, &mut data);
 
-    // Initialize default key_plastic entries from reset plastic state if any.
+    // Validate explicit sleep policies against multi-tree tendons (matching `engine_setconst.c:710-719`).
+    for i in 0..m.ntendon as usize {
+        let treenum = m.tendon_treenum[i];
+        if treenum < 2 {
+            continue;
+        }
+        let has_stiff = m.tendon_stiffness[i] != 0.0
+            || m.tendon_stiffnesspoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)]
+                .iter()
+                .any(|&v| v != 0.0);
+        let has_damp = m.tendon_damping[i] != 0.0
+            || m.tendon_dampingpoly[MJ_NPOLY * i..MJ_NPOLY * (i + 1)]
+                .iter()
+                .any(|&v| v != 0.0);
+        if treenum == 2 && !has_stiff && !has_damp {
+            continue;
+        }
+        let t_start = m.tendon_adr[i] as usize;
+        let t_end = t_start + (m.tendon_num[i] as usize);
+        for j in t_start..t_end {
+            let objid = m.wrap_objid[j];
+            if objid < 0 {
+                continue;
+            }
+            let bid = match WrapType::try_from(m.wrap_type[j]) {
+                Ok(WrapType::Joint) => m.jnt_bodyid[objid as usize],
+                Ok(WrapType::Site) => m.site_bodyid[objid as usize],
+                Ok(WrapType::Sphere | WrapType::Cylinder | WrapType::Spool) => {
+                    m.geom_bodyid[objid as usize]
+                }
+                _ => continue,
+            };
+            let tid = m.body_treeid[bid as usize];
+            if tid >= 0 {
+                let pol = m.tree_sleep_policy[tid as usize];
+                if pol == (SleepPolicy::Allowed as i32) || pol == (SleepPolicy::Init as i32) {
+                    if treenum > 2 {
+                        return Err(SpecError::new(format!(
+                            "tree {tid} connected to tendon {i} which spans more than 2 trees, sleeping not allowed"
+                        )));
+                    }
+                    return Err(SpecError::new(format!(
+                        "tree {tid} connected to tendon {i} with non-zero stiffness or damping, sleeping not allowed"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Initialize default or short key_plastic entries from reset plastic state if any.
     if m.nplastic > 0 && nkey > 0 {
         let np = m.nplastic as usize;
         reset_data(&m, &mut data);
         for k in 0..nkey {
-            if work.keys[k].plastic.is_empty() {
-                m.key_plastic[k * np..(k + 1) * np].copy_from_slice(&data.plastic[..np]);
+            let have = work.keys[k].plastic.len().min(np);
+            if have < np {
+                m.key_plastic[k * np + have..(k + 1) * np].copy_from_slice(&data.plastic[have..np]);
             }
         }
     }
@@ -2284,6 +2334,17 @@ fn copy_objects(
     }
 
     // 12. Keyframes.
+    {
+        let mut key_names = std::collections::HashSet::new();
+        for key in &spec.keys {
+            if !key.name.is_empty() && !key_names.insert(key.name.as_str()) {
+                return Err(SpecError::new(format!(
+                    "repeated name '{}' in key",
+                    key.name
+                )));
+            }
+        }
+    }
     let nq = m.nq as usize;
     let nv = m.nv as usize;
     let na = m.na as usize;
@@ -2362,13 +2423,13 @@ fn copy_objects(
             continue;
         }
 
-        if key.qpos.is_empty() {
-            for k in 0..nq {
-                m.key_qpos[i * nq + k] = m.qpos0[k];
-            }
-        } else if key.qpos.len() == nq {
-            for k in 0..nq {
+        if key.qpos.len() <= nq {
+            let have = key.qpos.len();
+            for k in 0..have {
                 m.key_qpos[i * nq + k] = f64_to_real(key.qpos[k]);
+            }
+            for k in have..nq {
+                m.key_qpos[i * nq + k] = m.qpos0[k];
             }
         } else {
             return Err(SpecError::new(format!(
@@ -2379,42 +2440,61 @@ fn copy_objects(
         }
 
         if !key.qvel.is_empty() {
-            if key.qvel.len() != nv {
+            if key.qvel.len() > nv {
                 return Err(SpecError::new(format!(
-                    "keyframe '{}': invalid qvel size",
-                    key.name
+                    "keyframe '{}': invalid qvel size (expected {nv}, got {})",
+                    key.name,
+                    key.qvel.len()
                 )));
             }
-            for k in 0..nv {
+            for k in 0..key.qvel.len() {
                 m.key_qvel[i * nv + k] = f64_to_real(key.qvel[k]);
             }
         }
 
         if !key.act.is_empty() {
-            if key.act.len() != na {
+            if key.act.len() > na {
                 return Err(SpecError::new(format!(
-                    "keyframe '{}': invalid act size",
-                    key.name
+                    "keyframe '{}': invalid act size (expected {na}, got {})",
+                    key.name,
+                    key.act.len()
                 )));
             }
-            for k in 0..na {
+            for k in 0..key.act.len() {
                 m.key_act[i * na + k] = f64_to_real(key.act[k]);
             }
         }
 
-        if nmocap > 0 {
-            if key.mpos.is_empty() {
-                for b in 0..m.nbody as usize {
-                    let mid = m.body_mocapid[b];
-                    if mid >= 0 {
-                        let mu = mid as usize;
-                        m.key_mpos[i * 3 * nmocap + 3 * mu..i * 3 * nmocap + 3 * (mu + 1)]
-                            .copy_from_slice(&m.body_pos[3 * b..3 * (b + 1)]);
-                    }
-                }
-            } else if key.mpos.len() == 3 * nmocap {
-                for k in 0..3 * nmocap {
+        if nmocap == 0 {
+            if !key.mpos.is_empty() {
+                return Err(SpecError::new(format!(
+                    "keyframe '{}': invalid mpos size",
+                    key.name
+                )));
+            }
+            if !key.mquat.is_empty() {
+                return Err(SpecError::new(format!(
+                    "keyframe '{}': invalid mquat size",
+                    key.name
+                )));
+            }
+        } else {
+            if key.mpos.len() <= 3 * nmocap
+                && (key.mpos.len() == 3 * nmocap || key.mpos.len() / 3 < nmocap)
+            {
+                let have_mc = key.mpos.len() / 3;
+                for k in 0..key.mpos.len() {
                     m.key_mpos[i * 3 * nmocap + k] = f64_to_real(key.mpos[k]);
+                }
+                if have_mc < nmocap {
+                    for b in 0..m.nbody as usize {
+                        let mid = m.body_mocapid[b];
+                        if mid >= 0 && (mid as usize) >= have_mc {
+                            let mu = mid as usize;
+                            m.key_mpos[i * 3 * nmocap + 3 * mu..i * 3 * nmocap + 3 * (mu + 1)]
+                                .copy_from_slice(&m.body_pos[3 * b..3 * (b + 1)]);
+                        }
+                    }
                 }
             } else {
                 return Err(SpecError::new(format!(
@@ -2423,17 +2503,11 @@ fn copy_objects(
                 )));
             }
 
-            if key.mquat.is_empty() {
-                for b in 0..m.nbody as usize {
-                    let mid = m.body_mocapid[b];
-                    if mid >= 0 {
-                        let mu = mid as usize;
-                        m.key_mquat[i * 4 * nmocap + 4 * mu..i * 4 * nmocap + 4 * (mu + 1)]
-                            .copy_from_slice(&m.body_quat[4 * b..4 * (b + 1)]);
-                    }
-                }
-            } else if key.mquat.len() == 4 * nmocap {
-                for mu in 0..nmocap {
+            if key.mquat.len() <= 4 * nmocap
+                && (key.mquat.len() == 4 * nmocap || key.mquat.len() / 4 < nmocap)
+            {
+                let have_mc = key.mquat.len() / 4;
+                for mu in 0..have_mc {
                     let mut q = [
                         key.mquat[4 * mu],
                         key.mquat[4 * mu + 1],
@@ -2445,6 +2519,16 @@ fn copy_objects(
                         m.key_mquat[i * 4 * nmocap + 4 * mu + k] = f64_to_real(q[k]);
                     }
                 }
+                if have_mc < nmocap {
+                    for b in 0..m.nbody as usize {
+                        let mid = m.body_mocapid[b];
+                        if mid >= 0 && (mid as usize) >= have_mc {
+                            let mu = mid as usize;
+                            m.key_mquat[i * 4 * nmocap + 4 * mu..i * 4 * nmocap + 4 * (mu + 1)]
+                                .copy_from_slice(&m.body_quat[4 * b..4 * (b + 1)]);
+                        }
+                    }
+                }
             } else {
                 return Err(SpecError::new(format!(
                     "keyframe '{}': invalid mquat size",
@@ -2454,25 +2538,27 @@ fn copy_objects(
         }
 
         if !key.ctrl.is_empty() {
-            if key.ctrl.len() != nu {
+            if key.ctrl.len() > nu {
                 return Err(SpecError::new(format!(
-                    "keyframe '{}': invalid ctrl size",
-                    key.name
+                    "keyframe '{}': invalid ctrl size (expected {nu}, got {})",
+                    key.name,
+                    key.ctrl.len()
                 )));
             }
-            for k in 0..nu {
+            for k in 0..key.ctrl.len() {
                 m.key_ctrl[i * nu + k] = f64_to_real(key.ctrl[k]);
             }
         }
 
         if !key.plastic.is_empty() {
-            if key.plastic.len() != nplastic {
+            if key.plastic.len() > nplastic {
                 return Err(SpecError::new(format!(
-                    "keyframe '{}': invalid plastic size",
-                    key.name
+                    "keyframe '{}': invalid plastic size (expected {nplastic}, got {})",
+                    key.name,
+                    key.plastic.len()
                 )));
             }
-            for k in 0..nplastic {
+            for k in 0..key.plastic.len() {
                 m.key_plastic[i * nplastic + k] = f64_to_real(key.plastic[k]);
             }
         }

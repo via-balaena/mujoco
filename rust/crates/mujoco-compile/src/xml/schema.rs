@@ -2403,7 +2403,6 @@ fn build_mjcf_schema() -> MjcfSchema {
                     "armature",
                     "cranklength",
                     "timeconst",
-                    "tausmooth",
                     "range",
                     "force",
                     "scale",

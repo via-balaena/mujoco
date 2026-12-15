@@ -226,6 +226,7 @@ pub struct CompiledObjects {
     pub numeric_map: HashMap<String, usize>,
     pub text_map: HashMap<String, usize>,
     pub tuple_map: HashMap<String, usize>,
+    pub key_map: HashMap<String, usize>,
     pub warnings: Vec<String>,
 }
 
@@ -235,7 +236,9 @@ fn check_unique(
     name: &str,
     id: usize,
 ) -> Result<(), SpecError> {
-    if !name.is_empty() && map.insert(name.to_owned(), id).is_some() {
+    if name.is_empty() {
+        map.insert(String::new(), id);
+    } else if map.insert(name.to_owned(), id).is_some() {
         return Err(SpecError::new(format!("repeated name '{name}' in {kind}")));
     }
     Ok(())
@@ -273,14 +276,20 @@ pub(crate) fn compile_objects(
 ) -> Result<CompiledObjects, SpecError> {
     let mut out = CompiledObjects::default();
 
-    // Reject blank explicit plugins cleanly (`D-FLEXCOMP-PLUGIN`).
-    for (pi, plug) in spec.plugins.iter().enumerate() {
+    // Reject external C++ plugin declarations (`<extension><plugin>` / implicit `<plugin>`) cleanly.
+    // Pure-Rust MuJoCo does not load dynamic C++ plugin DSOs; runtime Rust plugins are attached via
+    // `MjModel::attach_sdf_plugin`, `MjModel::attach_actuator_plugin`, and `ModelCallbacks`.
+    if let Some((pi, plug)) = spec.plugins.iter().enumerate().next() {
         if plug.plugin_name.is_empty() {
             return Err(SpecError::new(format!(
                 "plugin instance {} ('{}') has empty plugin_name",
                 pi, plug.name
             )));
         }
+        return Err(SpecError::new(format!(
+            "unsupported external plugin '{}' (instance '{}'): dynamic C++ plugins are not supported in pure-Rust mode",
+            plug.plugin_name, plug.name
+        )));
     }
 
     // 1. Pairs (compile + sort by ascending signature, matching `sortid(pairs_, CompareSignature)`).
@@ -653,6 +662,17 @@ pub(crate) fn compile_objects(
                                 t.name
                             )));
                         }
+                        let in_chain = (i > 0 && is_geom(compiled_wraps[i - 1].kind))
+                            || (i + 1 < sz && is_geom(compiled_wraps[i + 1].kind));
+                        if in_chain
+                            && compiled_wraps[i].kind != WrapType::Cylinder
+                            && compiled_wraps[i].kind != WrapType::Spool
+                        {
+                            return Err(SpecError::new(format!(
+                                "tendon '{}' (id = {ti}): geom at pos {i} is in a wrapping chain, which only supports cylinders",
+                                t.name
+                            )));
+                        }
                     }
                     WrapType::Joint | WrapType::None => {
                         return Err(SpecError::new(format!(
@@ -764,7 +784,19 @@ pub(crate) fn compile_objects(
 
         let obj1id = find_eq_obj(&eq.name1)? as i32;
         let obj2id = if eq.name2.is_empty() {
-            if objtype == ObjType::Body { 0 } else { -1 }
+            if objtype == ObjType::Body {
+                0
+            } else if objtype == ObjType::Site
+                && matches!(eq.kind, EqualityType::Connect | EqualityType::Weld)
+            {
+                // `D-SITE-EQ-EMPTY-SITE2`: C leaves `obj2id = -1` and reads `site_xpos[-3..0]` /
+                // `site_bodyid[-1]` out of bounds. Reject empty `site2` cleanly.
+                return Err(SpecError::new(format!(
+                    "site2 is required in site equality constraint {ei}"
+                )));
+            } else {
+                -1
+            }
         } else {
             find_eq_obj(&eq.name2)? as i32
         };
@@ -878,6 +910,12 @@ pub(crate) fn compile_objects(
 
     // 5. Actuators.
     for (ai, a) in spec.actuators.iter().enumerate() {
+        if a.plugin.active {
+            return Err(SpecError::new(format!(
+                "unsupported external actuator plugin '{}' on actuator '{}': dynamic C++ plugins are not supported in pure-Rust mode",
+                a.plugin.plugin_name, a.name
+            )));
+        }
         if a.userdata.len() > tree.nuser.actuator {
             return Err(SpecError::new(format!(
                 "user has more values than nuser_actuator in actuator '{}'",
@@ -1340,9 +1378,6 @@ pub(crate) fn compile_objects(
         if a.nsample > MAX_HISTORY_SAMPLES {
             return Err(SpecError::new("at most 2^24 samples in actuator history"));
         }
-        if a.delay < 0.0 {
-            return Err(SpecError::new("negative delay in actuator"));
-        }
         if !(0..=2).contains(&a.interp) {
             return Err(SpecError::new("interp must be 0, 1, or 2 in actuator"));
         }
@@ -1413,6 +1448,12 @@ pub(crate) fn compile_objects(
 
     // 6. Sensors.
     for (si, s) in spec.sensors.iter().enumerate() {
+        if s.plugin.active || s.kind == SensorType::Plugin {
+            return Err(SpecError::new(format!(
+                "unsupported external sensor plugin '{}' on sensor '{}': dynamic C++ plugins are not supported in pure-Rust mode",
+                s.plugin.plugin_name, s.name
+            )));
+        }
         if s.userdata.len() > tree.nuser.sensor {
             return Err(SpecError::new(
                 "user has more values than nuser_sensor in sensor",
@@ -1448,9 +1489,6 @@ pub(crate) fn compile_objects(
         }
         if s.nsample > MAX_HISTORY_SAMPLES {
             return Err(SpecError::new("at most 2^24 samples in sensor history"));
-        }
-        if s.delay < 0.0 {
-            return Err(SpecError::new("negative delay in sensor"));
         }
         if !(0..=2).contains(&s.interp) {
             return Err(SpecError::new("interp must be 0, 1, or 2 in sensor"));
@@ -1679,6 +1717,41 @@ pub(crate) fn compile_objects(
                         "1st object must differ from 2nd object in geom distance sensor",
                     ));
                 }
+                if (s.objtype == ObjType::Geom
+                    && tree.geoms[objid as usize].kind == GeomType::Hfield)
+                    || (s.reftype == ObjType::Geom
+                        && tree.geoms[refid as usize].kind == GeomType::Hfield)
+                {
+                    return Err(SpecError::new(
+                        "height fields are not supported in geom distance sensors",
+                    ));
+                }
+                if s.objtype == ObjType::Site || s.reftype == ObjType::Site {
+                    let has_geom_kind = |ot: ObjType, oid: i32, kind: GeomType| -> bool {
+                        if ot == ObjType::Geom {
+                            return tree.geoms[oid as usize].kind == kind;
+                        }
+                        if ot == ObjType::Body {
+                            let bid = oid as usize;
+                            return tree.geoms.iter().any(|g| g.bodyid == bid && g.kind == kind);
+                        }
+                        false
+                    };
+                    if has_geom_kind(s.objtype, objid, GeomType::Hfield)
+                        || has_geom_kind(s.reftype, refid, GeomType::Hfield)
+                    {
+                        return Err(SpecError::new(
+                            "height fields are not supported in geom distance sensors",
+                        ));
+                    }
+                    if has_geom_kind(s.objtype, objid, GeomType::Sdf)
+                        || has_geom_kind(s.reftype, refid, GeomType::Sdf)
+                    {
+                        return Err(SpecError::new(
+                            "SDF geoms are not supported with sites in geom distance sensors",
+                        ));
+                    }
+                }
                 match s.kind {
                     SensorType::GeomDist => 1,
                     SensorType::GeomNormal => 3,
@@ -1808,10 +1881,27 @@ pub(crate) fn compile_objects(
         });
     }
 
-    // 9. Tuples.
+    // 9. Tuples (pre-register tuple & key names so self-, forward-tuple, and key references resolve).
+    for (ki, key) in spec.keys.iter().enumerate() {
+        check_unique(&mut out.key_map, "key", &key.name, ki)?;
+    }
     for (ti, tup) in spec.tuples.iter().enumerate() {
-        if tup.objtype.len() != tup.objname.len() {
-            return Err(SpecError::new("tuple objtype/objname length mismatch"));
+        check_unique(&mut out.tuple_map, "tuple", &tup.name, ti)?;
+    }
+    for (ti, tup) in spec.tuples.iter().enumerate() {
+        if tup.objtype.len() != tup.objname.len()
+            || (!tup.objprm.is_empty() && tup.objprm.len() != tup.objtype.len())
+        {
+            return Err(SpecError::new(format!(
+                "tuple '{}' (id = {ti}) has object arrays with different sizes",
+                tup.name
+            )));
+        }
+        if tup.objtype.is_empty() {
+            return Err(SpecError::new(format!(
+                "tuple '{}' (id = {ti}) is empty",
+                tup.name
+            )));
         }
         let n = tup.objtype.len();
         let mut objid = Vec::with_capacity(n);
@@ -1827,7 +1917,6 @@ pub(crate) fn compile_objects(
             objid.push(id);
             objprm.push(tup.objprm.get(i).copied().unwrap_or(0.0));
         }
-        check_unique(&mut out.tuple_map, "tuple", &tup.name, ti)?;
         out.tuples.push(CompiledTuple {
             name: tup.name.clone(),
             objtype: tup.objtype.clone(),
@@ -1868,6 +1957,7 @@ fn lookup_object_id(
         ObjType::Numeric => objs.numeric_map.get(name).copied(),
         ObjType::Text => objs.text_map.get(name).copied(),
         ObjType::Tuple => objs.tuple_map.get(name).copied(),
+        ObjType::Key => objs.key_map.get(name).copied(),
         _ => None,
     }?;
     Some(idx as i32)

@@ -1337,10 +1337,31 @@ pub fn attach_spec(
 
     attach_body_contents_to_frame(target_body, attach_frame, &world_copy, prefix, suffix);
 
+    // Helper to preserve child asset paths when `child` uses a different model/asset directory.
+    let resolve_child_file = |file: &mut String, child_assetdir: &str, parent_assetdir: &str| {
+        if file.is_empty()
+            || crate::vfs::FilePath::new(file).is_abs()
+            || (child.modelfiledir == parent.modelfiledir && child_assetdir == parent_assetdir)
+        {
+            return;
+        }
+        let mut base = crate::vfs::FilePath::new(&child.modelfiledir);
+        if !child_assetdir.is_empty() {
+            base = crate::vfs::FilePath::combine(base.as_str(), child_assetdir);
+        }
+        let combined = crate::vfs::FilePath::combine(base.as_str(), file);
+        combined.as_str().clone_into(file);
+    };
+
     // Copy non-tree assets and objects with affix namespacing.
     for m in &child.meshes {
         let mut nm = m.clone();
         nm.name = apply_affix(&nm.name, prefix, suffix);
+        resolve_child_file(
+            &mut nm.file,
+            &child.compiler.meshdir,
+            &parent.compiler.meshdir,
+        );
         if child_mats.contains(nm.material.as_str()) {
             nm.material = apply_affix(&nm.material, prefix, suffix);
         }
@@ -1349,11 +1370,24 @@ pub fn attach_spec(
     for h in &child.hfields {
         let mut nh = h.clone();
         nh.name = apply_affix(&nh.name, prefix, suffix);
+        resolve_child_file(
+            &mut nh.file,
+            &child.compiler.meshdir,
+            &parent.compiler.meshdir,
+        );
         parent.hfields.push(nh);
     }
     for t in &child.textures {
         let mut nt = t.clone();
         nt.name = apply_affix(&nt.name, prefix, suffix);
+        resolve_child_file(
+            &mut nt.file,
+            &child.compiler.texturedir,
+            &parent.compiler.texturedir,
+        );
+        for cf in &mut nt.cubefiles {
+            resolve_child_file(cf, &child.compiler.texturedir, &parent.compiler.texturedir);
+        }
         parent.textures.push(nt);
     }
     for m in &child.materials {
@@ -1369,6 +1403,11 @@ pub fn attach_spec(
     for s in &child.skins {
         let mut ns = s.clone();
         ns.name = apply_affix(&ns.name, prefix, suffix);
+        resolve_child_file(
+            &mut ns.file,
+            &child.compiler.meshdir,
+            &parent.compiler.meshdir,
+        );
         if child_mats.contains(ns.material.as_str()) {
             ns.material = apply_affix(&ns.material, prefix, suffix);
         }

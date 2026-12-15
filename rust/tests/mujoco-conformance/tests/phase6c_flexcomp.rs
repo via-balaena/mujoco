@@ -1367,11 +1367,11 @@ fn phase6c_safety_divergences_verified() {
         assert_eq!(spec.world.plugin.name, "flexcomp_rigid_plug");
     }
 
-    // 4. D-FLEX-BEND-NONMANIFOLD: 3 triangles sharing an edge with 2D shell bending enabled must
-    // be rejected cleanly instead of silently overwriting `flap.vertices[3]`.
+    // 4. Non-manifold 2D bending mesh (e.g. stitched seam T-junction as in model/flex/bag.xml):
+    // matches upstream C `CreateFlapStencil` safely without panicking or OOB.
     {
         let build_nonmanifold = |elastic2d: i32, young: f64| -> MjSpec {
-            let mut spec = MjSpec::new("d_flex_bend_nonmanifold");
+            let mut spec = MjSpec::new("flex_bend_nonmanifold");
             let mut f = FlexSpec::default();
             f.name = "nonman".to_owned();
             f.dim = 2;
@@ -1393,22 +1393,12 @@ fn phase6c_safety_divergences_verified() {
             spec
         };
 
-        let bad_bend = build_nonmanifold(1, 1e4);
-        assert!(
-            compile_spec(&bad_bend, None).is_err(),
-            "D-FLEX-BEND-NONMANIFOLD must reject non-manifold 2D bending mesh (elastic2d=1)"
-        );
-        let bad_both = build_nonmanifold(3, 1e4);
-        assert!(
-            compile_spec(&bad_both, None).is_err(),
-            "D-FLEX-BEND-NONMANIFOLD must reject non-manifold 2D bending mesh (elastic2d=3)"
-        );
-
-        // Same non-manifold mesh WITHOUT bending (`elastic2d=0`, `young=0`) compiles safely.
-        let ok_nobend = build_nonmanifold(0, 0.0);
-        let m = compile_spec(&ok_nobend, None)
-            .expect("non-manifold 2D flex without bending should still compile");
-        assert_eq!(m.nflex, 1);
-        assert_eq!(m.nflexelem, 3);
+        for elastic2d in [0, 1, 3] {
+            let young = if elastic2d == 0 { 0.0 } else { 1e4 };
+            let m = compile_spec(&build_nonmanifold(elastic2d, young), None)
+                .expect("non-manifold 2D flex must compile safely matching C CreateFlapStencil");
+            assert_eq!(m.nflex, 1);
+            assert_eq!(m.nflexelem, 3);
+        }
     }
 }

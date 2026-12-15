@@ -1,8 +1,5 @@
 //! Flex elasticity, bending, Discrete Elastic Rod, coarse shell cage, and Finite Cell Method
 //! (FCM) numerical kernels (`src/user/user_flexcomp.h` and `src/user/user_flexcomp.cc` port).
-//!
-//! Includes `D-FLEX-BEND-NONMANIFOLD`: rejects non-manifold 2D edges shared by three or more
-//! triangles when constructing flap bending stencils.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -409,18 +406,13 @@ pub(crate) struct StencilFlap {
 }
 
 /// Build edge-to-opposite-vertex flap stencils for a 2D triangle mesh (`CreateFlapStencil`).
-///
-/// Enforces `D-FLEX-BEND-NONMANIFOLD`: when `reject_nonmanifold` is `true`, rejects any edge
-/// shared by 3 or more triangles instead of silently overwriting `flap.vertices[3]`.
 pub(crate) fn create_flap_stencil(
     simplex: &[i32],
     edgeidx: &[i32],
-    reject_nonmanifold: bool,
 ) -> Result<Vec<StencilFlap>, SpecError> {
     let nt = simplex.len() / 3;
     let mut flaps: Vec<StencilFlap> = Vec::new();
     let mut edge_indices: HashMap<(i32, i32), usize> = HashMap::new();
-    let mut edge_count: Vec<usize> = Vec::new();
 
     for t in 0..nt {
         let v = &simplex[3 * t..3 * t + 3];
@@ -431,19 +423,11 @@ pub(crate) fn create_flap_stencil(
             let opp = v[(TRI_EDGE[e][1] + 1) % 3];
 
             let eid = if let Some(&existing) = edge_indices.get(&pair) {
-                edge_count[existing] += 1;
-                if reject_nonmanifold && edge_count[existing] > 2 {
-                    return Err(SpecError::new(format!(
-                        "non-manifold bending edge ({}, {}) shared by {} triangles",
-                        pair.0, pair.1, edge_count[existing]
-                    )));
-                }
                 flaps[existing].vertices[3] = opp;
                 existing
             } else {
                 let ne = flaps.len();
                 edge_indices.insert(pair, ne);
-                edge_count.push(1);
                 flaps.push(StencilFlap {
                     vertices: [pair.0, pair.1, opp, -1],
                 });

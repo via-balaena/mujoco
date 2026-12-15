@@ -481,7 +481,11 @@ where
 {
     let mut map = HashMap::new();
     for (id, name) in names {
-        if !name.is_empty() && map.insert(name.to_owned(), id).is_some() {
+        if name.is_empty() {
+            // Match upstream `mjCModel::ProcessLists` (`ids[type][list[i]->name] = i`):
+            // empty-string lookups resolve to the last unnamed element of the category.
+            map.insert(String::new(), id);
+        } else if map.insert(name.to_owned(), id).is_some() {
             return Err(SpecError::new(format!("repeated name '{name}' in {kind}")));
         }
     }
@@ -1204,7 +1208,10 @@ fn compile_tree_inner(
         }
 
         // Free-joint inertial-frame alignment (phase 1: body + geoms).
-        let align_free = bspec.joints.len() == 1
+        // Skip during `resolve_tree_inertials` (`validate_topology == false`) so `discardvisual`
+        // and `fusestatic` preserve the un-aligned body inertial offset before final compilation.
+        let align_free = validate_topology
+            && bspec.joints.len() == 1
             && bspec.joints[0].kind == JointType::Free
             && bspec.bodies.is_empty()
             && (bspec.joints[0].align == AlignFree::True

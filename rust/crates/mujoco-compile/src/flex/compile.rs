@@ -4,8 +4,6 @@
 //! Includes:
 //! - `D-FLEX-NO-ACTIVE`: computes bounding box and `vert0` directly from `vertxpos` when
 //!   `activelayers == 0` produces an empty flex BVH, instead of dereferencing empty BVH data.
-//! - `D-FLEX-BEND-NONMANIFOLD`: rejects 2D bending meshes where three or more triangles share
-//!   an edge when constructing flap stencils.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -546,7 +544,7 @@ pub(crate) fn create_flex_bvh(
 ///
 /// # Errors
 /// Returns [`SpecError`] if any flex has invalid topology, material/body references, elasticity
-/// parameters, non-manifold bending edges (`D-FLEX-BEND-NONMANIFOLD`), or unsupported node setups.
+/// parameters, or unsupported node setups.
 pub(crate) fn compile_flexes(
     spec: &MjSpec,
     tree: &CompiledTree,
@@ -945,11 +943,9 @@ pub(crate) fn compile_flexes(
         }
         let nedge = edge.len();
 
-        // Flap stencils for 2D flexes (`D-FLEX-BEND-NONMANIFOLD` rejects non-manifold bending edges).
-        let reject_nonmanifold =
-            dim == 2 && fs.young > 0.0 && (fs.elastic2d == 1 || fs.elastic2d == 3) && !interpolated;
+        // Flap stencils for 2D flexes (`CreateFlapStencil`).
         let flaps = if dim == 2 {
-            create_flap_stencil(&elem, &edgeidx, reject_nonmanifold)?
+            create_flap_stencil(&elem, &edgeidx)?
         } else {
             Vec::new()
         };

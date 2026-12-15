@@ -621,16 +621,15 @@ fn box_data(
 
 // --------------------------- Helpers for `make_flexcomp` -----------------------------------------
 
-fn add_slide_joints(body: &mut BodySpec, ndof: usize) {
+fn add_slide_joints(body: &mut BodySpec, ndof: usize, base_joint: &JointSpec) {
     for j in 0..ndof {
         let mut axis = [0.0; 3];
         axis[j] = 1.0;
-        body.add_joint(JointSpec {
-            kind: JointType::Slide,
-            pos: [0.0; 3],
-            axis,
-            ..JointSpec::default()
-        });
+        let mut jnt = base_joint.clone();
+        jnt.kind = JointType::Slide;
+        jnt.pos = [0.0; 3];
+        jnt.axis = axis;
+        body.add_joint(jnt);
     }
 }
 
@@ -649,6 +648,7 @@ fn make_node_body(
     pos: [f64; 3],
     node_mass: f64,
     inertiabox: f64,
+    base_joint: &JointSpec,
 ) -> BodySpec {
     let inert = node_mass * (2.0 * inertiabox * inertiabox) / 3.0;
     let mut pb = BodySpec::new(format!("{flex_name}_{gi}_{gj}_{gk}"));
@@ -657,7 +657,7 @@ fn make_node_body(
     pb.mass = node_mass;
     pb.inertia = [inert; 3];
     pb.explicitinertial = true;
-    add_slide_joints(&mut pb, 3);
+    add_slide_joints(&mut pb, 3, base_joint);
     pb
 }
 
@@ -905,7 +905,7 @@ fn load_flexcomp_mesh(
         });
     }
 
-    let raw = match eff_ext.as_str() {
+    let mut raw = match eff_ext.as_str() {
         ".stl" => decode_stl(&bytes),
         ".obj" => decode_obj(&bytes),
         #[cfg(feature = "extensions")]
@@ -918,14 +918,76 @@ fn load_flexcomp_mesh(
     }
     .map_err(|e| SpecError::new(format!("flexcomp mesh decode error: {e}")))?;
 
+    // Match `mjCFlexcomp::MakeMesh` (`local_mesh.LoadFromResource(resource, /*remove_repeated=*/true)`):
+    // weld identical 3D vertex positions in first-appearance order and remap face indices while
+    // keeping `texcoord` and `facetexcoord` untouched.
+    let vert = dedup_mesh_vertices(&raw.vert, &mut raw.face)?;
+
     Ok(LoadedFlexMesh {
         node: Vec::new(),
         tet: Vec::new(),
-        vert: raw.vert.iter().map(|&v| f64::from(v)).collect(),
+        vert,
         face: raw.face,
         texcoord: raw.texcoord,
         facetexcoord: raw.facetexcoord,
     })
+}
+
+/// Deduplicate vertices by exact `f32` position (`mjCMesh::ProcessVertices(..., true)`),
+/// preserving first-appearance order and remapping face indices.
+fn dedup_mesh_vertices(vert: &[f32], face: &mut [i32]) -> Result<Vec<f64>, SpecError> {
+    if !vert.len().is_multiple_of(3) {
+        return Err(SpecError::new("vertex data must be a multiple of 3"));
+    }
+    if !face.len().is_multiple_of(3) {
+        return Err(SpecError::new("face data must be a multiple of 3"));
+    }
+    let nvert = vert.len() / 3;
+    let canon = |x: f32| -> u32 {
+        if x == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            x.to_bits()
+        }
+    };
+    let mut map: std::collections::HashMap<[u32; 3], i32> =
+        std::collections::HashMap::with_capacity(nvert);
+    let mut unique: Vec<f64> = Vec::with_capacity(vert.len());
+    let mut remap: Vec<i32> = Vec::with_capacity(nvert);
+    for i in 0..nvert {
+        let v0 = vert[3 * i];
+        let v1 = vert[3 * i + 1];
+        let v2 = vert[3 * i + 2];
+        if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+            return Err(SpecError::new(format!(
+                "vertex {i} has non-finite coordinates"
+            )));
+        }
+        let key = [canon(v0), canon(v1), canon(v2)];
+        let new_idx = if let Some(&idx) = map.get(&key) {
+            idx
+        } else {
+            let idx = (unique.len() / 3) as i32;
+            map.insert(key, idx);
+            unique.push(f64::from(v0));
+            unique.push(f64::from(v1));
+            unique.push(f64::from(v2));
+            idx
+        };
+        remap.push(new_idx);
+    }
+    if unique.len() < vert.len() {
+        for idx in face.iter_mut() {
+            if *idx < 0 || (*idx as usize) >= nvert {
+                return Err(SpecError::new(format!(
+                    "face vertex index {} out of range [0, {nvert})",
+                    *idx
+                )));
+            }
+            *idx = remap[*idx as usize];
+        }
+    }
+    Ok(unique)
 }
 
 /// Expand a [`FlexcompSpec`] into bodies, joints, a [`FlexSpec`], and optional [`EqualitySpec`]s
@@ -1612,6 +1674,8 @@ pub fn make_flexcomp(
     let bodymass = fc.mass / (npnt as f64);
     let bodyinertia = bodymass * (2.0 * fc.inertiabox * fc.inertiabox) / 3.0;
 
+    let base_joint = spec.default_joint("main");
+
     // Generate vertex bodies (non-interpolated) or record parent vertbody (interpolated).
     let mut new_child_bodies: Vec<BodySpec> = Vec::new();
     let mut attach_plugin_to_parent = false;
@@ -1636,15 +1700,14 @@ pub fn make_flexcomp(
                 FlexcompDof::Radial => {
                     let mut axis = pb.pos;
                     norm_vec(&mut axis);
-                    pb.add_joint(JointSpec {
-                        kind: JointType::Slide,
-                        pos: [0.0; 3],
-                        axis,
-                        ..JointSpec::default()
-                    });
+                    let mut jnt = base_joint.clone();
+                    jnt.kind = JointType::Slide;
+                    jnt.pos = [0.0; 3];
+                    jnt.axis = axis;
+                    pb.add_joint(jnt);
                 }
-                FlexcompDof::Full => add_slide_joints(&mut pb, 3),
-                FlexcompDof::Dof2d => add_slide_joints(&mut pb, 2),
+                FlexcompDof::Full => add_slide_joints(&mut pb, 3, &base_joint),
+                FlexcompDof::Dof2d => add_slide_joints(&mut pb, 2, &base_joint),
                 FlexcompDof::Trilinear | FlexcompDof::Quadratic => {}
             }
 
@@ -1700,13 +1763,12 @@ pub fn make_flexcomp(
             let ti = twistinertia.max(1e-9);
             tb.inertia = [ti; 3];
             tb.explicitinertial = true;
-            tb.add_joint(JointSpec {
-                name: tname,
-                kind: JointType::Hinge,
-                pos: [0.0; 3],
-                axis: [1.0, 0.0, 0.0],
-                ..JointSpec::default()
-            });
+            let mut tj = base_joint.clone();
+            tj.name = tname;
+            tj.kind = JointType::Hinge;
+            tj.pos = [0.0; 3];
+            tj.axis = [1.0, 0.0, 0.0];
+            tb.add_joint(tj);
             twist_bodies.push(tb);
         }
     }
@@ -1800,7 +1862,16 @@ pub fn make_flexcomp(
                         } else {
                             1.0
                         };
-                        let nb = make_node_body(&fc.name, gi, gj, gk, npos, nmass, fc.inertiabox);
+                        let nb = make_node_body(
+                            &fc.name,
+                            gi,
+                            gj,
+                            gk,
+                            npos,
+                            nmass,
+                            fc.inertiabox,
+                            &base_joint,
+                        );
                         flex.nodebody.push(nb.name.clone());
                         node_bodies.push(nb);
                     }
@@ -1861,7 +1932,16 @@ pub fn make_flexcomp(
                             continue;
                         }
                         let nmass = node_mass_weight(flex.cellcount, flex.order, &fcm, gi, gj, gk)?;
-                        let nb = make_node_body(&fc.name, gi, gj, gk, npos, nmass, fc.inertiabox);
+                        let nb = make_node_body(
+                            &fc.name,
+                            gi,
+                            gj,
+                            gk,
+                            npos,
+                            nmass,
+                            fc.inertiabox,
+                            &base_joint,
+                        );
                         flex.nodebody.push(nb.name.clone());
                         node_bodies.push(nb);
                         idx += 1;

@@ -558,9 +558,8 @@ fn equality_anchors(
 ) -> ([Real; 3], [Real; 3], usize, usize) {
     let eq_type = model.eq_type[eq_id];
     let obj1 = idx(model.eq_obj1id[eq_id]);
-    let obj2 = idx(model.eq_obj2id[eq_id]);
-
     if model.eq_objtype[eq_id] == (ObjType::Body as i32) {
+        let obj2 = idx(model.eq_obj2id[eq_id]);
         let eq_data = &model.eq_data[MJ_NEQDATA * eq_id..MJ_NEQDATA * (eq_id + 1)];
         let (mut pos1, mut pos2) = if eq_type == (EqualityType::Connect as i32) {
             (
@@ -576,12 +575,20 @@ fn equality_anchors(
         add_to3(&mut pos1, &slice3(&data.xpos, 3 * obj1));
         add_to3(&mut pos2, &slice3(&data.xpos, 3 * obj2));
         (pos1, pos2, obj1, obj2)
-    } else {
+    } else if model.eq_obj2id[eq_id] >= 0 {
+        let obj2 = idx(model.eq_obj2id[eq_id]);
         (
             slice3(&data.site_xpos, 3 * obj1),
             slice3(&data.site_xpos, 3 * obj2),
             idx(model.site_bodyid[obj1]),
             idx(model.site_bodyid[obj2]),
+        )
+    } else {
+        (
+            slice3(&data.site_xpos, 3 * obj1),
+            [0.0 as Real; 3],
+            idx(model.site_bodyid[obj1]),
+            0,
         )
     }
 }
@@ -1435,11 +1442,14 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
             #[cfg(feature = "extensions")]
             Ok(EqualityType::Distance) => {
                 let g1 = idx(id0);
-                let g2 = idx(id1);
                 let b1 = idx(model.geom_bodyid[g1]);
-                let b2 = idx(model.geom_bodyid[g2]);
                 let p1 = slice3(&data.geom_xpos, 3 * g1);
-                let p2 = slice3(&data.geom_xpos, 3 * g2);
+                let (b2, p2) = if id1 >= 0 {
+                    let g2 = idx(id1);
+                    (idx(model.geom_bodyid[g2]), slice3(&data.geom_xpos, 3 * g2))
+                } else {
+                    (0, [0.0 as Real; 3])
+                };
                 let dif = sub3(&p1, &p2);
                 let dist = crate::math::norm3(&dif);
                 let normal = if dist > MJ_MINVAL {
@@ -3125,10 +3135,15 @@ fn diag_approx(model: &MjModel, data: &mut MjData, con_diag: Option<&[Real]>) {
             Ok(ConstraintType::Equality) => match EqualityType::try_from(model.eq_type[id]) {
                 Ok(EqualityType::Connect | EqualityType::Weld) => {
                     let mut b1 = idx(model.eq_obj1id[id]);
-                    let mut b2 = idx(model.eq_obj2id[id]);
+                    let raw2 = model.eq_obj2id[id];
+                    let mut b2 = if raw2 >= 0 { idx(raw2) } else { 0 };
                     if model.eq_objtype[id] == (ObjType::Site as i32) {
                         b1 = idx(model.site_bodyid[b1]);
-                        b2 = idx(model.site_bodyid[b2]);
+                        b2 = if raw2 >= 0 {
+                            idx(model.site_bodyid[b2])
+                        } else {
+                            0
+                        };
                     }
                     let is_weld = model.eq_type[id] == (EqualityType::Weld as i32);
                     let is_rot = usize::from(is_weld && weldcnt > 2);
@@ -3192,7 +3207,12 @@ fn diag_approx(model: &MjModel, data: &mut MjData, con_diag: Option<&[Real]>) {
                 #[cfg(feature = "extensions")]
                 Ok(EqualityType::Distance) => {
                     let b1 = idx(model.geom_bodyid[idx(model.eq_obj1id[id])]);
-                    let b2 = idx(model.geom_bodyid[idx(model.eq_obj2id[id])]);
+                    let raw2 = model.eq_obj2id[id];
+                    let b2 = if raw2 >= 0 {
+                        idx(model.geom_bodyid[idx(raw2)])
+                    } else {
+                        0
+                    };
                     data.efc_diagA[i] =
                         model.body_invweight0[2 * b1] + model.body_invweight0[2 * b2];
                     i += 1;
@@ -4130,7 +4150,11 @@ fn count_equality(model: &MjModel, data: &mut MjData, mut nnz_out: Option<&mut u
                 size = 1;
                 if sparse {
                     let b1 = idx(model.geom_bodyid[idx(id0)]);
-                    let b2 = idx(model.geom_bodyid[idx(id1)]);
+                    let b2 = if id1 >= 0 {
+                        idx(model.geom_bodyid[idx(id1)])
+                    } else {
+                        0
+                    };
                     let zero3 = [0.0 as Real; 3];
                     nv_chain = jac_dif_pair(
                         model,

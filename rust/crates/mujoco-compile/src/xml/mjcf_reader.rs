@@ -147,6 +147,7 @@ struct MjcfReader<'a> {
     reading_defaults: bool,
     has_implicit_plugin_elem: bool,
     child_specs: HashMap<String, MjSpec>,
+    seen_frame_names: std::collections::HashSet<String>,
     temp_body_counter: usize,
 }
 
@@ -162,6 +163,7 @@ impl<'a> MjcfReader<'a> {
             reading_defaults: false,
             has_implicit_plugin_elem: false,
             child_specs: HashMap::new(),
+            seen_frame_names: std::collections::HashSet::new(),
             temp_body_counter: 0,
         }
     }
@@ -1096,7 +1098,7 @@ impl<'a> MjcfReader<'a> {
                         .expect("required")
                         .to_owned();
                     let mut objtype = Vec::new();
-                    let mut objname = Vec::new();
+                    let mut objname_joined = String::new();
                     let mut objprm = Vec::new();
                     for child in elem.child_elements() {
                         if child.tag == "element" {
@@ -1111,10 +1113,17 @@ impl<'a> MjcfReader<'a> {
                             let mut oprm = 0.0_f64;
                             read_f64(child, "prm", &mut oprm, false)?;
                             objtype.push(ot);
-                            objname.push(obj_name_str.to_owned());
+                            objname_joined.push(' ');
+                            objname_joined.push_str(obj_name_str);
                             objprm.push(oprm);
                         }
                     }
+                    // Match C++ `mjXReader::Custom` + `mjs_setStringVec`: split concatenated names
+                    // on ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0b'`, `'\x0c'`).
+                    let objname: Vec<String> = objname_joined
+                        .split_ascii_whitespace()
+                        .map(str::to_owned)
+                        .collect();
                     self.spec.tuples.push(TupleSpec {
                         name,
                         objtype,
@@ -2929,6 +2938,12 @@ impl<'a> MjcfReader<'a> {
                         ..FrameSpec::default()
                     };
                     if let Some(v) = elem.attr("name") {
+                        if !v.is_empty() && !self.seen_frame_names.insert(v.to_owned()) {
+                            return Err(XmlError::at_elem(
+                                elem,
+                                format!("repeated name '{v}' in frame"),
+                            ));
+                        }
                         v.clone_into(&mut f.name);
                     }
                     read_f64_slice(elem, "pos", &mut f.pos, false, true)?;
