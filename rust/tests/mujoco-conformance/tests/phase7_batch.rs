@@ -749,11 +749,11 @@ fn phase7_batch_apply_set_models_and_callbacks() {
         let gain = f64_to_real(0.5 + (env as f64) * 1.25);
         let torque = f64_to_real(-0.4 + (env as f64) * 0.35);
         let cb = ModelCallbacks {
-            passive: Some(Arc::new(move |qpos, qvel, qfrc| {
+            passive: Some(Arc::new(move |_model, data, qfrc| {
                 h.fetch_add(1, Ordering::Relaxed);
-                qfrc[0] += -gain * qpos[0] - (0.1 as Real) * qvel[0];
+                qfrc[0] += -gain * data.qpos[0] - (0.1 as Real) * data.qvel[0];
             })),
-            control: Some(Arc::new(move |_t, _qpos, _qvel, ctrl| {
+            control: Some(Arc::new(move |_model, _data, ctrl| {
                 ctrl[0] = torque;
             })),
             ..ModelCallbacks::default()

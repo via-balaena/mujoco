@@ -1671,6 +1671,30 @@ impl Default for EqualitySpec {
     }
 }
 
+impl EqualitySpec {
+    /// Assign joint or tendon polynomial coupling coefficients `coefs` (`a0..=a4` in strict mode,
+    /// or `a0..=a10` when opt-in `extensions` is enabled).
+    pub fn set_polycoef(&mut self, coefs: &[f64]) {
+        #[cfg(feature = "extensions")]
+        let max_poly = mujoco_types::MJ_EXT_MAX_POLYCOEF;
+        #[cfg(not(feature = "extensions"))]
+        let max_poly = mujoco_types::MJ_MAX_POLYCOEF;
+        let n = coefs.len().min(max_poly);
+        self.data[..n].copy_from_slice(&coefs[..n]);
+        if n > mujoco_types::MJ_MAX_POLYCOEF {
+            self.data[n..max_poly].fill(0.0);
+            self.data[11] = 1.0;
+        } else {
+            self.data[n..mujoco_types::MJ_MAX_POLYCOEF].fill(0.0);
+            if self.data[11] != 0.0 {
+                self.data[mujoco_types::MJ_MAX_POLYCOEF..10].fill(0.0);
+                self.data[10] = 1.0;
+                self.data[11] = 0.0;
+            }
+        }
+    }
+}
+
 /// Tendon wrap path item (`mjsWrap` + `mjCWrap`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WrapSpec {

@@ -2141,7 +2141,14 @@ pub fn passive(model: &MjModel, data: &mut MjData) {
     }
 
     if let Some(ref cb) = model.callbacks.passive {
-        cb(&data.qpos, &data.qvel, &mut data.qfrc_passive);
+        let mut qfrc_buf = core::mem::take(&mut data.qfrc_passive);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(model, data, &mut qfrc_buf);
+        }));
+        data.qfrc_passive = qfrc_buf;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -2271,6 +2278,10 @@ pub fn energy_pos(model: &MjModel, data: &mut MjData) {
     }
 
     data.flg_energypos = true;
+    #[cfg(feature = "extensions")]
+    if data.flg_energyvel && data.energy_initial.is_none() {
+        data.energy_initial = Some(data.energy[0] + data.energy[1]);
+    }
 }
 
 /// Compute velocity-dependent kinetic energy `data.energy[1] = 0.5 * qvel^T * M * qvel` and set
@@ -2281,4 +2292,8 @@ pub fn energy_vel(model: &MjModel, data: &mut MjData) {
     mul_m(model, data, &mut vec, &data.qvel[..nv]);
     data.energy[1] = dot(&vec, &data.qvel[..nv]) / 2.0;
     data.flg_energyvel = true;
+    #[cfg(feature = "extensions")]
+    if data.flg_energypos && data.energy_initial.is_none() {
+        data.energy_initial = Some(data.energy[0] + data.energy[1]);
+    }
 }

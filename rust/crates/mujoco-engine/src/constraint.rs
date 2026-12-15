@@ -1113,17 +1113,39 @@ fn instantiate_equality(model: &MjModel, data: &mut MjData) {
 
                 if id1 >= 0 {
                     let dif = pos[1] - rref[1];
-                    cpos[0] = pos[0]
-                        - rref[0]
-                        - eq_data[0]
-                        - (eq_data[1] * dif
-                            + eq_data[2] * dif * dif
-                            + eq_data[3] * dif * dif * dif
-                            + eq_data[4] * dif * dif * dif * dif);
-                    let deriv = eq_data[1]
+                    let base_poly = eq_data[1] * dif
+                        + eq_data[2] * dif * dif
+                        + eq_data[3] * dif * dif * dif
+                        + eq_data[4] * dif * dif * dif * dif;
+                    let base_deriv = eq_data[1]
                         + 2.0 * eq_data[2] * dif
                         + 3.0 * eq_data[3] * dif * dif
                         + 4.0 * eq_data[4] * dif * dif * dif;
+                    #[cfg(feature = "extensions")]
+                    let (poly, deriv) = {
+                        if eq_data[11] == 0.0 {
+                            (base_poly, base_deriv)
+                        } else {
+                            let ext = &eq_data[5..mujoco_types::MJ_EXT_MAX_POLYCOEF];
+                            let mut p = base_poly;
+                            let mut d = base_deriv;
+                            let dif2 = dif * dif;
+                            let mut pow_prev = dif2 * dif2; // dif^4 = dif^(k-1) for k = 5
+                            for (offset, &coef) in ext.iter().enumerate() {
+                                let k = offset + 5;
+                                let pow_k = pow_prev * dif;
+                                if coef != 0.0 {
+                                    p += coef * pow_k;
+                                    d += usize_to_real(k) * coef * pow_prev;
+                                }
+                                pow_prev = pow_k;
+                            }
+                            (p, d)
+                        }
+                    };
+                    #[cfg(not(feature = "extensions"))]
+                    let (poly, deriv) = (base_poly, base_deriv);
+                    cpos[0] = pos[0] - rref[0] - eq_data[0] - poly;
                     if sparse {
                         nv_chain = combine_sparse(
                             &mut jac0, &jac1, 1.0, -deriv, nv_chain, nv_chain2, &mut chain, &chain2,

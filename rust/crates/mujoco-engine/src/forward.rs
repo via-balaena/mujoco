@@ -1090,36 +1090,47 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
     }
 
     // Evaluate `act_dot` for stateful custom actuator plugins.
-    for i in 0..nactuator {
-        if model.actuator_plugin[i] < 0 || actuator_disabled(model, i) {
-            continue;
-        }
-        if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
-            continue;
-        }
-        let actnum = idx(model.actuator_actnum[i]);
-        if actnum == 0 {
-            continue;
-        }
-        let Ok(act_first) = usize::try_from(model.actuator_actadr[i]) else {
-            continue;
-        };
-        if let Some(plugin) = model.actuator_plugin_for(i) {
-            let uadr = idx(model.actuator_ctrladr[i]);
-            let oadr = idx(model.actuator_outadr[i]);
-            let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
-                ctrl[uadr]
-            } else {
-                0.0
-            };
-            let view = ActuatorView {
-                actuator_id: i,
-                length: data.actuator_length[oadr],
-                velocity: data.actuator_velocity[oadr],
-                ctrl: ctrl_val,
-                act: &data.act[act_first..act_first + actnum],
-            };
-            plugin.act_dot(view, &mut data.act_dot[act_first..act_first + actnum]);
+    if !model.actuator_plugins.is_empty() {
+        let mut act_dot_buf = core::mem::take(&mut data.act_dot);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for i in 0..nactuator {
+                if model.actuator_plugin[i] < 0 || actuator_disabled(model, i) {
+                    continue;
+                }
+                if sleep_filter && actuator_sleep_state(model, data, i) == SleepState::Asleep {
+                    continue;
+                }
+                let actnum = idx(model.actuator_actnum[i]);
+                if actnum == 0 {
+                    continue;
+                }
+                let Ok(act_first) = usize::try_from(model.actuator_actadr[i]) else {
+                    continue;
+                };
+                if let Some(plugin) = model.actuator_plugin_for(i) {
+                    let uadr = idx(model.actuator_ctrladr[i]);
+                    let oadr = idx(model.actuator_outadr[i]);
+                    let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
+                        ctrl[uadr]
+                    } else {
+                        0.0
+                    };
+                    let view = ActuatorView {
+                        model,
+                        data,
+                        actuator_id: i,
+                        length: data.actuator_length[oadr],
+                        velocity: data.actuator_velocity[oadr],
+                        ctrl: ctrl_val,
+                        act: &data.act[act_first..act_first + actnum],
+                    };
+                    plugin.act_dot(view, &mut act_dot_buf[act_first..act_first + actnum]);
+                }
+            }
+        }));
+        data.act_dot = act_dot_buf;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -1142,25 +1153,57 @@ pub fn fwd_actuation(model: &MjModel, data: &mut MjData) {
                 let uadr = idx(model.actuator_ctrladr[i]);
                 let oadr = idx(model.actuator_outadr[i]);
                 let actnum = idx(model.actuator_actnum[i]);
-                let act_slice = if actnum > 0 {
-                    let act_first = idx(model.actuator_actadr[i]);
-                    &data.act[act_first..act_first + actnum]
-                } else {
-                    &[]
-                };
                 let ctrl_val = if model.actuator_ctrlnum[i] > 0 {
                     ctrl[uadr]
                 } else {
                     0.0
                 };
+                let mut next_act_stack = [0.0 as Real; 8];
+                let mut next_act_heap = Vec::new();
+                let act_slice: &[Real] = if actnum == 0 {
+                    &[]
+                } else {
+                    let act_first = idx(model.actuator_actadr[i]);
+                    if model.actuator_actearly[i] {
+                        if actnum <= next_act_stack.len() {
+                            for (k, slot) in next_act_stack[..actnum].iter_mut().enumerate() {
+                                *slot = next_activation(
+                                    model,
+                                    data,
+                                    i,
+                                    act_first + k,
+                                    data.act_dot[act_first + k],
+                                );
+                            }
+                            &next_act_stack[..actnum]
+                        } else {
+                            next_act_heap.reserve_exact(actnum);
+                            for k in 0..actnum {
+                                next_act_heap.push(next_activation(
+                                    model,
+                                    data,
+                                    i,
+                                    act_first + k,
+                                    data.act_dot[act_first + k],
+                                ));
+                            }
+                            &next_act_heap[..actnum]
+                        }
+                    } else {
+                        &data.act[act_first..act_first + actnum]
+                    }
+                };
                 let view = ActuatorView {
+                    model,
+                    data,
                     actuator_id: i,
                     length: data.actuator_length[oadr],
                     velocity: data.actuator_velocity[oadr],
                     ctrl: ctrl_val,
                     act: act_slice,
                 };
-                data.actuator_force[oadr] = plugin.compute_force(view);
+                let force = plugin.compute_force(view);
+                data.actuator_force[oadr] = force;
             }
             continue;
         }
@@ -3482,7 +3525,14 @@ pub fn forward_skip(model: &MjModel, data: &mut MjData, skipstage: Stage, skipse
     if !model_disabled(model, DisableFlags::ACTUATION)
         && let Some(ref cb) = model.callbacks.control
     {
-        cb(data.time, &data.qpos, &data.qvel, &mut data.ctrl);
+        let mut ctrl_buf = core::mem::take(&mut data.ctrl);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(model, data, &mut ctrl_buf);
+        }));
+        data.ctrl = ctrl_buf;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fwd_actuation(model, data);

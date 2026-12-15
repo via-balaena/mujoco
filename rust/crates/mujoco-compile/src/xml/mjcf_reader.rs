@@ -1639,6 +1639,50 @@ impl<'a> MjcfReader<'a> {
         Ok(())
     }
 
+    fn read_polycoef_attr(
+        elem: &XmlElement,
+        eq_data: &mut [f64; mujoco_types::MJ_NEQDATA],
+    ) -> Result<(), XmlError> {
+        #[cfg(feature = "extensions")]
+        {
+            let mut tmp = *eq_data;
+            let n = read_f64_slice(
+                elem,
+                "polycoef",
+                &mut tmp[..mujoco_types::MJ_EXT_MAX_POLYCOEF],
+                false,
+                false,
+            )?;
+            if n > mujoco_types::MJ_MAX_POLYCOEF {
+                // Extended degree-5..10 polycoef: zero unused slots in `[n..11]` and mark
+                // `data[11] = 1.0` so standard `data[10] = 1.0` (default weld `torquescale`) is
+                // never mistaken for a degree-10 coefficient.
+                eq_data[..n].copy_from_slice(&tmp[..n]);
+                eq_data[n..mujoco_types::MJ_EXT_MAX_POLYCOEF].fill(0.0);
+                eq_data[11] = 1.0;
+            } else if n > 0 {
+                eq_data[..n].copy_from_slice(&tmp[..n]);
+                if eq_data[11] != 0.0 {
+                    eq_data[mujoco_types::MJ_MAX_POLYCOEF..10].fill(0.0);
+                    eq_data[10] = 1.0;
+                    eq_data[11] = 0.0;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "extensions"))]
+        {
+            read_f64_slice(
+                elem,
+                "polycoef",
+                &mut eq_data[..MJ_MAX_POLYCOEF],
+                false,
+                false,
+            )?;
+            Ok(())
+        }
+    }
+
     fn one_equality(&self, elem: &XmlElement, eq: &mut EqualitySpec) -> Result<(), XmlError> {
         if let Some(kind) = find_key(EQUALITY_MAP, &elem.tag) {
             eq.kind = kind;
@@ -1720,11 +1764,7 @@ impl<'a> MjcfReader<'a> {
                     if let Some(j2) = elem.attr("joint2") {
                         j2.clone_into(&mut name2);
                     }
-                    #[cfg(feature = "extensions")]
-                    let max_poly = mujoco_types::MJ_EXT_MAX_POLYCOEF;
-                    #[cfg(not(feature = "extensions"))]
-                    let max_poly = MJ_MAX_POLYCOEF;
-                    read_f64_slice(elem, "polycoef", &mut eq.data[..max_poly], false, false)?;
+                    Self::read_polycoef_attr(elem, &mut eq.data)?;
                 }
                 EqualityType::Tendon => {
                     read_attr_str(elem, "tendon1", true)?
@@ -1733,11 +1773,7 @@ impl<'a> MjcfReader<'a> {
                     if let Some(t2) = elem.attr("tendon2") {
                         t2.clone_into(&mut name2);
                     }
-                    #[cfg(feature = "extensions")]
-                    let max_poly = mujoco_types::MJ_EXT_MAX_POLYCOEF;
-                    #[cfg(not(feature = "extensions"))]
-                    let max_poly = MJ_MAX_POLYCOEF;
-                    read_f64_slice(elem, "polycoef", &mut eq.data[..max_poly], false, false)?;
+                    Self::read_polycoef_attr(elem, &mut eq.data)?;
                 }
                 EqualityType::Flex => {
                     read_attr_str(elem, "flex", true)?

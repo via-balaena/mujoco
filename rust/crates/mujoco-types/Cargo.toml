@@ -7,12 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+serde = { workspace = true, optional = true }
+
 [features]
 default = []
 # Matches MuJoCo's `mjUSESINGLE` (`mjtNum` = `f32` instead of `f64`).
 single-precision = []
-# Opt-in non-MuJoCo extensions (degree-10 joint polycoef, distance equality, ImplicitSpringDamper, ASCII STL/PLY, energy_initial).
+# Opt-in non-MuJoCo extensions (degree-10 joint/tendon polycoef, distance equality, ASCII/large STL, ASCII/binary PLY, >4-gon OBJ, energy_initial).
 extensions = []
+# Optional Serialize / Deserialize derives for MjModel, MjData, options, enums, and flags.
+serde = ["dep:serde"]
 
 [lints]
 workspace = true

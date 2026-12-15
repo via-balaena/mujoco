@@ -14,6 +14,7 @@ pub use mujoco_compile::{
     parse_xml_file, parse_xml_str, save_mjz_bytes, save_mjz_file, save_xml_file, save_xml_string,
 };
 pub use mujoco_engine as engine;
+pub use mujoco_engine::collision::collide_geoms;
 pub use mujoco_engine::derivative::{
     actuator_vel, passive_vel, quat_integrate_deriv, rne_vel_dense, smooth_vel, sub_quat_deriv,
 };
@@ -61,5 +62,6 @@ pub use mujoco_types::{
     MJMODEL_NSIZE, MjByte, MjContact, MjData, MjLROpt, MjModel, MjModelSizes, MjOption,
     MjPreContact, MjSize, MjSolverStat, MjStatistic, MjTimerStat, MjVisual, MjWarningStat,
     MjbError, ModelCallbacks, ModelLayoutError, PassiveCallback, Real, SdfPlugin, SensorCallback,
-    StackMark, StateError, StateSpec, default_solimp, default_solref, extract_state, state_size,
+    StackMark, StateError, StateSpec, default_solimp, default_solref, extract_state, f64_to_real,
+    real_to_f64, state_size,
 };

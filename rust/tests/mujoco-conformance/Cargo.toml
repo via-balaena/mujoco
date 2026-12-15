@@ -9,11 +9,13 @@ publish = false
 
 [features]
 extensions = ["mujoco/extensions"]
+serde = ["mujoco/serde", "dep:serde_json"]
 
 [dependencies]
 mujoco = { workspace = true, features = ["qhull"] }
 mujoco-types = { workspace = true }
 mujoco-sys-oracle = { workspace = true }
+serde_json = { version = "1", optional = true }
 
 [lints]
 workspace = true

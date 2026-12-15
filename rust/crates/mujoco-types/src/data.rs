@@ -19,6 +19,7 @@ fn mjsize_to_usize(n: MjSize) -> usize {
 /// Narrowphase collision pre-contact record (`mjPreContact`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjPreContact {
     /// Signed distance between nearest points (negative indicates penetration).
     pub dist: Real,
@@ -33,6 +34,7 @@ pub struct MjPreContact {
 /// Complete detected contact record (`mjContact`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjContact {
     /// Signed distance between nearest points (negative indicates penetration).
     pub dist: Real,
@@ -79,6 +81,7 @@ pub struct MjContact {
 /// Cumulative runtime warning counter (`mjWarningStat`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjWarningStat {
     /// Context index/info associated with the most recent warning.
     pub lastinfo: i32,
@@ -89,6 +92,7 @@ pub struct MjWarningStat {
 /// Cumulative profiling timer counter (`mjTimerStat`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjTimerStat {
     /// Cumulative elapsed duration.
     pub duration: Real,
@@ -99,6 +103,7 @@ pub struct MjTimerStat {
 /// Per-island, per-iteration constraint solver statistics (`mjSolverStat`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjSolverStat {
     /// Scaled primal/dual cost improvement.
     pub improvement: Real,
@@ -190,6 +195,7 @@ macro_rules! define_mjdata_struct {
         /// Mutable simulation workspace and state (`mjData`) matching MuJoCo 4.1.1 SoA + [`Arena`] layout.
         #[allow(non_snake_case)]
         #[derive(Clone, Debug)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct MjData {
             /// Arena capacity in bytes (`narena`, inclusive of stack).
             pub narena: MjSize,

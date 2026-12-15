@@ -274,7 +274,26 @@ fn geom_bound(model: &MjModel, g: usize) -> Option<([Real; 6], Real)> {
     let rbound: Real;
 
     match GeomType::try_from(model.geom_type[g]) {
-        Ok(GeomType::Mesh | GeomType::Sdf) => return None,
+        Ok(GeomType::Mesh) => return None,
+        Ok(GeomType::Sdf) => {
+            if model.geom_dataid[g] < 0
+                && let Some(plugin) = model.geom_sdf_plugin(g)
+            {
+                let aabb = plugin.aabb();
+                aamm[0] = aabb.min[0];
+                aamm[1] = aabb.min[1];
+                aamm[2] = aabb.min[2];
+                aamm[3] = aabb.max[0];
+                aamm[4] = aabb.max[1];
+                aamm[5] = aabb.max[2];
+                let mx = mju_max(aabb.min[0].abs(), aabb.max[0].abs());
+                let my = mju_max(aabb.min[1].abs(), aabb.max[1].abs());
+                let mz = mju_max(aabb.min[2].abs(), aabb.max[2].abs());
+                rbound = (mx * mx + my * my + mz * mz).sqrt();
+                return Some((aamm, rbound));
+            }
+            return None;
+        }
         Ok(GeomType::Hfield) => {
             let hid = idx(model.geom_dataid[g]);
             let hsize = slice4(&model.hfield_size, 4 * hid);

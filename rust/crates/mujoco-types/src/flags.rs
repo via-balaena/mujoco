@@ -79,6 +79,7 @@ macro_rules! impl_bitflags {
 
 /// Feature disable bitmask matching MuJoCo 4.1.1 `mjtDisableBit` (`mjNDISABLE = 20`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]
 pub struct DisableFlags(u32);
 
@@ -132,6 +133,7 @@ impl DisableFlags {
 
 /// Optional feature enable bitmask matching MuJoCo 4.1.1 `mjtEnableBit` (`mjNENABLE = 9`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]
 pub struct EnableFlags(u32);
 
@@ -163,6 +165,7 @@ impl EnableFlags {
 
 /// Simulation state component bitmask matching MuJoCo 4.1.1 `mjtState` (`mjNSTATE = 15`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]
 pub struct StateSpec(u32);
 

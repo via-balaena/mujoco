@@ -2195,13 +2195,14 @@ fn prepare_sensor_stage(model: &MjModel, data: &mut MjData, stage: Stage) {
 
 fn compute_user_sensors(model: &MjModel, data: &mut MjData, stage: Stage) {
     if let Some(ref cb) = model.callbacks.sensor {
-        cb(
-            stage,
-            &data.qpos,
-            &data.qvel,
-            &data.qacc,
-            &mut data.sensordata,
-        );
+        let mut sdata_buf = core::mem::take(&mut data.sensordata);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(model, data, stage, &mut sdata_buf);
+        }));
+        data.sensordata = sdata_buf;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     let nsensor = mjsize_usize(model.nsensor);
@@ -2386,10 +2387,10 @@ mod tests {
         model.sensor_adr[4] = 6;
         model.sensor_dim[4] = 2;
 
-        model.callbacks.sensor = Some(Arc::new(|stage, _qpos, qvel, _qacc, sdata| {
+        model.callbacks.sensor = Some(Arc::new(|_model, data, stage, sdata| {
             if stage == Stage::Vel {
-                sdata[6] = 10.0 * qvel[0];
-                sdata[7] = -10.0 * qvel[0];
+                sdata[6] = 10.0 * data.qvel[0];
+                sdata[7] = -10.0 * data.qvel[0];
             }
         }));
 

@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use mujoco_types::{
-    GeomType, MJ_MAXCONPAIR, MJ_MAXVAL, MJ_MINVAL, MJ_PI, MjData, MjModel, MjPreContact, MjSize,
-    Real, SdfPlugin, SdfType, f64_to_real, i32_to_real, usize_to_real,
+    Aabb, GeomType, MJ_MAXCONPAIR, MJ_MAXVAL, MJ_MINVAL, MJ_PI, MjData, MjModel, MjPreContact,
+    MjSize, Real, SdfPlugin, SdfType, f64_to_real, i32_to_real, usize_to_real,
 };
 
 use crate::core_util::is_bad;
@@ -926,8 +926,8 @@ fn init_sdf_geom<'a>(model: &'a MjModel, data: &MjData, g: usize) -> SdfGeom<'a>
     let geom_type = GeomType::try_from(model.geom_type[g]).unwrap_or(GeomType::None);
     let pos = slice3(&data.geom_xpos, 3 * g);
     let mat = slice9(&data.geom_xmat, 9 * g);
-    let aabb = slice6(&model.geom_aabb, 6 * g);
-    let rbound = model.geom_rbound[g];
+    let mut aabb = slice6(&model.geom_aabb, 6 * g);
+    let mut rbound = model.geom_rbound[g];
     let meshid = if matches!(geom_type, GeomType::Sdf | GeomType::Mesh) {
         model.geom_dataid[g]
     } else {
@@ -938,6 +938,21 @@ fn init_sdf_geom<'a>(model: &'a MjModel, data: &MjData, g: usize) -> SdfGeom<'a>
         GeomType::Sdf => {
             let inst = model.geom_plugin[g];
             let plug = model.geom_sdf_plugin(g);
+            if let Some(p) = plug
+                && aabb[3] <= 0.0
+                && aabb[4] <= 0.0
+                && aabb[5] <= 0.0
+            {
+                let b = p.aabb();
+                for k in 0..3 {
+                    aabb[k] = f64_to_real(0.5) * (b.min[k] + b.max[k]);
+                    aabb[k + 3] = f64_to_real(0.5) * (b.max[k] - b.min[k]);
+                }
+                let mx = mju_max(b.min[0].abs(), b.max[0].abs());
+                let my = mju_max(b.min[1].abs(), b.max[1].abs());
+                let mz = mju_max(b.min[2].abs(), b.max[2].abs());
+                rbound = (mx * mx + my * my + mz * mz).sqrt();
+            }
             let id_val = if plug.is_some() && inst >= 0 {
                 inst
             } else {
@@ -960,6 +975,32 @@ fn init_sdf_geom<'a>(model: &'a MjModel, data: &MjData, g: usize) -> SdfGeom<'a>
         aabb,
         rbound,
     }
+}
+
+#[inline]
+fn transform_box_to_dst_aabb(cull: &BoxCull, node_box: &[Real; 6]) -> Aabb {
+    let c = [node_box[0], node_box[1], node_box[2]];
+    let mut dst_c = mul_mat_vec3(&cull.rot, &c);
+    add_to3(&mut dst_c, &cull.trans);
+    let h = [node_box[3], node_box[4], node_box[5]];
+    let r = &cull.rot;
+    let dst_h = [
+        r[0].abs() * h[0] + r[1].abs() * h[1] + r[2].abs() * h[2],
+        r[3].abs() * h[0] + r[4].abs() * h[1] + r[5].abs() * h[2],
+        r[6].abs() * h[0] + r[7].abs() * h[1] + r[8].abs() * h[2],
+    ];
+    Aabb::new(
+        [
+            dst_c[0] - dst_h[0],
+            dst_c[1] - dst_h[1],
+            dst_c[2] - dst_h[2],
+        ],
+        [
+            dst_c[0] + dst_h[0],
+            dst_c[1] + dst_h[1],
+            dst_c[2] + dst_h[2],
+        ],
+    )
 }
 
 /// True when target geom is a triangle mesh without a compiled octree (`useMeshBvhTarget`).
@@ -1776,6 +1817,109 @@ fn seed_geom_against_target(
                 && sp < MAX_TREE_STACK
             {
                 stk[sp] = c1u;
+                sp += 1;
+            }
+        }
+        return;
+    }
+
+    // Path E: analytic meshless `SdfPlugin` (adaptive octree zero-isosurface seeding with
+    // optional `SdfPlugin::evaluate_interval` pruning on both source and target).
+    if let Some(plugin) = src.plugin {
+        const PLUGIN_MAX_DEPTH: i32 = 5;
+        let root_box = src.aabb;
+        if root_box[3] <= 0.0 || root_box[4] <= 0.0 || root_box[5] <= 0.0 {
+            return;
+        }
+        let mut stk_box = [[0.0 as Real; 6]; MAX_TREE_STACK];
+        let mut stk_depth = [0_i32; MAX_TREE_STACK];
+        let mut sp = 1_usize;
+        stk_box[0] = root_box;
+        stk_depth[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node_box = stk_box[sp];
+            let depth = stk_depth[sp];
+            if !box_cull_overlaps(&cull, &node_box) {
+                continue;
+            }
+
+            let c = [node_box[0], node_box[1], node_box[2]];
+            let h = [node_box[3], node_box[4], node_box[5]];
+            let r_node = norm3(&h);
+            let cell_aabb = Aabb::new(
+                [c[0] - h[0], c[1] - h[1], c[2] - h[2]],
+                [c[0] + h[0], c[1] + h[1], c[2] + h[2]],
+            );
+
+            // Prune source cells guaranteed not to contain the zero isosurface.
+            if let Some((dmin, dmax)) = plugin.evaluate_interval(&cell_aabb) {
+                if is_bad(dmin) || is_bad(dmax) || dmin > 0.0 || dmax < 0.0 {
+                    continue;
+                }
+            } else {
+                let d_src = plugin.distance(c);
+                if is_bad(d_src) || d_src.abs() > f64_to_real(1.05) * r_node {
+                    continue;
+                }
+            }
+
+            // Prune against target via target interval evaluation or mid-tree Lipschitz check.
+            if !use_mesh_bvh_target(model, dst) {
+                if let Some(dst_plug) = dst.plugin {
+                    let dst_aabb = transform_box_to_dst_aabb(&cull, &node_box);
+                    if let Some((dst_min, _)) = dst_plug.evaluate_interval(&dst_aabb)
+                        && !is_bad(dst_min)
+                        && dst_min > margin + max_pad
+                    {
+                        continue;
+                    }
+                }
+                if r_node <= f64_to_real(0.35) * r_ref {
+                    let mut p_dst_c = mul_mat_vec3(&cull.rot, &c);
+                    add_to3(&mut p_dst_c, &cull.trans);
+                    let d_c = sdf_geom_dist(model, data, dst, &p_dst_c);
+                    if !is_bad(d_c) && d_c > margin + f64_to_real(1.5) * r_node + max_pad {
+                        continue;
+                    }
+                }
+            }
+
+            let max_h = mju_max(h[0], mju_max(h[1], h[2]));
+            if depth >= PLUGIN_MAX_DEPTH || 2.0 * max_h <= h_target {
+                let mut x_src = c;
+                let tol_out = mju_max(f64_to_real(1e-3) * r_ref, f64_to_real(0.1) * max_h);
+                if project_to_surface(model, data, src, &mut x_src, r_ref, r_node, 4, tol_out) {
+                    let near_tol = f64_to_real(1e-4) * r_ref;
+                    let inside_nbhd = (x_src[0] - c[0]).abs() <= f64_to_real(1.5) * h[0] + near_tol
+                        && (x_src[1] - c[1]).abs() <= f64_to_real(1.5) * h[1] + near_tol
+                        && (x_src[2] - c[2]).abs() <= f64_to_real(1.5) * h[2] + near_tol;
+                    if inside_nbhd {
+                        let mut n_src = sdf_geom_grad(model, data, src, &x_src);
+                        if is_valid_vec3(&n_src) && normalize3(&mut n_src) >= MJ_MINVAL {
+                            let h_eff = mju_max(2.0 * max_h, f64_to_real(0.5) * h_target);
+                            eval_seed_against_target(
+                                model, data, src, dst, &cull, &x_src, &n_src, h_eff, r_ref, margin,
+                                n_polish, is_side2, buf,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let half = f64_to_real(0.5);
+            let h2 = [half * h[0], half * h[1], half * h[2]];
+            for oct in 0..8_u8 {
+                if sp >= MAX_TREE_STACK {
+                    break;
+                }
+                let sx = if (oct & 1) != 0 { h2[0] } else { -h2[0] };
+                let sy = if (oct & 2) != 0 { h2[1] } else { -h2[1] };
+                let sz = if (oct & 4) != 0 { h2[2] } else { -h2[2] };
+                stk_box[sp] = [c[0] + sx, c[1] + sy, c[2] + sz, h2[0], h2[1], h2[2]];
+                stk_depth[sp] = depth + 1;
                 sp += 1;
             }
         }

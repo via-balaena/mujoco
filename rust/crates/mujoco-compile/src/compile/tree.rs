@@ -1992,7 +1992,9 @@ fn compile_geom(
         })?)
     };
 
-    if matches!(gspec.kind, GeomType::Mesh | GeomType::Sdf) && mesh_id.is_none() {
+    if (gspec.kind == GeomType::Mesh || (gspec.kind == GeomType::Sdf && !gspec.plugin.active))
+        && mesh_id.is_none()
+    {
         return Err(SpecError::new(format!(
             "mesh geom '{}' must have valid meshid",
             gspec.name

@@ -63,6 +63,7 @@ macro_rules! mj_enum {
         $(#[$meta])*
         #[repr(i32)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub enum $Name {
             $(
                 $(#[$vmeta])*

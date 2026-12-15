@@ -711,9 +711,9 @@ fn fd_ctrl_columns_runs_passive_callback() {
     let (_, mut model) = load_both_from_xml(xml);
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = Arc::clone(&calls);
-    model.callbacks.passive = Some(Arc::new(move |_qpos, qvel, qfrc_passive| {
+    model.callbacks.passive = Some(Arc::new(move |_model, data, qfrc_passive| {
         calls_cb.fetch_add(1, Ordering::Relaxed);
-        qfrc_passive[0] -= f64_to_real(0.25) * qvel[0];
+        qfrc_passive[0] -= f64_to_real(0.25) * data.qvel[0];
     }));
 
     let mut data = make_data(&model);

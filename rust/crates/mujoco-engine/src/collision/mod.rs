@@ -24,7 +24,7 @@ pub use convex::{
     hfield_subgrid_geom, init_ccd_obj, init_ccd_obj_site, line_support, max_contacts, plane_convex,
     point_support, sub_convex, sub_convex_elem,
 };
-pub use driver::{collide_obb, collision, max_contact};
+pub use driver::{collide_geoms, collide_obb, collision, max_contact};
 pub use flex::{
     cell_range_shared, elem_elem, elem_shared_node, plane_flex, sub_geom_elem, vert_cell_range,
 };

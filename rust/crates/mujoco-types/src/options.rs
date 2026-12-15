@@ -20,6 +20,7 @@ pub const fn default_solimp() -> [Real; MJ_NIMP] {
 /// Options for actuator length-range estimation (`mjLROpt`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjLROpt {
     /// Which actuators to process (`mjtLRMode`).
     pub mode: i32,
@@ -63,6 +64,7 @@ impl Default for MjLROpt {
 /// Physics simulation options (`mjOption`, 31 fields matching `MJOPTION_FIELDS`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjOption {
     /// Simulation timestep in seconds.
     pub timestep: Real,
@@ -169,6 +171,7 @@ impl Default for MjOption {
 /// Global visualization parameters (`mjVisual::global`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualGlobal {
     /// Initial camera id (`-1`: free camera).
     pub cameraid: i32,
@@ -201,6 +204,7 @@ pub struct MjVisualGlobal {
 /// Rendering quality parameters (`mjVisual::quality`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualQuality {
     /// Shadowmap texture resolution.
     pub shadowsize: i32,
@@ -217,6 +221,7 @@ pub struct MjVisualQuality {
 /// Headlight parameters (`mjVisual::headlight`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualHeadlight {
     /// Ambient RGB color.
     pub ambient: [f32; 3],
@@ -231,6 +236,7 @@ pub struct MjVisualHeadlight {
 /// Visualization scaling and clipping map (`mjVisual::map`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualMap {
     /// Mouse translational perturbation stiffness.
     pub stiffness: f32,
@@ -263,6 +269,7 @@ pub struct MjVisualMap {
 /// Relative decorative element scales (`mjVisual::scale`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualScale {
     /// Force arrow shaft width.
     pub forcewidth: f32,
@@ -303,6 +310,7 @@ pub struct MjVisualScale {
 /// Decorative RGBA colors (`mjVisual::rgba`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisualRgba {
     /// Fog color.
     pub fog: [f32; 4],
@@ -359,6 +367,7 @@ pub struct MjVisualRgba {
 /// Complete visualization settings (`mjVisual`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjVisual {
     /// Global camera and offscreen settings.
     pub global: MjVisualGlobal,
@@ -473,6 +482,7 @@ impl Default for MjVisual {
 /// Model summary statistics evaluated in `qpos0` (`mjStatistic`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MjStatistic {
     /// Mean diagonal body inertia.
     pub meaninertia: Real,

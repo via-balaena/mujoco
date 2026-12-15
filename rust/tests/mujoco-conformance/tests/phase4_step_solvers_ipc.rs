@@ -1079,9 +1079,9 @@ fn analytical_derivatives_and_runtime_sensors_parity() {
         .sensor_interval
         .extend_from_slice(&[f64_to_real(0.0), f64_to_real(0.0)]);
     let ua_usize = usize::try_from(user_adr).unwrap();
-    plugin_model.callbacks.sensor = Some(Arc::new(move |stage, qpos, qvel, qacc, sensordata| {
+    plugin_model.callbacks.sensor = Some(Arc::new(move |_model, data, stage, sensordata| {
         if stage == Stage::Acc {
-            sensordata[ua_usize] = qpos[0] + qvel[0] + qacc[0] + f64_to_real(100.0);
+            sensordata[ua_usize] = data.qpos[0] + data.qvel[0] + data.qacc[0] + f64_to_real(100.0);
         }
     }));
 

@@ -130,7 +130,14 @@ pub fn step1(model: &MjModel, data: &mut MjData) {
     if !model_disabled(model, DisableFlags::ACTUATION)
         && let Some(ref cb) = model.callbacks.control
     {
-        cb(data.time, &data.qpos, &data.qvel, &mut data.ctrl);
+        let mut ctrl_buf = core::mem::take(&mut data.ctrl);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(model, data, &mut ctrl_buf);
+        }));
+        data.ctrl = ctrl_buf;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     let slot = &mut data.timer[TimerType::Step as usize];

@@ -18,7 +18,11 @@ use std::collections::{BTreeMap, HashMap};
 use super::{MeshError, MeshInertia};
 
 /// Maximum STL face count matching `plugin/stl_decoder/stl_decoder.cc`.
+#[cfg(not(feature = "extensions"))]
 const MAX_STL_FACES: usize = 200_000;
+/// Raised binary STL face cap when opt-in `extensions` feature is active (`D-STL-FACES`).
+#[cfg(feature = "extensions")]
+const MAX_STL_FACES: usize = 10_000_000;
 /// Maximum allowed STL coordinate magnitude (`2^30`).
 const MAX_STL_COORD: f32 = 1_073_741_824.0;
 /// Safe upper bound on total builtin vertex/face buffer entries (`D-MESH-BUILTIN-UNCHECKED`).
@@ -408,9 +412,16 @@ pub fn decode_obj(bytes: &[u8]) -> Result<RawMeshData, MeshError> {
                     };
                     poly.push((vi, ti, ni));
                 }
+                #[cfg(not(feature = "extensions"))]
                 if poly.len() < 3 || poly.len() > 4 {
                     return Err(MeshError::ParseError(
                         "OBJ decoder supports only tri or quad faces".to_owned(),
+                    ));
+                }
+                #[cfg(feature = "extensions")]
+                if poly.len() < 3 {
+                    return Err(MeshError::ParseError(
+                        "OBJ face must have at least 3 vertices".to_owned(),
                     ));
                 }
                 raw_faces.push(poly);
@@ -461,13 +472,26 @@ pub fn decode_obj(bytes: &[u8]) -> Result<RawMeshData, MeshError> {
         };
 
         for poly in &raw_faces {
-            push_corner(poly[0]);
-            push_corner(poly[1]);
-            push_corner(poly[2]);
-            if poly.len() == 4 {
+            if poly.len() == 3 {
+                push_corner(poly[0]);
+                push_corner(poly[1]);
+                push_corner(poly[2]);
+            } else if poly.len() == 4 {
+                push_corner(poly[0]);
+                push_corner(poly[1]);
+                push_corner(poly[2]);
                 push_corner(poly[0]);
                 push_corner(poly[2]);
                 push_corner(poly[3]);
+            } else {
+                #[cfg(feature = "extensions")]
+                {
+                    for [i0, i1, i2] in triangulate_obj_polygon(poly, &vert) {
+                        push_corner(poly[i0]);
+                        push_corner(poly[i1]);
+                        push_corner(poly[i2]);
+                    }
+                }
             }
         }
     } else if !raw_lines.is_empty() {
@@ -602,94 +626,629 @@ pub fn decode_msh(bytes: &[u8]) -> Result<RawMeshData, MeshError> {
     })
 }
 
-/// Decode an ASCII PLY triangle mesh (available behind the `extensions` Cargo feature).
+/// Clean-room 2D Newell-projected ear-clipping triangulation for `n >= 5` OBJ polygons
+/// (opt-in `extensions` feature), with safe fan fallback for degenerate loops.
+#[cfg(feature = "extensions")]
+fn triangulate_obj_polygon(poly: &[ObjFaceCorner], vert: &[f32]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let pos3 = |idx: usize| -> [f64; 3] {
+        let vi = poly[idx].0 as usize;
+        [
+            f64::from(vert[3 * vi]),
+            f64::from(vert[3 * vi + 1]),
+            f64::from(vert[3 * vi + 2]),
+        ]
+    };
+
+    // Compute Newell polygon normal to pick the best 2D projection plane.
+    let mut normal = [0.0_f64; 3];
+    for i in 0..n {
+        let a = pos3(i);
+        let b = pos3((i + 1) % n);
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let ax = normal[0].abs();
+    let ay = normal[1].abs();
+    let az = normal[2].abs();
+    let (u_axis, v_axis, sign) = if ax >= ay && ax >= az {
+        (1_usize, 2_usize, if normal[0] >= 0.0 { 1.0 } else { -1.0 })
+    } else if ay >= az {
+        (2_usize, 0_usize, if normal[1] >= 0.0 { 1.0 } else { -1.0 })
+    } else {
+        (0_usize, 1_usize, if normal[2] >= 0.0 { 1.0 } else { -1.0 })
+    };
+
+    let pts2: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let p = pos3(i);
+            [p[u_axis], p[v_axis] * sign]
+        })
+        .collect();
+
+    // Ensure positive (CCW) signed 2D area for ear orientation checks.
+    let mut area2 = 0.0_f64;
+    for i in 0..n {
+        let a = pts2[i];
+        let b = pts2[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let orient = if area2 < 0.0 { -1.0 } else { 1.0 };
+
+    let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+        orient * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+    };
+
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
+
+    while rem.len() > 3 {
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            let (a, b, c) = (pts2[prev], pts2[curr], pts2[next]);
+            if cross2(a, b, c) <= 1e-12 {
+                continue;
+            }
+            let mut contains_other = false;
+            for &other in &rem {
+                if other == prev || other == curr || other == next {
+                    continue;
+                }
+                let p = pts2[other];
+                if cross2(a, b, p) >= -1e-12
+                    && cross2(b, c, p) >= -1e-12
+                    && cross2(c, a, p) >= -1e-12
+                {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                tris.push([prev, curr, next]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate or self-intersecting polygon: finish with fan over remaining vertices.
+            for k in 1..(rem.len() - 1) {
+                tris.push([rem[0], rem[k], rem[k + 1]]);
+            }
+            return tris;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    }
+    tris
+}
+
+#[cfg(feature = "extensions")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlyFormat {
+    Ascii,
+    BinaryLittleEndian,
+    BinaryBigEndian,
+}
+
+#[cfg(feature = "extensions")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlyScalar {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+#[cfg(feature = "extensions")]
+impl PlyScalar {
+    fn parse(tok: &str) -> Result<Self, MeshError> {
+        match tok {
+            "char" | "int8" => Ok(Self::I8),
+            "uchar" | "uint8" => Ok(Self::U8),
+            "short" | "int16" => Ok(Self::I16),
+            "ushort" | "uint16" => Ok(Self::U16),
+            "int" | "int32" => Ok(Self::I32),
+            "uint" | "uint32" => Ok(Self::U32),
+            "float" | "float32" => Ok(Self::F32),
+            "double" | "float64" => Ok(Self::F64),
+            _ => Err(MeshError::ParseError(format!(
+                "unsupported PLY scalar type '{tok}'"
+            ))),
+        }
+    }
+
+    const fn byte_len(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    fn read_f32(self, bytes: &[u8], off: &mut usize, le: bool) -> Result<f32, MeshError> {
+        let len = self.byte_len();
+        let sl = bytes
+            .get(*off..*off + len)
+            .ok_or_else(|| MeshError::ParseError("unexpected EOF in binary PLY".to_owned()))?;
+        *off += len;
+        let val = match self {
+            Self::I8 => f32::from(i8::from_ne_bytes([sl[0]])),
+            Self::U8 => f32::from(sl[0]),
+            Self::I16 => f32::from(if le {
+                i16::from_le_bytes([sl[0], sl[1]])
+            } else {
+                i16::from_be_bytes([sl[0], sl[1]])
+            }),
+            Self::U16 => f32::from(if le {
+                u16::from_le_bytes([sl[0], sl[1]])
+            } else {
+                u16::from_be_bytes([sl[0], sl[1]])
+            }),
+            Self::I32 => {
+                (if le {
+                    i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+                } else {
+                    i32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]])
+                }) as f32
+            }
+            Self::U32 => {
+                (if le {
+                    u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+                } else {
+                    u32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]])
+                }) as f32
+            }
+            Self::F32 => {
+                if le {
+                    f32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+                } else {
+                    f32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]])
+                }
+            }
+            Self::F64 => {
+                (if le {
+                    f64::from_le_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]])
+                } else {
+                    f64::from_be_bytes([sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]])
+                }) as f32
+            }
+        };
+        Ok(val)
+    }
+
+    fn read_usize(self, bytes: &[u8], off: &mut usize, le: bool) -> Result<usize, MeshError> {
+        let len = self.byte_len();
+        let sl = bytes
+            .get(*off..*off + len)
+            .ok_or_else(|| MeshError::ParseError("unexpected EOF in binary PLY".to_owned()))?;
+        *off += len;
+        let signed: i64 = match self {
+            Self::I8 => i64::from(i8::from_ne_bytes([sl[0]])),
+            Self::U8 => i64::from(sl[0]),
+            Self::I16 => i64::from(if le {
+                i16::from_le_bytes([sl[0], sl[1]])
+            } else {
+                i16::from_be_bytes([sl[0], sl[1]])
+            }),
+            Self::U16 => i64::from(if le {
+                u16::from_le_bytes([sl[0], sl[1]])
+            } else {
+                u16::from_be_bytes([sl[0], sl[1]])
+            }),
+            Self::I32 => i64::from(if le {
+                i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+            } else {
+                i32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]])
+            }),
+            Self::U32 => i64::from(if le {
+                u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+            } else {
+                u32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]])
+            }),
+            Self::F32 | Self::F64 => {
+                return Err(MeshError::ParseError(
+                    "PLY face count/index property must be an integer type".to_owned(),
+                ));
+            }
+        };
+        usize::try_from(signed)
+            .map_err(|_| MeshError::ParseError("negative integer in binary PLY".to_owned()))
+    }
+}
+
+#[cfg(feature = "extensions")]
+#[derive(Clone, Debug)]
+enum PlyProp {
+    Scalar {
+        name: String,
+        ty: PlyScalar,
+    },
+    List {
+        name: String,
+        count_ty: PlyScalar,
+        item_ty: PlyScalar,
+    },
+}
+
+#[cfg(feature = "extensions")]
+#[derive(Clone, Debug)]
+struct PlyElement {
+    name: String,
+    count: usize,
+    props: Vec<PlyProp>,
+}
+
+/// Decode an ASCII or binary (little/big-endian) PLY triangle mesh (available behind the
+/// `extensions` Cargo feature).
 ///
 /// # Errors
 /// Returns [`MeshError::ParseError`] if header or vertex/face payload is malformed.
 #[cfg(feature = "extensions")]
 pub fn decode_ply(bytes: &[u8]) -> Result<RawMeshData, MeshError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| MeshError::ParseError("PLY file must be valid UTF-8 ASCII".to_owned()))?;
-    let mut lines = text.lines();
-    if lines.next().map(str::trim) != Some("ply") {
-        return Err(MeshError::ParseError(
-            "missing 'ply' magic header".to_owned(),
-        ));
-    }
-
-    let mut nvert = 0_usize;
-    let mut nface = 0_usize;
-    let mut is_ascii = false;
+    // Scan header line-by-line at byte offsets so binary payloads after `end_header` need not be UTF-8.
+    let mut off = 0_usize;
+    let mut header_lines: Vec<String> = Vec::new();
     let mut ended = false;
-
-    for raw in &mut lines {
-        let line = raw.trim();
-        if line == "end_header" {
+    while off < bytes.len() {
+        let start = off;
+        while off < bytes.len() && bytes[off] != b'\n' {
+            off += 1;
+        }
+        let line_end = if off > start && bytes[off - 1] == b'\r' {
+            off - 1
+        } else {
+            off
+        };
+        if off < bytes.len() && bytes[off] == b'\n' {
+            off += 1;
+        }
+        let line_str = std::str::from_utf8(&bytes[start..line_end])
+            .map_err(|_| MeshError::ParseError("PLY header must be valid UTF-8".to_owned()))?;
+        let trimmed = line_str.trim();
+        if trimmed == "end_header" {
             ended = true;
             break;
         }
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        if toks.len() >= 2 && toks[0] == "format" && toks[1] == "ascii" {
-            is_ascii = true;
-        } else if toks.len() >= 3 && toks[0] == "element" && toks[1] == "vertex" {
-            nvert = toks[2]
-                .parse()
-                .map_err(|_| MeshError::ParseError("invalid PLY vertex count".to_owned()))?;
-        } else if toks.len() >= 3 && toks[0] == "element" && toks[1] == "face" {
-            nface = toks[2]
-                .parse()
-                .map_err(|_| MeshError::ParseError("invalid PLY face count".to_owned()))?;
-        }
+        header_lines.push(trimmed.to_owned());
     }
-    if !ended || !is_ascii {
+    if !ended || header_lines.first().map(String::as_str) != Some("ply") {
         return Err(MeshError::ParseError(
-            "only ASCII PLY files with end_header are supported".to_owned(),
+            "missing 'ply' magic header or 'end_header'".to_owned(),
         ));
     }
 
-    let mut vert = Vec::with_capacity(checked_buf_len(nvert, 3, "PLY vert")?);
-    for _ in 0..nvert {
-        let line = lines
-            .next()
-            .ok_or_else(|| MeshError::ParseError("truncated PLY vertex section".to_owned()))?;
-        let mut parts = line.split_whitespace();
-        for _ in 0..3 {
-            let v: f32 = parts
-                .next()
-                .ok_or_else(|| MeshError::ParseError("incomplete PLY vertex row".to_owned()))?
-                .parse()
-                .map_err(|_| MeshError::ParseError("invalid float in PLY vertex".to_owned()))?;
-            vert.push(v);
+    let mut format: Option<PlyFormat> = None;
+    let mut elements: Vec<PlyElement> = Vec::new();
+    for line in header_lines.iter().skip(1) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() || toks[0] == "comment" || toks[0] == "obj_info" {
+            continue;
+        }
+        match toks[0] {
+            "format" if toks.len() >= 2 => {
+                format = Some(match toks[1] {
+                    "ascii" => PlyFormat::Ascii,
+                    "binary_little_endian" => PlyFormat::BinaryLittleEndian,
+                    "binary_big_endian" => PlyFormat::BinaryBigEndian,
+                    other => {
+                        return Err(MeshError::ParseError(format!(
+                            "unsupported PLY format '{other}'"
+                        )));
+                    }
+                });
+            }
+            "element" if toks.len() >= 3 => {
+                let count: usize = toks[2]
+                    .parse()
+                    .map_err(|_| MeshError::ParseError("invalid PLY element count".to_owned()))?;
+                elements.push(PlyElement {
+                    name: toks[1].to_owned(),
+                    count,
+                    props: Vec::new(),
+                });
+            }
+            "property" if toks.len() >= 3 => {
+                let Some(cur) = elements.last_mut() else {
+                    return Err(MeshError::ParseError(
+                        "PLY property declared before any element".to_owned(),
+                    ));
+                };
+                if toks[1] == "list" && toks.len() >= 5 {
+                    cur.props.push(PlyProp::List {
+                        name: toks[4].to_owned(),
+                        count_ty: PlyScalar::parse(toks[2])?,
+                        item_ty: PlyScalar::parse(toks[3])?,
+                    });
+                } else {
+                    cur.props.push(PlyProp::Scalar {
+                        name: toks[2].to_owned(),
+                        ty: PlyScalar::parse(toks[1])?,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
-    let mut face = Vec::with_capacity(nface * 3);
-    for _ in 0..nface {
-        let line = lines
-            .next()
-            .ok_or_else(|| MeshError::ParseError("truncated PLY face section".to_owned()))?;
-        let mut parts = line.split_whitespace();
-        let count: usize = parts
-            .next()
-            .ok_or_else(|| MeshError::ParseError("empty PLY face row".to_owned()))?
-            .parse()
-            .map_err(|_| MeshError::ParseError("invalid PLY face vertex count".to_owned()))?;
-        if count < 3 {
-            continue;
+    let fmt = format.ok_or_else(|| MeshError::ParseError("missing PLY format line".to_owned()))?;
+    let mut vert: Vec<f32> = Vec::new();
+    let mut face: Vec<i32> = Vec::new();
+
+    match fmt {
+        PlyFormat::Ascii => {
+            let body = std::str::from_utf8(&bytes[off..]).map_err(|_| {
+                MeshError::ParseError("ASCII PLY body must be valid UTF-8".to_owned())
+            })?;
+            let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+            for elem in &elements {
+                if elem.name == "vertex" {
+                    let cap = checked_buf_len(elem.count, 3, "PLY vert")?;
+                    vert.reserve(cap);
+                    let mut ix = 0_usize;
+                    let mut iy = 1_usize;
+                    let mut iz = 2_usize;
+                    if !elem.props.is_empty() {
+                        for (pi, prop) in elem.props.iter().enumerate() {
+                            if let PlyProp::Scalar { name, .. } = prop {
+                                match name.as_str() {
+                                    "x" => ix = pi,
+                                    "y" => iy = pi,
+                                    "z" => iz = pi,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    let req = ix.max(iy).max(iz) + 1;
+                    for _ in 0..elem.count {
+                        let line = lines.next().ok_or_else(|| {
+                            MeshError::ParseError("truncated PLY vertex section".to_owned())
+                        })?;
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() < req {
+                            return Err(MeshError::ParseError(
+                                "incomplete PLY vertex row".to_owned(),
+                            ));
+                        }
+                        for c_idx in [ix, iy, iz] {
+                            let v: f32 = cols[c_idx].parse().map_err(|_| {
+                                MeshError::ParseError("invalid float in PLY vertex".to_owned())
+                            })?;
+                            vert.push(v);
+                        }
+                    }
+                } else if elem.name == "face" {
+                    let list_idx = elem
+                        .props
+                        .iter()
+                        .position(|p| matches!(p, PlyProp::List { .. }))
+                        .unwrap_or(0);
+                    let cap = checked_buf_len(elem.count, 3, "PLY face")?;
+                    face.reserve(cap);
+                    for _ in 0..elem.count {
+                        let line = lines.next().ok_or_else(|| {
+                            MeshError::ParseError("truncated PLY face section".to_owned())
+                        })?;
+                        let mut parts = line.split_whitespace();
+                        for _ in 0..list_idx {
+                            let _ = parts.next();
+                        }
+                        let count: usize = parts
+                            .next()
+                            .ok_or_else(|| MeshError::ParseError("empty PLY face row".to_owned()))?
+                            .parse()
+                            .map_err(|_| {
+                                MeshError::ParseError("invalid PLY face vertex count".to_owned())
+                            })?;
+                        if count < 3 {
+                            for _ in 0..count {
+                                let _ = parts.next();
+                            }
+                            continue;
+                        }
+                        let mut poly = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let idx: i32 = parts
+                                .next()
+                                .ok_or_else(|| {
+                                    MeshError::ParseError("incomplete PLY face indices".to_owned())
+                                })?
+                                .parse()
+                                .map_err(|_| {
+                                    MeshError::ParseError("invalid PLY face index".to_owned())
+                                })?;
+                            poly.push(idx);
+                        }
+                        for k in 1..(count - 1) {
+                            face.push(poly[0]);
+                            face.push(poly[k]);
+                            face.push(poly[k + 1]);
+                        }
+                    }
+                } else {
+                    for _ in 0..elem.count {
+                        let _ = lines.next().ok_or_else(|| {
+                            MeshError::ParseError("truncated PLY element section".to_owned())
+                        })?;
+                    }
+                }
+            }
         }
-        let mut poly = Vec::with_capacity(count);
-        for _ in 0..count {
-            let idx: i32 = parts
-                .next()
-                .ok_or_else(|| MeshError::ParseError("incomplete PLY face indices".to_owned()))?
-                .parse()
-                .map_err(|_| MeshError::ParseError("invalid PLY face index".to_owned()))?;
-            poly.push(idx);
-        }
-        for k in 1..(count - 1) {
-            face.push(poly[0]);
-            face.push(poly[k]);
-            face.push(poly[k + 1]);
+        PlyFormat::BinaryLittleEndian | PlyFormat::BinaryBigEndian => {
+            let le = fmt == PlyFormat::BinaryLittleEndian;
+            let mut cur = off;
+            for elem in &elements {
+                if elem.name == "vertex" {
+                    let cap = checked_buf_len(elem.count, 3, "PLY vert")?;
+                    vert.reserve(cap);
+                    for _ in 0..elem.count {
+                        let mut x = 0.0_f32;
+                        let mut y = 0.0_f32;
+                        let mut z = 0.0_f32;
+                        let mut saw = [false; 3];
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { name, ty } => {
+                                    let val = ty.read_f32(bytes, &mut cur, le)?;
+                                    match name.as_str() {
+                                        "x" => {
+                                            x = val;
+                                            saw[0] = true;
+                                        }
+                                        "y" => {
+                                            y = val;
+                                            saw[1] = true;
+                                        }
+                                        "z" => {
+                                            z = val;
+                                            saw[2] = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                PlyProp::List {
+                                    count_ty, item_ty, ..
+                                } => {
+                                    let n = count_ty.read_usize(bytes, &mut cur, le)?;
+                                    let skip =
+                                        n.checked_mul(item_ty.byte_len()).ok_or_else(|| {
+                                            MeshError::ParseError(
+                                                "PLY list length overflow".to_owned(),
+                                            )
+                                        })?;
+                                    if cur.checked_add(skip).is_none_or(|end| end > bytes.len()) {
+                                        return Err(MeshError::ParseError(
+                                            "truncated binary PLY vertex list".to_owned(),
+                                        ));
+                                    }
+                                    cur += skip;
+                                }
+                            }
+                        }
+                        if !(saw[0] && saw[1] && saw[2]) {
+                            return Err(MeshError::ParseError(
+                                "binary PLY vertex element missing x/y/z properties".to_owned(),
+                            ));
+                        }
+                        vert.push(x);
+                        vert.push(y);
+                        vert.push(z);
+                    }
+                } else if elem.name == "face" {
+                    let cap = checked_buf_len(elem.count, 3, "PLY face")?;
+                    face.reserve(cap);
+                    let mut poly: Vec<i32> = Vec::new();
+                    for _ in 0..elem.count {
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::List {
+                                    name,
+                                    count_ty,
+                                    item_ty,
+                                } => {
+                                    let count = count_ty.read_usize(bytes, &mut cur, le)?;
+                                    let is_indices = name == "vertex_indices"
+                                        || name == "vertex_index"
+                                        || elem.props.len() == 1;
+                                    if is_indices {
+                                        poly.clear();
+                                        poly.reserve(count);
+                                        for _ in 0..count {
+                                            let vi = item_ty.read_usize(bytes, &mut cur, le)?;
+                                            let vi_i32 = i32::try_from(vi).map_err(|_| {
+                                                MeshError::ParseError(
+                                                    "PLY face vertex index overflows i32"
+                                                        .to_owned(),
+                                                )
+                                            })?;
+                                            poly.push(vi_i32);
+                                        }
+                                        if count >= 3 {
+                                            for k in 1..(count - 1) {
+                                                face.push(poly[0]);
+                                                face.push(poly[k]);
+                                                face.push(poly[k + 1]);
+                                            }
+                                        }
+                                    } else {
+                                        let skip = count
+                                            .checked_mul(item_ty.byte_len())
+                                            .ok_or_else(|| {
+                                                MeshError::ParseError(
+                                                    "PLY list length overflow".to_owned(),
+                                                )
+                                            })?;
+                                        if cur.checked_add(skip).is_none_or(|end| end > bytes.len())
+                                        {
+                                            return Err(MeshError::ParseError(
+                                                "truncated binary PLY face list".to_owned(),
+                                            ));
+                                        }
+                                        cur += skip;
+                                    }
+                                }
+                                PlyProp::Scalar { ty, .. } => {
+                                    let skip = ty.byte_len();
+                                    if cur.checked_add(skip).is_none_or(|end| end > bytes.len()) {
+                                        return Err(MeshError::ParseError(
+                                            "truncated binary PLY face scalar".to_owned(),
+                                        ));
+                                    }
+                                    cur += skip;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for _ in 0..elem.count {
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { ty, .. } => {
+                                    let skip = ty.byte_len();
+                                    if cur.checked_add(skip).is_none_or(|end| end > bytes.len()) {
+                                        return Err(MeshError::ParseError(
+                                            "truncated binary PLY element".to_owned(),
+                                        ));
+                                    }
+                                    cur += skip;
+                                }
+                                PlyProp::List {
+                                    count_ty, item_ty, ..
+                                } => {
+                                    let n = count_ty.read_usize(bytes, &mut cur, le)?;
+                                    let skip =
+                                        n.checked_mul(item_ty.byte_len()).ok_or_else(|| {
+                                            MeshError::ParseError(
+                                                "PLY list length overflow".to_owned(),
+                                            )
+                                        })?;
+                                    if cur.checked_add(skip).is_none_or(|end| end > bytes.len()) {
+                                        return Err(MeshError::ParseError(
+                                            "truncated binary PLY element list".to_owned(),
+                                        ));
+                                    }
+                                    cur += skip;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1301,4 +1860,160 @@ fn make_cone(nedge: usize, radius: f64) -> Result<RawMeshData, MeshError> {
         vert,
         ..RawMeshData::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(feature = "extensions"))]
+    fn obj_ngon_rejected_without_extensions() {
+        let obj = b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0.5 1.5 0\nv 0 1 0\nf 1 2 3 4 5\n";
+        let err = decode_obj(obj).expect_err("pentagon must fail without extensions");
+        assert!(err.to_string().contains("tri or quad"));
+    }
+
+    #[test]
+    #[cfg(feature = "extensions")]
+    fn obj_ngon_concave_ear_clipping_preserves_area_and_winding() {
+        // Concave L-shaped 6-gon in the XY plane with exact area = 2*2 - 1*1 = 3.0.
+        let obj = b"\
+v 0 0 0
+v 2 0 0
+v 2 1 0
+v 1 1 0
+v 1 2 0
+v 0 2 0
+f 1 2 3 4 5 6
+";
+        let mesh = decode_obj(obj).expect("concave 6-gon should triangulate under extensions");
+        assert_eq!(mesh.face.len(), 4 * 3, "6-gon yields 4 triangles");
+        let mut total_signed_area = 0.0_f64;
+        for tri in mesh.face.chunks_exact(3) {
+            let p = |i: i32| -> [f64; 3] {
+                let u = i as usize;
+                [
+                    f64::from(mesh.vert[3 * u]),
+                    f64::from(mesh.vert[3 * u + 1]),
+                    f64::from(mesh.vert[3 * u + 2]),
+                ]
+            };
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let cross_z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(cross_z > 0.0, "every clipped ear must keep +Z winding");
+            total_signed_area += 0.5 * cross_z;
+        }
+        assert!((total_signed_area - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[cfg(feature = "extensions")]
+    fn ply_ascii_binary_le_and_binary_be_decode_identically() {
+        // 1. ASCII PLY with reordered coordinates (z, y, x) and extra color property.
+        let ascii = b"\
+ply
+format ascii 1.0
+element vertex 4
+property float z
+property float y
+property float x
+property uchar red
+element face 1
+property list uchar int vertex_indices
+end_header
+0.0 0.0 0.0 255
+0.0 0.0 1.0 255
+0.0 1.0 1.0 255
+0.0 1.0 0.0 255
+4 0 1 2 3
+";
+        let m_ascii = decode_ply(ascii).expect("ascii ply");
+        assert_eq!(m_ascii.vert.len(), 12);
+        assert_eq!(m_ascii.face, vec![0, 1, 2, 0, 2, 3]);
+        assert!((m_ascii.vert[3] - 1.0).abs() < 1e-6); // vertex 1 x = 1.0
+
+        // 2. Binary little-endian PLY with extra nx/ny/nz and quad face.
+        let mut bin_le = b"\
+ply
+format binary_little_endian 1.0
+element vertex 4
+property float x
+property float y
+property float z
+property uchar alpha
+element face 1
+property list uchar uint vertex_indices
+end_header
+"
+        .to_vec();
+        let pts = [
+            [0.0_f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        for p in pts {
+            for c in p {
+                bin_le.extend_from_slice(&c.to_le_bytes());
+            }
+            bin_le.push(255);
+        }
+        bin_le.push(4);
+        for vi in 0_u32..4 {
+            bin_le.extend_from_slice(&vi.to_le_bytes());
+        }
+        let m_le = decode_ply(&bin_le).expect("binary_little_endian ply");
+        assert_eq!(m_le.vert, m_ascii.vert);
+        assert_eq!(m_le.face, m_ascii.face);
+
+        // 3. Binary big-endian PLY with float64 coords and uint16 indices.
+        let mut bin_be = b"\
+ply
+format binary_big_endian 1.0
+element vertex 4
+property double x
+property double y
+property double z
+element face 1
+property list uchar ushort vertex_indices
+end_header
+"
+        .to_vec();
+        for p in pts {
+            for c in p {
+                bin_be.extend_from_slice(&f64::from(c).to_be_bytes());
+            }
+        }
+        bin_be.push(4);
+        for vi in 0_u16..4 {
+            bin_be.extend_from_slice(&vi.to_be_bytes());
+        }
+        let m_be = decode_ply(&bin_be).expect("binary_big_endian ply");
+        assert_eq!(m_be.vert, m_ascii.vert);
+        assert_eq!(m_be.face, m_ascii.face);
+
+        // 4. Huge face count fails cleanly with ParseError (no OOM).
+        let huge = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 999999999\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n";
+        assert!(decode_ply(huge).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "extensions")]
+    fn stl_extensions_cap_and_solid_header_binary_disambiguation() {
+        const { assert!(MAX_STL_FACES > 200_000) };
+        // Binary STL whose 80-byte comment begins with "solid " must decode as binary STL.
+        let mut buf = vec![0_u8; 84 + 50];
+        buf[..6].copy_from_slice(b"solid ");
+        buf[80..84].copy_from_slice(&1_i32.to_le_bytes());
+        let tri = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for (j, v) in tri.iter().enumerate() {
+            let off = 84 + 12 * (j + 1);
+            buf[off..off + 4].copy_from_slice(&v[0].to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&v[1].to_le_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&v[2].to_le_bytes());
+        }
+        let mesh = decode_stl(&buf).expect("binary STL starting with 'solid ' should decode");
+        assert_eq!(mesh.face.len(), 3);
+    }
 }

@@ -288,7 +288,16 @@ fn dispatch_geom_geom(
         ColliderKind::PlaneCapsule => primitive::plane_capsule(model, data, con, g1, g2, margin),
         ColliderKind::PlaneCylinder => primitive::plane_cylinder(model, data, con, g1, g2, margin),
         ColliderKind::PlaneBox => primitive::plane_box(model, data, con, g1, g2, margin),
-        ColliderKind::PlaneConvex => convex::plane_convex(model, data, con, g1, g2, margin),
+        ColliderKind::PlaneConvex => {
+            if model.geom_type[g2] == (GeomType::Sdf as i32)
+                && model.geom_dataid[g2] < 0
+                && model.geom_sdf_plugin(g2).is_some()
+            {
+                sdf::sdf(model, data, con, g1, g2, margin)
+            } else {
+                convex::plane_convex(model, data, con, g1, g2, margin)
+            }
+        }
         ColliderKind::ConvexHfield => convex::convex_hfield(model, data, con, g1, g2, margin),
         ColliderKind::HfieldSdf => sdf::hfield_sdf(model, data, con, g1, g2, margin),
         ColliderKind::SphereSphere => primitive::sphere_sphere(model, data, con, g1, g2, margin),
@@ -306,6 +315,45 @@ fn dispatch_geom_geom(
         ColliderKind::MeshSdf => sdf::mesh_sdf(model, data, con, g1, g2, margin),
         ColliderKind::Sdf => sdf::sdf(model, data, con, g1, g2, margin),
     }
+}
+
+/// Run narrowphase collision detection between a single geom pair `(g1, g2)` at `margin`, writing
+/// pre-contacts into `con_out` and returning the number of emitted contacts.
+///
+/// Automatically orders `(g1, g2)` to match MuJoCo's upper-triangular collider table and flips
+/// emitted contact normals so they always point from `g1` toward `g2`.
+///
+/// Prerequisites: `data.geom_xpos` and `data.geom_xmat` must already be populated (e.g., via
+/// [`crate::smooth::kinematics`]).
+pub fn collide_geoms(
+    model: &MjModel,
+    data: &mut MjData,
+    g1: usize,
+    g2: usize,
+    margin: Real,
+    con_out: &mut [MjPreContact],
+) -> usize {
+    let ngeom = mjsize_usize(model.ngeom);
+    if g1 >= ngeom || g2 >= ngeom || con_out.is_empty() {
+        return 0;
+    }
+    let gt1 = model.geom_type[g1];
+    let gt2 = model.geom_type[g2];
+    let (a, b, ta, tb, swapped) = if gt1 > gt2 {
+        (g2, g1, gt2, gt1, true)
+    } else {
+        (g1, g2, gt1, gt2, false)
+    };
+    let Some(kind) = collider_kind(ta, tb) else {
+        return 0;
+    };
+    let n = dispatch_geom_geom(kind, model, data, con_out, a, b, margin);
+    if swapped {
+        for c in &mut con_out[..n] {
+            c.normal = [-c.normal[0], -c.normal[1], -c.normal[2]];
+        }
+    }
+    n
 }
 
 /// Maximum number of contacts produced by a single narrowphase convex/sub-piece pass (`mjc_maxContacts`).
@@ -542,14 +590,18 @@ fn pair_collidable(model: &MjModel, bf1: usize, bf2: usize, nbody: usize) -> boo
 /// Returns `true` to **keep** the candidate pair and `false` to **reject** it (inverted boolean
 /// sense relative to C's `mj_callContactFilter`, where non-zero rejects).
 #[inline]
-fn keep_by_contact_filter(model: &MjModel, g1: usize, g2: usize) -> bool {
+fn keep_by_contact_filter(model: &MjModel, data: &MjData, g1: usize, g2: usize) -> bool {
     match model.callbacks.contact_filter {
-        Some(ref cb) => cb(ContactPairCandidate {
-            geom1: g1,
-            geom2: g2,
-            body1: idx(model.geom_bodyid[g1]),
-            body2: idx(model.geom_bodyid[g2]),
-        }),
+        Some(ref cb) => cb(
+            model,
+            data,
+            ContactPairCandidate {
+                geom1: g1,
+                geom2: g2,
+                body1: idx(model.geom_bodyid[g1]),
+                body2: idx(model.geom_bodyid[g2]),
+            },
+        ),
         None => true,
     }
 }
@@ -1330,7 +1382,7 @@ fn filter_collision_pair(
             }
         }
     } else if model.callbacks.contact_filter.is_some() {
-        if !keep_by_contact_filter(model, g1, g2) {
+        if !keep_by_contact_filter(model, data, g1, g2) {
             return false;
         }
     } else if filter_geom_pair(model, g1, g2) {
@@ -2062,7 +2114,7 @@ fn collide_tree(
                     };
 
                     if hit {
-                        if !has_filter || keep_by_contact_filter(model, nodeid1, nodeid2) {
+                        if !has_filter || keep_by_contact_filter(model, data, nodeid1, nodeid2) {
                             push_geom_geom(model, data, arena, nodeid1, nodeid2, -1);
                         }
                         if mark_active {

@@ -29,6 +29,7 @@ extensions = [
   "mujoco-compile/extensions",
   "mujoco-batch/extensions",
 ]
+serde = ["mujoco-types/serde"]
 
 [lints]
 workspace = true

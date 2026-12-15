@@ -27,6 +27,7 @@ mujoco-compile = { path = "crates/mujoco-compile", default-features = false }
 mujoco-batch = { path = "crates/mujoco-batch", default-features = false }
 mujoco = { path = "crates/mujoco", default-features = false }
 mujoco-sys-oracle = { path = "tests/mujoco-sys-oracle" }
+serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

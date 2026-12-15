@@ -132,6 +132,7 @@ macro_rules! define_mjmodel_sizes_struct {
         /// Standalone table of all 100 `MJMODEL_SIZES` fields used for allocation and `.mjb` headers.
         #[allow(non_snake_case)]
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct MjModelSizes {
             $(
                 $(#[$doc])*
@@ -341,6 +342,7 @@ macro_rules! define_mjmodel_struct {
         /// Compiled MuJoCo 4.1.1 physics model (`mjModel`) stored as safe flat Structure-of-Arrays `Vec`s.
         #[allow(non_snake_case)]
         #[derive(Clone, Debug)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct MjModel {
             $(
                 $(#[$sdoc])*
@@ -370,12 +372,15 @@ macro_rules! define_mjmodel_struct {
             pub signature: u64,
 
             /// Per-model thread-safe extension callbacks (replaces C global `mjcb_*` pointers).
+            #[cfg_attr(feature = "serde", serde(skip))]
             pub callbacks: ModelCallbacks,
 
             /// Registered pure-Rust [`SdfPlugin`] instances indexed by plugin instance id (`0..nplugin`).
+            #[cfg_attr(feature = "serde", serde(skip))]
             pub sdf_plugins: Vec<Option<Arc<dyn SdfPlugin>>>,
 
             /// Registered pure-Rust [`ActuatorPlugin`] instances indexed by plugin instance id (`0..nplugin`).
+            #[cfg_attr(feature = "serde", serde(skip))]
             pub actuator_plugins: Vec<Option<Arc<dyn ActuatorPlugin>>>,
         }
 
@@ -529,6 +534,23 @@ impl MjModel {
         self.sdf_plugins[instance] = Some(plugin);
     }
 
+    /// Attach a custom [`SdfPlugin`] directly to geom `geom_id`, allocating a fresh plugin slot,
+    /// binding `geom_plugin[geom_id]`, and returning the assigned plugin instance index.
+    ///
+    /// Returns `None` if `geom_id >= self.geom_plugin.len()`.
+    pub fn attach_sdf_plugin(
+        &mut self,
+        geom_id: usize,
+        plugin: Arc<dyn SdfPlugin>,
+    ) -> Option<usize> {
+        let slot = self.geom_plugin.get_mut(geom_id)?;
+        let inst = self.sdf_plugins.len();
+        let inst_i32 = i32::try_from(inst).ok()?;
+        self.sdf_plugins.push(Some(plugin));
+        *slot = inst_i32;
+        Some(inst)
+    }
+
     /// Look up the [`SdfPlugin`] registered for plugin `instance`.
     #[inline]
     #[must_use]
@@ -551,6 +573,24 @@ impl MjModel {
             self.actuator_plugins.resize(instance + 1, None);
         }
         self.actuator_plugins[instance] = Some(plugin);
+    }
+
+    /// Attach a custom [`ActuatorPlugin`] directly to actuator `actuator_id`, allocating a fresh
+    /// plugin slot, binding `actuator_plugin[actuator_id]`, and returning the assigned plugin
+    /// instance index.
+    ///
+    /// Returns `None` if `actuator_id >= self.actuator_plugin.len()`.
+    pub fn attach_actuator_plugin(
+        &mut self,
+        actuator_id: usize,
+        plugin: Arc<dyn ActuatorPlugin>,
+    ) -> Option<usize> {
+        let slot = self.actuator_plugin.get_mut(actuator_id)?;
+        let inst = self.actuator_plugins.len();
+        let inst_i32 = i32::try_from(inst).ok()?;
+        self.actuator_plugins.push(Some(plugin));
+        *slot = inst_i32;
+        Some(inst)
     }
 
     /// Look up the [`ActuatorPlugin`] registered for plugin `instance`.

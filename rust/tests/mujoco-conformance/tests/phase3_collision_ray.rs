@@ -1368,9 +1368,9 @@ fn contact_filter_callback_and_add_contact_arena_exhaustion_behave_safely() {
 
     // Install per-model `contact_filter` keeping only contacts not involving `s2` (`geom 2`)
     let g_s2 = r_model.name2id(ObjType::Geom, "s2").unwrap();
-    r_model.callbacks.contact_filter = Some(Arc::new(move |cand: ContactPairCandidate| {
-        cand.geom1 != g_s2 && cand.geom2 != g_s2
-    }));
+    r_model.callbacks.contact_filter = Some(Arc::new(
+        move |_model, _data, cand: ContactPairCandidate| cand.geom1 != g_s2 && cand.geom2 != g_s2,
+    ));
     collision(&r_model, &mut r_data);
     assert_eq!(r_data.ncon, 1);
     assert!(

@@ -107,6 +107,52 @@ pub struct Arena {
     maxuse_stack: usize,
 }
 
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ArenaSerde {
+    capacity: usize,
+    parena: usize,
+    pstack: usize,
+    pbase: usize,
+    maxuse_arena: usize,
+    maxuse_stack: usize,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Arena {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ArenaSerde {
+            capacity: self.buf.len(),
+            parena: self.parena,
+            pstack: self.pstack,
+            pbase: self.pbase,
+            maxuse_arena: self.maxuse_arena,
+            maxuse_stack: self.maxuse_stack,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Arena {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ArenaSerde::deserialize(deserializer)?;
+        if raw.parena.saturating_add(raw.pstack) > raw.capacity || raw.pbase > raw.pstack {
+            return Err(serde::de::Error::custom(
+                "invalid Arena watermarks: parena + pstack exceeds capacity or pbase > pstack",
+            ));
+        }
+        Ok(Self {
+            buf: vec![0_u8; raw.capacity],
+            parena: raw.parena,
+            pstack: raw.pstack,
+            pbase: raw.pbase,
+            maxuse_arena: raw.maxuse_arena.min(raw.capacity),
+            maxuse_stack: raw.maxuse_stack.min(raw.capacity),
+        })
+    }
+}
+
 impl Arena {
     /// Construct a zero-initialized arena with capacity `narena` bytes.
     pub fn new(narena: usize) -> Self {

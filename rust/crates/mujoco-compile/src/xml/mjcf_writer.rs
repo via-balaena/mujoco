@@ -1959,7 +1959,11 @@ fn write_equality(root: &mut XmlElement, spec: &MjSpec) -> Result<(), XmlError> 
                 el.set_attr("joint1", &eq.name1);
                 set_str(&mut el, "joint2", &eq.name2);
                 #[cfg(feature = "extensions")]
-                let max_poly = mujoco_types::MJ_EXT_MAX_POLYCOEF;
+                let max_poly = if eq.data[11] == 0.0 {
+                    mujoco_types::MJ_MAX_POLYCOEF
+                } else {
+                    mujoco_types::MJ_EXT_MAX_POLYCOEF
+                };
                 #[cfg(not(feature = "extensions"))]
                 let max_poly = MJ_MAX_POLYCOEF;
                 let mut def_poly = [0.0_f64; 11];
@@ -1976,7 +1980,11 @@ fn write_equality(root: &mut XmlElement, spec: &MjSpec) -> Result<(), XmlError> 
                 el.set_attr("tendon1", &eq.name1);
                 set_str(&mut el, "tendon2", &eq.name2);
                 #[cfg(feature = "extensions")]
-                let max_poly = mujoco_types::MJ_EXT_MAX_POLYCOEF;
+                let max_poly = if eq.data[11] == 0.0 {
+                    mujoco_types::MJ_MAX_POLYCOEF
+                } else {
+                    mujoco_types::MJ_EXT_MAX_POLYCOEF
+                };
                 #[cfg(not(feature = "extensions"))]
                 let max_poly = MJ_MAX_POLYCOEF;
                 let mut def_poly = [0.0_f64; 11];
