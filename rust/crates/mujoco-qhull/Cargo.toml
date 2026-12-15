@@ -1,11 +1,20 @@
 [package]
-name = "mujoco-qhull"
-description = "Clean-room pure-Rust Apache-2.0 3D Quickhull and MuJoCo convex-hull graph construction crate."
+name = "cortenforge-mj-qhull"
+description = "Clean-room pure-Rust Apache-2.0 3D Quickhull and convex-hull graph construction crate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco_qhull"
+path = "src/lib.rs"
 
 [features]
 default = []

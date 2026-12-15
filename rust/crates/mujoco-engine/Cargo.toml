@@ -1,19 +1,28 @@
 [package]
-name = "mujoco-engine"
-description = "Pure-Rust MuJoCo 4.1+ simulation engine (kinematics, smooth dynamics, collision, SDF, constraints, solvers, sensors, and derivatives)."
+name = "cortenforge-mj-engine"
+description = "Pure-Rust 4.1+ rigid-body and deformable physics engine (kinematics, smooth dynamics, collision, SDF, constraints, solvers, sensors, and derivatives)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco_engine"
+path = "src/lib.rs"
 
 [dependencies]
-mujoco-types = { workspace = true }
+cortenforge-mj-types = { workspace = true }
 
 [features]
 default = []
-single-precision = ["mujoco-types/single-precision"]
-extensions = ["mujoco-types/extensions"]
+single-precision = ["cortenforge-mj-types/single-precision"]
+extensions = ["cortenforge-mj-types/extensions"]
 
 [lints]
 workspace = true

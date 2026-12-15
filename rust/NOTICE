@@ -3,17 +3,20 @@ Copyright 2026 Via Balaena
 
 Not affiliated with or endorsed by Google DeepMind.
 
-All crates in this workspace (`mujoco-types`, `mujoco-qhull`, `mujoco-engine`,
-`mujoco-compile`, `mujoco-batch`, and `mujoco`) are licensed exclusively under
-the Apache License, Version 2.0 (see `../LICENSE`).
+All publishable crates in this workspace (`cortenforge-mj-types` / `mujoco_types`,
+`cortenforge-mj-qhull` / `mujoco_qhull`, `cortenforge-mj-engine` / `mujoco_engine`,
+`cortenforge-mj-compile` / `mujoco_compile`, `cortenforge-mj-batch` / `mujoco_batch`,
+and `cortenforge-mj` / `mujoco`) are licensed exclusively under the Apache License,
+Version 2.0 (see `LICENSE`).
 
 -------------------------------------------------------------------------------
 MUJOCO (Apache License, Version 2.0)
 -------------------------------------------------------------------------------
 
-Portions of `mujoco-types`, `mujoco-engine`, `mujoco-compile`, `mujoco-batch`,
-`mujoco-qhull` (`mjCMesh::MakeGraph` graph layout), and `mujoco` are translated
-into Rust and adapted from MuJoCo (`../include/mujoco/` and `../src/`):
+Portions of `cortenforge-mj-types`, `cortenforge-mj-engine`, `cortenforge-mj-compile`,
+`cortenforge-mj-batch`, `cortenforge-mj-qhull` (`mjCMesh::MakeGraph` graph layout),
+and `cortenforge-mj` are translated into Rust and adapted from MuJoCo
+(`include/mujoco/` and `src/`):
 
   Copyright 2021-2026 DeepMind Technologies Limited
 
@@ -24,6 +27,6 @@ derive from work originally licensed under the Apache License, Version 2.0:
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use
 these files except in compliance with the License. You may obtain a copy of the
-License in `../LICENSE` or at:
+License in `LICENSE` or at:
 
   https://www.apache.org/licenses/LICENSE-2.0

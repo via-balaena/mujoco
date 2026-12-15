@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-mujoco-types = { workspace = true }
+cortenforge-mj-types = { workspace = true }
 
 [lints.rust]
 # Test-only C oracle FFI crate; all pure-Rust production crates enforce `unsafe_code = "forbid"`.

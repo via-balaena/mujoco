@@ -1,0 +1,195 @@
+name: Rust
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    name: Lint, Docs, Wasm & Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Verify upstream header/schema sync & Apache-2.0 licenses
+        run: |
+          cargo run --manifest-path rust/Cargo.toml -p xtask -- check-upstream
+          cargo run --manifest-path rust/Cargo.toml -p xtask -- check-licenses
+
+      - name: Clippy per crate (all targets & features)
+        run: |
+          for pkg in \
+            cortenforge-mj-types \
+            cortenforge-mj-qhull \
+            cortenforge-mj-engine \
+            cortenforge-mj-compile \
+            cortenforge-mj-batch \
+            cortenforge-mj \
+            xtask \
+            mujoco-sys-oracle
+          do
+            cargo clippy --manifest-path rust/Cargo.toml -p "$pkg" --all-targets --all-features -- -D warnings
+          done
+          cargo clippy --manifest-path rust/Cargo.toml -p mujoco-conformance --all-targets --features extensions,serde -- -D warnings
+
+      - name: Rustdoc check per crate (zero warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj-types --no-deps --features extensions,serde
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj-qhull --no-deps
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj-engine --no-deps --features extensions
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj-compile --no-deps --features extensions
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj-batch --no-deps --features extensions
+          cargo doc --manifest-path rust/Cargo.toml -p cortenforge-mj --no-deps --features extensions,serde
+
+      - name: Check wasm32-unknown-unknown target
+        run: cargo check --manifest-path rust/Cargo.toml -p cortenforge-mj --target wasm32-unknown-unknown --features extensions,serde
+
+      - name: Verify crates.io package tarballs
+        run: |
+          cargo package --manifest-path rust/Cargo.toml -p cortenforge-mj-types --locked
+          cargo package --manifest-path rust/Cargo.toml -p cortenforge-mj-qhull --locked
+          for pkg in \
+            cortenforge-mj-types \
+            cortenforge-mj-qhull \
+            cortenforge-mj-engine \
+            cortenforge-mj-compile \
+            cortenforge-mj-batch \
+            cortenforge-mj
+          do
+            cargo package --manifest-path rust/Cargo.toml -p "$pkg" --no-verify --locked --list
+          done
+
+  unit-tests:
+    name: Per-Crate Unit Tests (Feature Matrix)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Run default feature unit tests per crate
+        run: |
+          for pkg in \
+            cortenforge-mj-types \
+            cortenforge-mj-qhull \
+            cortenforge-mj-engine \
+            cortenforge-mj-compile \
+            cortenforge-mj-batch \
+            cortenforge-mj \
+            xtask
+          do
+            cargo test --manifest-path rust/Cargo.toml -p "$pkg"
+          done
+
+      - name: Run extensions & serde unit tests per crate
+        run: |
+          cargo test --manifest-path rust/Cargo.toml -p cortenforge-mj-types --features extensions,serde
+          cargo test --manifest-path rust/Cargo.toml -p cortenforge-mj-engine --features extensions
+          cargo test --manifest-path rust/Cargo.toml -p cortenforge-mj-compile --features extensions
+          cargo test --manifest-path rust/Cargo.toml -p cortenforge-mj-batch --features extensions
+          cargo test --manifest-path rust/Cargo.toml -p cortenforge-mj --features extensions,serde
+
+      - name: Run single-precision unit tests per crate
+        run: |
+          for pkg in \
+            cortenforge-mj-types \
+            cortenforge-mj-engine \
+            cortenforge-mj-compile \
+            cortenforge-mj-batch \
+            cortenforge-mj
+          do
+            cargo test --manifest-path rust/Cargo.toml -p "$pkg" --features single-precision
+          done
+
+  c-oracle-conformance:
+    name: C Oracle Differential Conformance (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Build in-tree C libmujoco oracle
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMUJOCO_BUILD_EXAMPLES=OFF \
+            -DMUJOCO_BUILD_SIMULATE=OFF \
+            -DMUJOCO_BUILD_STUDIO=OFF \
+            -DMUJOCO_BUILD_TESTS=OFF \
+            -DMUJOCO_BUILD_MACOS_FRAMEWORKS=OFF \
+            -DMUJOCO_TEST_PYTHON_UTIL=OFF
+          cmake --build build --target mujoco
+
+      - name: Run full differential conformance suite (default & extensions)
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
+        run: |
+          cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --release
+          cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --features extensions --release
+          cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --test phase_h1_seams_extensions --features extensions,serde

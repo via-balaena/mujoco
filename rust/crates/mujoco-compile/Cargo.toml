@@ -1,23 +1,32 @@
 [package]
-name = "mujoco-compile"
-description = "Pure-Rust MuJoCo 4.1+ MjSpec builder, model compiler, VFS, MJCF XML reader/writer, URDF importer, and MJB/MJZ I/O."
+name = "cortenforge-mj-compile"
+description = "Pure-Rust 4.1+ MjSpec model builder, compiler, VFS, MJCF XML reader/writer, URDF importer, and MJB/MJZ I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco_compile"
+path = "src/lib.rs"
 
 [dependencies]
-mujoco-types = { workspace = true }
-mujoco-engine = { workspace = true }
-mujoco-qhull = { workspace = true }
+cortenforge-mj-types = { workspace = true }
+cortenforge-mj-engine = { workspace = true }
+cortenforge-mj-qhull = { workspace = true }
 
 [features]
 default = []
 # Backwards-compatible no-op alias (convex hulls are unconditionally pure Apache-2.0).
-pure-apache-hull = ["mujoco-qhull/pure-apache-hull"]
-single-precision = ["mujoco-types/single-precision", "mujoco-engine/single-precision"]
-extensions = ["mujoco-types/extensions", "mujoco-engine/extensions"]
+pure-apache-hull = ["cortenforge-mj-qhull/pure-apache-hull"]
+single-precision = ["cortenforge-mj-types/single-precision", "cortenforge-mj-engine/single-precision"]
+extensions = ["cortenforge-mj-types/extensions", "cortenforge-mj-engine/extensions"]
 
 [lints]
 workspace = true

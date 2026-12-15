@@ -1,35 +1,44 @@
 [package]
-name = "mujoco"
-description = "Pure-Rust MuJoCo 4.1+ physics simulator, MjSpec compiler, and batched rollout engine."
+name = "cortenforge-mj"
+description = "Pure-Rust 4.1+ physics simulator, MjSpec/MJCF/URDF compiler, and batched multi-environment rollout engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco"
+path = "src/lib.rs"
 
 [dependencies]
-mujoco-types = { workspace = true }
-mujoco-engine = { workspace = true }
-mujoco-compile = { workspace = true }
-mujoco-batch = { workspace = true }
+cortenforge-mj-types = { workspace = true }
+cortenforge-mj-engine = { workspace = true }
+cortenforge-mj-compile = { workspace = true }
+cortenforge-mj-batch = { workspace = true }
 
 [features]
 default = []
 # Backwards-compatible no-op alias (convex hulls are unconditionally pure Apache-2.0).
-pure-apache-hull = ["mujoco-compile/pure-apache-hull"]
+pure-apache-hull = ["cortenforge-mj-compile/pure-apache-hull"]
 single-precision = [
-  "mujoco-types/single-precision",
-  "mujoco-engine/single-precision",
-  "mujoco-compile/single-precision",
-  "mujoco-batch/single-precision",
+  "cortenforge-mj-types/single-precision",
+  "cortenforge-mj-engine/single-precision",
+  "cortenforge-mj-compile/single-precision",
+  "cortenforge-mj-batch/single-precision",
 ]
 extensions = [
-  "mujoco-types/extensions",
-  "mujoco-engine/extensions",
-  "mujoco-compile/extensions",
-  "mujoco-batch/extensions",
+  "cortenforge-mj-types/extensions",
+  "cortenforge-mj-engine/extensions",
+  "cortenforge-mj-compile/extensions",
+  "cortenforge-mj-batch/extensions",
 ]
-serde = ["mujoco-types/serde"]
+serde = ["cortenforge-mj-types/serde"]
 
 [lints]
 workspace = true

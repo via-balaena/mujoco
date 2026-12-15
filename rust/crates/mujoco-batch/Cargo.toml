@@ -1,20 +1,29 @@
 [package]
-name = "mujoco-batch"
-description = "Pure-Rust MuJoCo 4.1+ batched multi-environment rollout engine (MjBatch)."
+name = "cortenforge-mj-batch"
+description = "Pure-Rust 4.1+ batched multi-environment parallel simulation and rollout engine (MjBatch)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco_batch"
+path = "src/lib.rs"
 
 [dependencies]
-mujoco-types = { workspace = true }
-mujoco-engine = { workspace = true }
+cortenforge-mj-types = { workspace = true }
+cortenforge-mj-engine = { workspace = true }
 
 [features]
 default = []
-single-precision = ["mujoco-types/single-precision", "mujoco-engine/single-precision"]
-extensions = ["mujoco-types/extensions", "mujoco-engine/extensions"]
+single-precision = ["cortenforge-mj-types/single-precision", "cortenforge-mj-engine/single-precision"]
+extensions = ["cortenforge-mj-types/extensions", "cortenforge-mj-engine/extensions"]
 
 [lints]
 workspace = true

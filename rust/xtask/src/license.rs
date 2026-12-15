@@ -88,12 +88,22 @@ pub fn verify_workspace_licenses(rust_dir: &Path) -> Result<LicenseReport, Vec<S
         }
     }
 
-    // 3. Verify `rust/NOTICE` contents.
+    // 3. Verify `rust/NOTICE` contents and per-crate packaging files (`LICENSE`, `NOTICE`, `README.md`)
+    //    plus trademark hygiene on publishable crate names.
     let notice_path = rust_dir.join("NOTICE");
-    match fs::read_to_string(&notice_path) {
-        Ok(text) => check_notice_text(&text, &mut findings),
-        Err(err) => findings.push(format!("cannot read {}: {err}", notice_path.display())),
-    }
+    let root_notice = fs::read_to_string(&notice_path)
+        .inspect(|text| check_notice_text(text, &mut findings))
+        .inspect_err(|err| findings.push(format!("cannot read {}: {err}", notice_path.display())))
+        .ok();
+    let root_license = rust_dir
+        .parent()
+        .and_then(|repo| fs::read_to_string(repo.join("LICENSE")).ok());
+    check_publishable_crates(
+        &rust_dir.join("crates"),
+        root_license.as_deref(),
+        root_notice.as_deref(),
+        &mut findings,
+    );
 
     // 4. Verify no `COPYING.txt` exists anywhere under `rust/crates/`, `rust/tests/`, or `rust/xtask/`.
     for sub in ["crates", "tests", "xtask"] {
@@ -155,6 +165,105 @@ fn has_workspace_apache2(manifest_text: &str) -> bool {
         }
     }
     false
+}
+
+fn check_publishable_crates(
+    crates_root: &Path,
+    root_license: Option<&str>,
+    root_notice: Option<&str>,
+    findings: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(crates_root) else {
+        return;
+    };
+    let mut crate_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for cdir in crate_dirs {
+        let manifest_path = cdir.join("Cargo.toml");
+        if let Ok(text) = fs::read_to_string(&manifest_path)
+            && let Some(pkg_name) = extract_package_name(&text)
+            && pkg_name.to_ascii_lowercase().contains("mujoco")
+        {
+            findings.push(format!(
+                "{}: publishable package name `{pkg_name}` must not contain trademarked substring `mujoco`",
+                manifest_path.display()
+            ));
+        }
+        let lic_path = cdir.join("LICENSE");
+        match fs::read_to_string(&lic_path) {
+            Ok(text) => {
+                if let Some(expected) = root_license
+                    && text != expected
+                {
+                    findings.push(format!(
+                        "{} differs from repository root LICENSE",
+                        lic_path.display()
+                    ));
+                }
+            }
+            Err(err) => findings.push(format!(
+                "missing crate LICENSE {}: {err}",
+                lic_path.display()
+            )),
+        }
+        let crate_notice_path = cdir.join("NOTICE");
+        match fs::read_to_string(&crate_notice_path) {
+            Ok(text) => {
+                if let Some(expected) = root_notice
+                    && text != expected
+                {
+                    findings.push(format!(
+                        "{} differs from rust/NOTICE",
+                        crate_notice_path.display()
+                    ));
+                }
+            }
+            Err(err) => findings.push(format!(
+                "missing crate NOTICE {}: {err}",
+                crate_notice_path.display()
+            )),
+        }
+        let readme_path = cdir.join("README.md");
+        match fs::read_to_string(&readme_path) {
+            Ok(text) => {
+                if !text.contains("Not affiliated with or endorsed by Google DeepMind.") {
+                    findings.push(format!(
+                        "{} missing required non-affiliation disclaimer",
+                        readme_path.display()
+                    ));
+                }
+            }
+            Err(err) => findings.push(format!(
+                "missing crate README.md {}: {err}",
+                readme_path.display()
+            )),
+        }
+    }
+}
+
+fn extract_package_name(manifest_text: &str) -> Option<&str> {
+    let mut in_pkg = false;
+    for raw in manifest_text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_pkg = line == "[package]";
+            continue;
+        }
+        if in_pkg && let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let trimmed = val.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn check_crate_manifest_license(manifest_text: &str) -> Result<(), String> {

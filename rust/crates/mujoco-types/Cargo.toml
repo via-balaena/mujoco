@@ -1,20 +1,29 @@
 [package]
-name = "mujoco-types"
-description = "Core types, precision aliases, flags, safe dual-ended Arena, and plugin/callback traits for pure-Rust MuJoCo 4.1+."
+name = "cortenforge-mj-types"
+description = "Core types, precision aliases, flags, safe dual-ended Arena, and plugin/callback traits for the pure-Rust 4.1+ physics simulation workspace."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**", "Cargo.toml", "LICENSE", "NOTICE", "README.md"]
+
+[lib]
+name = "mujoco_types"
+path = "src/lib.rs"
 
 [dependencies]
 serde = { workspace = true, optional = true }
 
 [features]
 default = []
-# Matches MuJoCo's `mjUSESINGLE` (`mjtNum` = `f32` instead of `f64`).
+# Matches upstream `mjUSESINGLE` (`mjtNum` = `f32` instead of `f64`).
 single-precision = []
-# Opt-in non-MuJoCo extensions (degree-10 joint/tendon polycoef, distance equality, ASCII/large STL, ASCII/binary PLY, >4-gon OBJ, energy_initial).
+# Opt-in non-standard extensions (degree-10 joint/tendon polycoef, distance equality, ASCII/large STL, ASCII/binary PLY, >4-gon OBJ, energy_initial).
 extensions = []
 # Optional Serialize / Deserialize derives for MjModel, MjData, options, enums, and flags.
 serde = ["dep:serde"]
