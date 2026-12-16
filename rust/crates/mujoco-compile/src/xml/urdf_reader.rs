@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust URDF (`<robot>`) XML reader (`src/xml/xml_urdf.cc` port).
 //!
 //! Parses standard URDF 1.0 robot descriptions plus MuJoCo's `<mujoco>` extension block

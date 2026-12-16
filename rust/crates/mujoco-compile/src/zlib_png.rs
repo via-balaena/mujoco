@@ -1,3 +1,9 @@
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Original pure-Rust implementation for the Pure-Rust MuJoCo workspace.
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Zero-dependency pure-Rust RFC 1951 DEFLATE, RFC 1950 zlib, and PNG image decoder.
 //!
 //! Powers texture and heightfield PNG loading in `asset.rs` as well as `.mjz` zip archive

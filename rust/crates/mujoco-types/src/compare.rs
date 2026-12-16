@@ -1,3 +1,9 @@
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Original pure-Rust implementation for the Pure-Rust MuJoCo workspace.
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Platform-aware floating-point parity comparison helpers for C-oracle differential tests.
 //!
 //! Enforces two invariants from the workspace testing rules:

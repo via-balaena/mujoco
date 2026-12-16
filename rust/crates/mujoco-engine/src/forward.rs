@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Forward dynamics pipeline (`mj_forward`, `mj_forwardSkip`, `mj_fwdKinematics`, `mj_fwdPosition`,
 //! `mj_fwdVelocity`, `mj_fwdActuation`, `mj_fwdAcceleration`, `mj_fwdConstraint`), state sanity
 //! checks (`mj_checkPos`, `mj_checkVel`, `mj_checkAcc`), activation & state advancement

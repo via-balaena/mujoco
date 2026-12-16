@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Mesh compilation pipeline mirroring `mjCMesh::Process()` (`src/user/user_mesh.cc`),
 //! including STL/OBJ/MSH loaders, procedural builtin meshes, convex hull graph & polygon
 //! extraction, inertia/principal-axis reorientation, BVH, 4.1 SDF octree, and SIMD hull blocks.

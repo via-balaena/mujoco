@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Ray casting against primitive geoms, triangles, `BVH` meshes, mesh sites, heightfields,
 //! signed distance fields, flexes, skins, and batched multi-ray cone-culled queries
 //! (`src/engine/engine_ray.h` and `src/engine/engine_ray.c` port).

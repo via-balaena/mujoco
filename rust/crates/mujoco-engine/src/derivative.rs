@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Analytical derivatives of spatial algebra, quaternion kinematics, smooth forces (`mjd_smooth_vel`),
 //! recursive Newton-Euler Coriolis/centrifugal bias (`mjd_rne_vel_dense`, `mjd_freeBias_vel`,
 //! `mjd_freeMhat`, `mjd_freeGyroJoints`), actuators (`mjd_actuator_vel`, `mjd_actuatorLenDeriv`,

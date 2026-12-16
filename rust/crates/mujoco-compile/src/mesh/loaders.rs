@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Mesh file decoders (binary STL, Wavefront OBJ, binary MSH, plus ASCII STL and PLY behind
 //! `extensions`) and MuJoCo 4.1+ procedural builtin mesh generators (`src/user/user_mesh.cc`,
 //! `plugin/stl_decoder`, `plugin/obj_decoder` port).

@@ -1,3 +1,9 @@
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Original pure-Rust implementation for the Pure-Rust MuJoCo workspace.
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Zero-dependency pure-Rust XML 1.0 DOM parser and formatted serializer.
 //!
 //! Used by the MJCF reader/writer, URDF importer, and MJZ archive path rewriter with

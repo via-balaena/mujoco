@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust MuJoCo 4.1+ `MjSpec` intermediate representation (`include/mujoco/mjspec.h`),
 //! exact default initializers (`src/user/user_init.c`), orientation & frame math
 //! (`src/user/user_util.cc`), and actuator shortcut builders (`src/user/user_api.cc`).

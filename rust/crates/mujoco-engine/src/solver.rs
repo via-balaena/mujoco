@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Constraint solvers: dual Projected Gauss-Seidel (`PGS`), dual post-solve `NoSlip`, primal
 //! nonlinear Conjugate Gradient (`CG` with Hager-Zhang direction updates), and primal `Newton`
 //! (exact dense / reverse-Cholesky sparse `Hessian` with rank-1 `Cholesky` active-set updates,

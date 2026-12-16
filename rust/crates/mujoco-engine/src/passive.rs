@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Passive forces (`mj_passive`), joint/DOF/flex/tendon spring-dampers (`mj_springdamper`),
 //! gravity compensation (`mj_gravcomp`), fluid models (`mj_fluid`), passive adhesion, and
 //! potential/kinetic energy (`mj_energyPos`, `mj_energyVel`).

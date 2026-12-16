@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Canonical MuJoCo 4.1.1 X-macro tables (`MJMODEL_*` and `MJDATA_*` from `mjxmacro.h`).
 
 /// Number of `MjSize` fields in `MjModel` (`MJMODEL_SIZES`, 100 in MuJoCo 4.1.1).

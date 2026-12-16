@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Kinematic tree and asset compilation passes (`mjCBody`, `mjCFrame`, `mjCJoint`, `mjCGeom`,
 //! `mjCSite`, `mjCCamera`, `mjCLight`, `mjCBoundingVolumeHierarchy`, plus mesh/hfield/texture/skin
 //! asset indexing).

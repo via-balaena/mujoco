@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Flex elasticity, bending, Discrete Elastic Rod, coarse shell cage, and Finite Cell Method
 //! (FCM) numerical kernels (`src/user/user_flexcomp.h` and `src/user/user_flexcomp.cc` port).
 

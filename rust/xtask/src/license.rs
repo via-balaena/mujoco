@@ -24,6 +24,11 @@ const REQUIRED_NOTICE_LINES: &[&str] = &[
 
 const FORBIDDEN_NOTICE_TOKENS: &[&str] = &["Qhull", "BSD-3-Clause", "COPYING.txt"];
 
+const REQUIRED_SOURCE_HEADER_LINES: &[&str] = &[
+    "// SPDX-License-Identifier: Apache-2.0",
+    "// Not affiliated with or endorsed by Google DeepMind.",
+];
+
 const FORBIDDEN_SOURCE_TOKENS: &[&str] = &[
     "libqhull_r",
     "poly2_r.c",
@@ -137,7 +142,10 @@ pub fn verify_workspace_licenses(rust_dir: &Path) -> Result<LicenseReport, Vec<S
     rs_files.sort();
     for path in &rs_files {
         match fs::read_to_string(path) {
-            Ok(text) => check_rust_source_provenance(path, &text, &mut findings),
+            Ok(text) => {
+                check_rust_source_header(path, &text, &mut findings);
+                check_rust_source_provenance(path, &text, &mut findings);
+            }
             Err(err) => findings.push(format!("cannot read {}: {err}", path.display())),
         }
     }
@@ -306,6 +314,24 @@ fn check_notice_text(notice_text: &str, findings: &mut Vec<String>) {
     }
 }
 
+fn check_rust_source_header(path: &Path, text: &str, findings: &mut Vec<String>) {
+    let header: Vec<&str> = text.lines().take(12).collect();
+    if !header.iter().any(|line| line.starts_with("// Copyright ")) {
+        findings.push(format!(
+            "{}: missing top-of-file `// Copyright ...` header",
+            path.display()
+        ));
+    }
+    for &req in REQUIRED_SOURCE_HEADER_LINES {
+        if !header.contains(&req) {
+            findings.push(format!(
+                "{}: missing top-of-file header line `{req}`",
+                path.display()
+            ));
+        }
+    }
+}
+
 fn check_rust_source_provenance(path: &Path, text: &str, findings: &mut Vec<String>) {
     for (idx, line) in text.lines().enumerate() {
         for &tok in FORBIDDEN_SOURCE_TOKENS {
@@ -380,5 +406,27 @@ mod tests {
             &mut src_findings,
         );
         assert_eq!(src_findings.len(), 2);
+
+        let mut hdr_ok = Vec::new();
+        check_rust_source_header(
+            Path::new("ok.rs"),
+            "// Copyright 2021-2026 DeepMind Technologies Limited\n\
+             // Copyright 2026 Via Balaena\n\
+             // SPDX-License-Identifier: Apache-2.0\n\
+             //\n\
+             // Ported to Rust and adapted from MuJoCo.\n\
+             // Not affiliated with or endorsed by Google DeepMind.\n\n\
+             //! Module docs.\n",
+            &mut hdr_ok,
+        );
+        assert!(hdr_ok.is_empty());
+
+        let mut hdr_missing = Vec::new();
+        check_rust_source_header(
+            Path::new("missing.rs"),
+            "//! Module docs.\n",
+            &mut hdr_missing,
+        );
+        assert_eq!(hdr_missing.len(), 3);
     }
 }

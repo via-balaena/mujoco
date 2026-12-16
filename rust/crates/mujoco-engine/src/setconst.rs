@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Model constant computation (`mj_setConstGroups`, `mj_setConst`, `mj_setCompiledConst`):
 //! frame alignment flags, geom/BVH bounds, 15-point Gauss-Kronrod fluid added mass & inertia,
 //! kinematic tree/sleep policies, tendon/flex Jacobian sparsity, rest-state `qpos0` kinematics

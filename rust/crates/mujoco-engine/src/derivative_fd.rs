@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Finite-difference derivatives of smooth forces, simulation stepping, and inverse dynamics
 //! (`mjd_passive_velFD`, `mjd_smooth_velFD`, `mjd_stepFD`, `mjd_transitionFD`, `mjd_inverseFD`;
 //! `src/engine/engine_derivative_fd.h` and `src/engine/engine_derivative_fd.c` port).
