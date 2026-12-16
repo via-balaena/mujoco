@@ -1600,7 +1600,7 @@ fn make_sphere(subdiv: usize, make_faces: bool) -> RawMeshData {
             idx
         };
 
-        for chunk in face.chunks_exact(3) {
+        for chunk in face.as_chunks::<3>().0 {
             let (v1, v2, v3) = (chunk[0], chunk[1], chunk[2]);
             let m12 = get_mid(v1, v2, &mut vert);
             let m23 = get_mid(v2, v3, &mut vert);
@@ -1897,7 +1897,7 @@ f 1 2 3 4 5 6
         let mesh = decode_obj(obj).expect("concave 6-gon should triangulate under extensions");
         assert_eq!(mesh.face.len(), 4 * 3, "6-gon yields 4 triangles");
         let mut total_signed_area = 0.0_f64;
-        for tri in mesh.face.chunks_exact(3) {
+        for tri in mesh.face.as_chunks::<3>().0 {
             let p = |i: i32| -> [f64; 3] {
                 let u = i as usize;
                 [

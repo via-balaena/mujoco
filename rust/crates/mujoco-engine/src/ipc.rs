@@ -569,6 +569,7 @@ const fn cnt_exp(cnt: i32) -> i32 {
 }
 
 #[inline]
+#[allow(clippy::manual_swap)]
 const fn sort2_arr(arr: &mut [i32; 4], i: usize, j: usize) {
     if arr[i] > arr[j] {
         let tmp = arr[i];

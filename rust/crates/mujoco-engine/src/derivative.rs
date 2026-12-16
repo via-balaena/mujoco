@@ -8694,11 +8694,11 @@ mod tests {
     #[test]
     fn flex_contact_law_and_empty_stiff_arena_behave_safely() {
         // Massless pair (`k == 0`, `lam == 0`) produces zero slack/residual without `NaN`.
-        assert!(flex_contact_slack(0.0, -0.01, 0.0) == 0.0);
+        assert_eq!(flex_contact_slack(0.0, -0.01, 0.0), 0.0);
         assert!((flex_contact_slack(0.0, 0.02, 0.0) - 0.02).abs() < 1e-6);
         assert!((flex_contact_residual(100.0, 0.01, 0.0, 5.0) - (-0.04)).abs() < 1e-6);
-        assert!(flex_contact_friction(0.0, 10.0, 0.1, 50.0) == 0.0);
-        assert!(flex_contact_friction(0.5, 0.0, 0.1, 50.0) == 0.0);
+        assert_eq!(flex_contact_friction(0.0, 10.0, 0.1, 50.0), 0.0);
+        assert_eq!(flex_contact_friction(0.5, 0.0, 0.1, 50.0), 0.0);
         assert!((flex_contact_friction(0.5, 10.0, 0.0, 100.0) - 100.0).abs() < 1e-5);
 
         let (m, mut d) = build_two_tree_test_model();

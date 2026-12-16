@@ -615,8 +615,8 @@ pub fn actuator_disabled(model: &MjModel, actuator_id: usize) -> bool {
 pub fn get_totalmass(model: &MjModel) -> Real {
     let nbody = mjsize_usize(model.nbody);
     let mut res: Real = 0.0;
-    for i in 1..nbody {
-        res += model.body_mass[i];
+    for &mass in &model.body_mass[1..nbody] {
+        res += mass;
     }
     res
 }

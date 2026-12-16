@@ -394,7 +394,7 @@ mod tests {
              Apache License, Version 2.0\n",
             &mut findings,
         );
-        assert!(findings.is_empty());
+        assert_eq!(findings, Vec::<String>::new());
 
         check_notice_text("Qhull BSD-3-Clause COPYING.txt", &mut findings);
         assert!(findings.len() >= 7);
@@ -419,7 +419,7 @@ mod tests {
              //! Module docs.\n",
             &mut hdr_ok,
         );
-        assert!(hdr_ok.is_empty());
+        assert_eq!(hdr_ok, Vec::<String>::new());
 
         let mut hdr_missing = Vec::new();
         check_rust_source_header(

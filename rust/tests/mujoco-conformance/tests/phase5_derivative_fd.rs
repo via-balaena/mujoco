@@ -2,6 +2,7 @@
     clippy::cast_precision_loss,
     clippy::float_cmp,
     clippy::missing_panics_doc,
+    clippy::needless_range_loop,
     clippy::similar_names,
     clippy::too_many_lines
 )]

@@ -581,14 +581,7 @@ impl MjData {
             }
         }
 
-        let nflex = mjsize_to_usize(model.nflex);
-        for f in 0..nflex {
-            if model.flex_plasticadr[f] >= 0
-                && let Some(valid) = self.flex_hessian_valid.get_mut(f)
-            {
-                *valid = false;
-            }
-        }
+        self.invalidate_plastic_hessian(model);
     }
 
     /// Recompute `tree_awake`, `body_awake`, `body_awake_ind`, `parent_awake_ind`, and `dof_awake_ind` (`mj_updateSleepInit`).
@@ -889,10 +882,13 @@ impl MjData {
 
     fn invalidate_plastic_hessian(&mut self, model: &MjModel) {
         let nflex = mjsize_to_usize(model.nflex);
-        for f in 0..nflex {
-            if model.flex_plasticadr[f] >= 0
-                && let Some(valid) = self.flex_hessian_valid.get_mut(f)
-            {
+        for (&adr, valid) in model
+            .flex_plasticadr
+            .iter()
+            .zip(self.flex_hessian_valid.iter_mut())
+            .take(nflex)
+        {
+            if adr >= 0 {
                 *valid = false;
             }
         }

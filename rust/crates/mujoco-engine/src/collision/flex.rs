@@ -12,6 +12,7 @@
 #![allow(
     clippy::manual_midpoint,
     clippy::many_single_char_names,
+    clippy::mut_mut,
     clippy::needless_range_loop,
     clippy::similar_names,
     clippy::too_many_arguments,

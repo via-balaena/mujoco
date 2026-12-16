@@ -91,14 +91,11 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
         0x5be0_cd19,
     ];
 
-    let mut chunks = bytes.chunks_exact(64);
-    for block in &mut chunks {
-        let mut arr = [0_u8; 64];
-        arr.copy_from_slice(block);
-        compress(&mut state, &arr);
+    let (blocks, rem) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
     }
 
-    let rem = chunks.remainder();
     let bit_len = (bytes.len() as u64) * 8;
     let mut tail = [0_u8; 128];
     tail[..rem.len()].copy_from_slice(rem);

@@ -2524,8 +2524,8 @@ pub fn eff_flex_stiff_possible(model: &MjModel, f: usize) -> bool {
     }
     let nflex = mjsize_usize(model.nflex);
     let mut end = mjsize_usize(model.nflexbending);
-    for g in (f + 1)..nflex {
-        if let Ok(next_adr) = usize::try_from(model.flex_bendingadr[g]) {
+    for &adr in &model.flex_bendingadr[(f + 1)..nflex] {
+        if let Ok(next_adr) = usize::try_from(adr) {
             end = next_adr;
             break;
         }

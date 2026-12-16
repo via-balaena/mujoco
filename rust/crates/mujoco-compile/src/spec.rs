@@ -3259,7 +3259,7 @@ pub fn resolve_orientation(
                     b'z' | b'Z' => qrot[3] = sa,
                     _ => return Err("euler sequence can only contain x, y, z, X, Y, Z"),
                 }
-                q = if matches!(sequence[i], b'x' | b'y' | b'z') {
+                q = if matches!(sequence[i], b'x'..=b'z') {
                     mul_quat(q, qrot)
                 } else {
                     mul_quat(qrot, q)

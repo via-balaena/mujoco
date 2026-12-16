@@ -1532,7 +1532,7 @@ pub fn make_flexcomp(
             }
             pinned[pid as usize] = true;
         }
-        for chunk in fc.pinrange.chunks_exact(2) {
+        for chunk in fc.pinrange.as_chunks::<2>().0 {
             let (lo, hi) = (chunk[0], chunk[1]);
             if lo < 0 || (lo as usize) >= npin || hi < 0 || (hi as usize) >= npin {
                 return Err(SpecError::new("pinrange out of range"));
