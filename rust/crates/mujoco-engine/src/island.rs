@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Constraint island discovery, disjoint-set union (`DSU`), sparse adjacency flood-fill,
 //! and island-ordered degree-of-freedom / constraint permutations
 //! (`src/engine/engine_island.h` and `src/engine/engine_island.c` port).

@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Position-, velocity-, and acceleration-stage sensor evaluation (`mj_sensorPos`, `mj_sensorVel`,
 //! `mj_sensorAcc`, `mj_computeSensor`), delayed/interval history buffer reads, contact/rangefinder/
 //! tactile/distance queries, user sensor callbacks, and potential/kinetic energy re-exports

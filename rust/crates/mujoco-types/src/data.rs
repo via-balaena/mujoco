@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! MuJoCo 4.1.1 flat SoA + [`Arena`] [`MjData`] state, contact/diagnostic structs, and `StateSpec` vectors.
 
 use core::fmt;
@@ -574,14 +581,7 @@ impl MjData {
             }
         }
 
-        let nflex = mjsize_to_usize(model.nflex);
-        for f in 0..nflex {
-            if model.flex_plasticadr[f] >= 0
-                && let Some(valid) = self.flex_hessian_valid.get_mut(f)
-            {
-                *valid = false;
-            }
-        }
+        self.invalidate_plastic_hessian(model);
     }
 
     /// Recompute `tree_awake`, `body_awake`, `body_awake_ind`, `parent_awake_ind`, and `dof_awake_ind` (`mj_updateSleepInit`).
@@ -882,10 +882,13 @@ impl MjData {
 
     fn invalidate_plastic_hessian(&mut self, model: &MjModel) {
         let nflex = mjsize_to_usize(model.nflex);
-        for f in 0..nflex {
-            if model.flex_plasticadr[f] >= 0
-                && let Some(valid) = self.flex_hessian_valid.get_mut(f)
-            {
+        for (&adr, valid) in model
+            .flex_plasticadr
+            .iter()
+            .zip(self.flex_hessian_valid.iter_mut())
+            .take(nflex)
+        {
+            if adr >= 0 {
                 *valid = false;
             }
         }

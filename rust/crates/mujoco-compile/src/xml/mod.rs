@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust MuJoCo 4.1+ XML (MJCF), URDF, and MJZ (ZIP) parsers and serializers
 //! (`src/xml/` port).
 //!
@@ -84,7 +91,8 @@ fn sniff_xml_root_tag(mut s: &str) -> Option<&str> {
         {
             let end = rest.find('>')?;
             s = &rest[end + 1..];
-        } else if let Some(rest) = s.strip_prefix('<') {
+        } else {
+            let rest = s.strip_prefix('<')?;
             let len = rest
                 .bytes()
                 .take_while(|&b| {
@@ -92,8 +100,6 @@ fn sniff_xml_root_tag(mut s: &str) -> Option<&str> {
                 })
                 .count();
             return (len > 0).then_some(&rest[..len]);
-        } else {
-            return None;
         }
     }
 }

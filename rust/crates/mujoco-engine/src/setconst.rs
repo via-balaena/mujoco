@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Model constant computation (`mj_setConstGroups`, `mj_setConst`, `mj_setCompiledConst`):
 //! frame alignment flags, geom/BVH bounds, 15-point Gauss-Kronrod fluid added mass & inertia,
 //! kinematic tree/sleep policies, tendon/flex Jacobian sparsity, rest-state `qpos0` kinematics
@@ -271,9 +278,8 @@ fn set_sameframe(model: &mut MjModel) {
 fn geom_bound(model: &MjModel, g: usize) -> Option<([Real; 6], Real)> {
     let size = slice3(&model.geom_size, 3 * g);
     let mut aamm = [0.0 as Real; 6];
-    let rbound: Real;
 
-    match GeomType::try_from(model.geom_type[g]) {
+    let rbound: Real = match GeomType::try_from(model.geom_type[g]) {
         Ok(GeomType::Mesh) => return None,
         Ok(GeomType::Sdf) => {
             if model.geom_dataid[g] < 0
@@ -289,8 +295,7 @@ fn geom_bound(model: &MjModel, g: usize) -> Option<([Real; 6], Real)> {
                 let mx = mju_max(aabb.min[0].abs(), aabb.max[0].abs());
                 let my = mju_max(aabb.min[1].abs(), aabb.max[1].abs());
                 let mz = mju_max(aabb.min[2].abs(), aabb.max[2].abs());
-                rbound = (mx * mx + my * my + mz * mz).sqrt();
-                return Some((aamm, rbound));
+                return Some((aamm, (mx * mx + my * my + mz * mz).sqrt()));
             }
             return None;
         }
@@ -303,7 +308,7 @@ fn geom_bound(model: &MjModel, g: usize) -> Option<([Real; 6], Real)> {
             aamm[3] = hsize[0];
             aamm[4] = hsize[1];
             aamm[5] = hsize[2];
-            rbound = (hsize[0] * hsize[0]
+            let rbound = (hsize[0] * hsize[0]
                 + hsize[1] * hsize[1]
                 + mju_max(hsize[2] * hsize[2], hsize[3] * hsize[3]))
             .sqrt();
@@ -322,33 +327,33 @@ fn geom_bound(model: &MjModel, g: usize) -> Option<([Real; 6], Real)> {
             aamm[3] = size[0];
             aamm[4] = size[0];
             aamm[5] = size[0];
-            rbound = size[0];
+            size[0]
         }
         Ok(GeomType::Capsule) => {
             aamm[3] = size[0];
             aamm[4] = size[0];
             aamm[5] = size[0] + size[1];
-            rbound = size[0] + size[1];
+            size[0] + size[1]
         }
         Ok(GeomType::Cylinder) => {
             aamm[3] = size[0];
             aamm[4] = size[0];
             aamm[5] = size[1];
-            rbound = (size[0] * size[0] + size[1] * size[1]).sqrt();
+            (size[0] * size[0] + size[1] * size[1]).sqrt()
         }
         Ok(GeomType::Ellipsoid) => {
             aamm[3..6].copy_from_slice(&size);
-            rbound = mju_max(mju_max(size[0], size[1]), size[2]);
+            mju_max(mju_max(size[0], size[1]), size[2])
         }
         Ok(GeomType::Box) => {
             aamm[3..6].copy_from_slice(&size);
-            rbound = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt();
+            (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt()
         }
         Ok(_) | Err(_) => {
             aamm[3..6].copy_from_slice(&size);
-            rbound = 0.0;
+            0.0
         }
-    }
+    };
 
     aamm[0] = -aamm[3];
     aamm[1] = -aamm[4];
@@ -1605,11 +1610,17 @@ fn body_size(model: &MjModel, data: &MjData, body: &mut [Real]) {
         let g_start = idx(model.body_geomadr[i]);
         let g_end = g_start + g_num;
         let xipos = slice3(&data.xipos, 3 * i);
-        for id in g_start..g_end {
-            if model.geom_rbound[id] > 0.0 {
+        for (id, &rbound) in model
+            .geom_rbound
+            .iter()
+            .enumerate()
+            .take(g_end)
+            .skip(g_start)
+        {
+            if rbound > 0.0 {
                 *body_i = mju_max(
                     *body_i,
-                    model.geom_rbound[id] + dist3(&xipos, &slice3(&data.geom_xpos, 3 * id)),
+                    rbound + dist3(&xipos, &slice3(&data.geom_xpos, 3 * id)),
                 );
             }
         }
@@ -1619,11 +1630,11 @@ fn body_size(model: &MjModel, data: &MjData, body: &mut [Real]) {
         if model.flex_interp[f] != 0 {
             let n_start = idx(model.flex_nodeadr[f]);
             let n_end = n_start + idx(model.flex_nodenum[f]);
-            for v1 in n_start..n_end {
-                let b1 = idx(model.flex_nodebodyid[v1]);
+            for &nb1 in &model.flex_nodebodyid[n_start..n_end] {
+                let b1 = idx(nb1);
                 let p1 = slice3(&data.xpos, 3 * b1);
-                for v2 in n_start..n_end {
-                    let b2 = idx(model.flex_nodebodyid[v2]);
+                for &nb2 in &model.flex_nodebodyid[n_start..n_end] {
+                    let b2 = idx(nb2);
                     let edge = dist3(&p1, &slice3(&data.xpos, 3 * b2));
                     body[b1] = mju_max(body[b1], edge);
                 }

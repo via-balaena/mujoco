@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust MuJoCo 4.1.1 MJCF XML reader (`src/xml/xml_native_reader.cc`,
 //! `src/xml/xml_shortcut.cc`, and `src/xml/xml.cc` port).
 //!

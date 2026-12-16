@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Inverse dynamics pipeline (`mj_inverse`, `mj_inverseSkip`, `mj_invPosition`,
 //! `mj_invVelocity`, `mj_invConstraint`), discrete-to-continuous acceleration mapping, and
 //! forward-vs-inverse consistency diagnostics (`mj_compareFwdInv`)

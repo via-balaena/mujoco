@@ -1710,12 +1710,12 @@ fn history_zero_samples_handled_without_div_by_zero() {
     let mut empty_buf = [0.0 as Real; 4];
     let mut out = [0.0 as Real; 2];
     let slot_n0 = history_insert(&mut empty_buf, 0, 2, f64_to_real(0.1));
-    assert!(slot_n0.is_empty());
+    assert_eq!(slot_n0, [] as [Real; 0]);
     let slot_d0 = history_insert(&mut empty_buf, 2, 0, f64_to_real(0.1));
-    assert!(slot_d0.is_empty());
+    assert_eq!(slot_d0, [] as [Real; 0]);
 
     let read_n0 = history_read(&empty_buf, 0, 2, &mut out, f64_to_real(0.05), 1);
-    assert!(read_n0.is_empty());
+    assert_eq!(read_n0, [] as [Real; 0]);
     let read_d0 = history_read(&empty_buf, 2, 0, &mut out, f64_to_real(0.05), 1);
-    assert!(read_d0.is_empty());
+    assert_eq!(read_d0, [] as [Real; 0]);
 }

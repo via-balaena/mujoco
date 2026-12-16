@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Top-level collision detection driver: covariance-aligned Sweep-and-Prune (`SAP`) broadphase,
 //! dual-tree oriented bounding-box (`OBB`) / axis-aligned bounding-box (`AABB`) BVH midphase,
 //! heightfield prism and flex cell expansion, candidate-pair arena accounting, narrowphase

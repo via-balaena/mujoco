@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Compressed Sparse Row (CSR) and kinematic-tree sparsity operations
 //! (`src/engine/engine_util_sparse.c` and `src/engine/engine_io.c` port).
 

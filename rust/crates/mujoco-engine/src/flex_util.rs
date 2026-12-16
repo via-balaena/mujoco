@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Deformable flex elasticity, `StVK` and Stable Neo-Hookean (`SNH`) stretch Hessians,
 //! shrink-wrapped shell cage topology, 2D Crouzeix-Raviart shell bending, and 1D Discrete
 //! Elastic Rod (`DER`) kinematics, dynamics, plasticity, and contact Jacobians

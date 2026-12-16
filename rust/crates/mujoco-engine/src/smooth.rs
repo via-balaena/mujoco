@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Smooth forward and inverse dynamics pipeline: forward kinematics, center-of-mass and spatial
 //! inertia mapping, camera/light tracking, flex vertices/bounding boxes/BVH/edges, fixed & spatial
 //! tendons, actuator transmissions, composite rigid body inertia (`CRB`), `L^T * D * L` inertia

@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Mesh bounding volume hierarchy (`mjCBoundingVolumeHierarchy`) and 4.1+ signed-distance-field
 //! octree (`mjCOctree`) compilation (`src/user/user_objects.cc` port).
 

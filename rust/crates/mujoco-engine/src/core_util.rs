@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Core engine utilities: model predicates, kinematic chains, dense & sparse Jacobians,
 //! spatial frame velocity/acceleration transforms, flex interpolation & gather/scatter,
 //! polynomial/cable/actuator/fluid helpers, and effective-metric predicates
@@ -2517,8 +2524,8 @@ pub fn eff_flex_stiff_possible(model: &MjModel, f: usize) -> bool {
     }
     let nflex = mjsize_usize(model.nflex);
     let mut end = mjsize_usize(model.nflexbending);
-    for g in (f + 1)..nflex {
-        if let Ok(next_adr) = usize::try_from(model.flex_bendingadr[g]) {
+    for &adr in &model.flex_bendingadr[(f + 1)..nflex] {
+        if let Ok(next_adr) = usize::try_from(adr) {
             end = next_adr;
             break;
         }

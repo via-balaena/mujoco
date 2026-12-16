@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust GMSH v4.1 and v2.2 (ASCII and binary) mesh decoder
 //! (`plugin/gmsh_decoder/gmsh_decoder.cc` port).
 

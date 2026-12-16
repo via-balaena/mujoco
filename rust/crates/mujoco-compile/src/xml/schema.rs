@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! MJCF 4.1.1 XML schema validator, enum keyword maps, and typed attribute parsers
 //! (`src/xml/generated/mjcf_table.inc`, `src/xml/generated/mjcf_map.h`, `src/xml/xml_util.cc`).
 

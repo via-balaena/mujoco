@@ -66,7 +66,7 @@ jobs:
           do
             cargo clippy --manifest-path rust/Cargo.toml -p "$pkg" --all-targets --all-features -- -D warnings
           done
-          cargo clippy --manifest-path rust/Cargo.toml -p mujoco-conformance --all-targets --features extensions,serde -- -D warnings
+          cargo clippy --manifest-path rust/Cargo.toml -p mujoco-conformance --lib --test oracle_smoke --test phase_h1_seams_extensions --features extensions,serde -- -D warnings
 
       - name: Rustdoc check per crate (zero warnings)
         env:
@@ -159,6 +159,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install Ninja (Linux)
         if: runner.os == 'Linux'
@@ -190,6 +192,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
         run: |
+          cargo clippy --manifest-path rust/Cargo.toml -p mujoco-conformance --all-targets --features extensions,serde -- -D warnings
           cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --release
           cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --features extensions --release
           cargo test --manifest-path rust/Cargo.toml -p mujoco-conformance --test phase_h1_seams_extensions --features extensions,serde

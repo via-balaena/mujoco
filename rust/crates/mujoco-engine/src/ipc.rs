@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Barrier-free augmented-Lagrangian deformable `IPC` contact solver (`mj_ipc`,
 //! `mj_ipcCountDistinct`; `src/engine/engine_ipc.h` and `src/engine/engine_ipc.c` port).
 //!
@@ -562,6 +569,7 @@ const fn cnt_exp(cnt: i32) -> i32 {
 }
 
 #[inline]
+#[allow(clippy::manual_swap)]
 const fn sort2_arr(arr: &mut [i32; 4], i: usize, j: usize) {
     if arr[i] > arr[j] {
         let tmp = arr[i];

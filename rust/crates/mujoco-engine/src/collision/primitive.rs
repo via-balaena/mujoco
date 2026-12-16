@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Analytic primitive narrowphase collision functions for planes, spheres, capsules, cylinders,
 //! and plane-box pairs (`src/engine/engine_collision_primitive.c` port).
 

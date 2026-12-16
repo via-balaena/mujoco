@@ -1,3 +1,10 @@
+// Copyright 2026 Via Balaena
+// Copyright 2021-2026 DeepMind Technologies Limited (mjCMesh::MakeGraph layout)
+// SPDX-License-Identifier: Apache-2.0
+//
+// Clean-room pure-Rust 3D Quickhull adapted to MuJoCo's mesh_graph format.
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust 3D Quickhull with robust horizon repair, coplanar-face merging, and `Q9`/`TA`
 //! furthest-point `maxhullvert` limiting, producing MuJoCo's flat `mesh_graph` format.
 

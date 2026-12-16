@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Texture, heightfield, and skin asset decoders and compilers (`mjCTexture`, `mjCHField`,
 //! `mjCSkin`; `src/user/user_objects.cc` and `src/user/user_mesh.cc` port).
 //!
@@ -646,7 +653,7 @@ pub fn compile_texture(input: &TextureCompileInput) -> Result<CompiledTexture, A
                 }
                 BuiltinType::Checker => fill_checker(&mut data, rgb1_u, rgb2_u, w, h),
                 BuiltinType::Flat => {
-                    for px in data.chunks_exact_mut(3) {
+                    for px in data.as_chunks_mut::<3>().0 {
                         px.copy_from_slice(&rgb1_u);
                     }
                 }
@@ -713,8 +720,9 @@ pub fn compile_texture(input: &TextureCompileInput) -> Result<CompiledTexture, A
                 BuiltinType::Flat => {
                     for face in 0..6 {
                         let col = if face == 3 { rgb2_u } else { rgb1_u };
-                        for px in
-                            data[face * face_bytes..(face + 1) * face_bytes].chunks_exact_mut(3)
+                        for px in data[face * face_bytes..(face + 1) * face_bytes]
+                            .as_chunks_mut::<3>()
+                            .0
                         {
                             px.copy_from_slice(&col);
                         }

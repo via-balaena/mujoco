@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Procedural deformable body (`flexcomp`) generator (`mjCFlexcomp` in `src/user/user_flexcomp.cc`
 //! and procedural mesh generators in `src/user/user_mesh.cc`).
 //!
@@ -1525,7 +1532,7 @@ pub fn make_flexcomp(
             }
             pinned[pid as usize] = true;
         }
-        for chunk in fc.pinrange.chunks_exact(2) {
+        for chunk in fc.pinrange.as_chunks::<2>().0 {
             let (lo, hi) = (chunk[0], chunk[1]);
             if lo < 0 || (lo as usize) >= npin || hi < 0 || (hi as usize) >= npin {
                 return Err(SpecError::new("pinrange out of range"));

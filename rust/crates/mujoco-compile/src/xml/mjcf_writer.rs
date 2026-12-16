@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Pure-Rust MuJoCo 4.1.1 MJCF XML writer (`src/xml/xml_native_writer.cc` port).
 //!
 //! Serializes any [`MjSpec`] into canonical, schema-valid, 2-space-indented MJCF 4.1.1 XML that

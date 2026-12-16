@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Flex elasticity, bending, Discrete Elastic Rod, coarse shell cage, and Finite Cell Method
 //! (FCM) numerical kernels (`src/user/user_flexcomp.h` and `src/user/user_flexcomp.cc` port).
 
@@ -698,7 +705,7 @@ pub(crate) fn extract_open_rod_chain_elem(nvert: usize, elem: &[i32]) -> Option<
         return None;
     }
     let mut edges: Vec<(i32, i32)> = Vec::with_capacity(elem.len() / 2);
-    for chunk in elem.chunks_exact(2) {
+    for chunk in elem.as_chunks::<2>().0 {
         let pair = if chunk[0] < chunk[1] {
             (chunk[0], chunk[1])
         } else {

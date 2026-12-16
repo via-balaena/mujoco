@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Analytical derivatives of spatial algebra, quaternion kinematics, smooth forces (`mjd_smooth_vel`),
 //! recursive Newton-Euler Coriolis/centrifugal bias (`mjd_rne_vel_dense`, `mjd_freeBias_vel`,
 //! `mjd_freeMhat`, `mjd_freeGyroJoints`), actuators (`mjd_actuator_vel`, `mjd_actuatorLenDeriv`,
@@ -8687,11 +8694,11 @@ mod tests {
     #[test]
     fn flex_contact_law_and_empty_stiff_arena_behave_safely() {
         // Massless pair (`k == 0`, `lam == 0`) produces zero slack/residual without `NaN`.
-        assert!(flex_contact_slack(0.0, -0.01, 0.0) == 0.0);
+        assert_eq!(flex_contact_slack(0.0, -0.01, 0.0), 0.0);
         assert!((flex_contact_slack(0.0, 0.02, 0.0) - 0.02).abs() < 1e-6);
         assert!((flex_contact_residual(100.0, 0.01, 0.0, 5.0) - (-0.04)).abs() < 1e-6);
-        assert!(flex_contact_friction(0.0, 10.0, 0.1, 50.0) == 0.0);
-        assert!(flex_contact_friction(0.5, 0.0, 0.1, 50.0) == 0.0);
+        assert_eq!(flex_contact_friction(0.0, 10.0, 0.1, 50.0), 0.0);
+        assert_eq!(flex_contact_friction(0.5, 0.0, 0.1, 50.0), 0.0);
         assert!((flex_contact_friction(0.5, 10.0, 0.0, 100.0) - 100.0).abs() < 1e-5);
 
         let (m, mut d) = build_two_tree_test_model();

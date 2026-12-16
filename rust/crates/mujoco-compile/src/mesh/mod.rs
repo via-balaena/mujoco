@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Mesh compilation pipeline mirroring `mjCMesh::Process()` (`src/user/user_mesh.cc`),
 //! including STL/OBJ/MSH loaders, procedural builtin meshes, convex hull graph & polygon
 //! extraction, inertia/principal-axis reorientation, BVH, 4.1 SDF octree, and SIMD hull blocks.
@@ -828,7 +835,7 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
     // 2. Half-edge orientation check for `Exact` inertia mode.
     if !face.is_empty() && inertia == MeshInertia::Exact {
         let mut halfedges: Vec<(i32, i32)> = Vec::with_capacity(face.len());
-        for tri in face.chunks_exact(3) {
+        for tri in face.as_chunks::<3>().0 {
             let v0 = tri[0] as usize;
             let v1 = tri[1] as usize;
             let v2 = tri[2] as usize;
@@ -982,13 +989,13 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
 
     // 7. Flip winding if scale is left-handed.
     if input.scale[0] * input.scale[1] * input.scale[2] < 0.0 {
-        for tri in face.chunks_exact_mut(3) {
+        for tri in face.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
-        for tri in facenormal.chunks_exact_mut(3) {
+        for tri in facenormal.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
-        for tri in facetexcoord.chunks_exact_mut(3) {
+        for tri in facetexcoord.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
         if graph.len() >= 2 {
@@ -1067,7 +1074,7 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
     // 9. Compute face centroid, CoM, volume/area, inertia, and principal axes.
     let mut facecen = [0.0_f64; 3];
     let mut total_area = 0.0_f64;
-    for tri in face.chunks_exact(3) {
+    for tri in face.as_chunks::<3>().0 {
         let v0 = tri[0] as usize;
         let v1 = tri[1] as usize;
         let v2 = tri[2] as usize;
@@ -1102,7 +1109,7 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
 
     let mut com = [0.0_f64; 3];
     let mut vol_or_area = 0.0_f64;
-    for tri in inert_faces.chunks_exact(3) {
+    for tri in inert_faces.as_chunks::<3>().0 {
         let v0 = tri[0] as usize;
         let v1 = tri[1] as usize;
         let v2 = tri[2] as usize;
@@ -1156,7 +1163,7 @@ pub fn compile_mesh(input: &MeshCompileInput) -> Result<CompiledMesh, MeshError>
     } else {
         20.0_f64
     };
-    for tri in inert_faces.chunks_exact(3) {
+    for tri in inert_faces.as_chunks::<3>().0 {
         let v0 = tri[0] as usize;
         let v1 = tri[1] as usize;
         let v2 = tri[2] as usize;
@@ -1380,7 +1387,7 @@ mod tests {
         assert_eq!(compiled.vert.len(), 162 * 3);
         assert_eq!(compiled.face.len(), 320 * 3);
         assert!((compiled.volume - 4.0 * core::f64::consts::PI / 3.0).abs() < 0.15);
-        assert!(!compiled.graph.is_empty());
+        assert_ne!(compiled.graph, [] as [i32; 0]);
         assert_eq!(compiled.hull_blocks.nhullvert, 162);
         assert!(compiled.hull_blocks.nhullblk > 0);
         assert!(compiled.bvh.nbvh >= 320);

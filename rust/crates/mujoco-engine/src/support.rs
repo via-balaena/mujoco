@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Engine support utilities: `.mjb` and `MjData` lifecycle helpers, manifold position
 //! integration/differentiation, sparse inertia operations, external wrench accumulation,
 //! camera intrinsics, and circular history buffers (`src/engine/engine_support.c` and
@@ -608,8 +615,8 @@ pub fn actuator_disabled(model: &MjModel, actuator_id: usize) -> bool {
 pub fn get_totalmass(model: &MjModel) -> Real {
     let nbody = mjsize_usize(model.nbody);
     let mut res: Real = 0.0;
-    for i in 1..nbody {
-        res += model.body_mass[i];
+    for &mass in &model.body_mass[1..nbody] {
+        res += mass;
     }
     res
 }

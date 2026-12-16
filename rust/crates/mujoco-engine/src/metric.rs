@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Implicit effective metric `Mtilde = M + (h^2 + h * d) * K` for MuJoCo 4.1.1's discrete
 //! integrator (`src/engine/engine_metric.h` and `src/engine/engine_metric.c` port).
 //!

@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Forward dynamics pipeline (`mj_forward`, `mj_forwardSkip`, `mj_fwdKinematics`, `mj_fwdPosition`,
 //! `mj_fwdVelocity`, `mj_fwdActuation`, `mj_fwdAcceleration`, `mj_fwdConstraint`), state sanity
 //! checks (`mj_checkPos`, `mj_checkVel`, `mj_checkAcc`), activation & state advancement
@@ -2655,9 +2662,8 @@ fn advance_finish_with_scratch(
                     let mut s_el = [0.0 as Real; 6];
                     let mut f_vec = [0.0 as Real; 6];
                     let mut h_vec = [0.0 as Real; 6];
-                    let tr_pk: Real;
 
-                    if dim == 3 {
+                    let tr_pk: Real = if dim == 3 {
                         for e in 0..6 {
                             let ei = idx(te[e]);
                             g[e] = work.rest_sq[ei];
@@ -2684,7 +2690,7 @@ fn advance_finish_with_scratch(
                         let d03 = s1 - s2;
                         let d14 = s2 - s0;
                         let d25 = s0 - s1;
-                        tr_pk = g[0] * g[0] * packed[0]
+                        g[0] * g[0] * packed[0]
                             + g[1] * g[1] * packed[6]
                             + g[2] * g[2] * packed[11]
                             + g[3] * g[3] * packed[15]
@@ -2705,7 +2711,7 @@ fn advance_finish_with_scratch(
                                     + d34 * d34 * packed[16]
                                     + d03 * d03 * packed[3]
                                     + d14 * d14 * packed[9]
-                                    + d25 * d25 * packed[14]);
+                                    + d25 * d25 * packed[14])
                     } else {
                         let mut g3 = [0.0 as Real; 3];
                         let mut s3 = [0.0 as Real; 3];
@@ -2724,14 +2730,14 @@ fn advance_finish_with_scratch(
                         let d01 = g[0] + g[1] - g[2];
                         let d02 = g[0] + g[2] - g[1];
                         let d12 = g[1] + g[2] - g[0];
-                        tr_pk = g[0] * g[0] * packed[0]
+                        g[0] * g[0] * packed[0]
                             + g[1] * g[1] * packed[3]
                             + g[2] * g[2] * packed[5]
                             + 0.5
                                 * (d01 * d01 * packed[1]
                                     + d02 * d02 * packed[2]
-                                    + d12 * d12 * packed[4]);
-                    }
+                                    + d12 * d12 * packed[4])
+                    };
 
                     let g_h = dot(&g[..nedge], &h_vec[..nedge]);
                     if g_h.abs() <= MJ_MINVAL {

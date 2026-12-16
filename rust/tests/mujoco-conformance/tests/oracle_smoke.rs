@@ -31,7 +31,7 @@ const FREE_FALL_AND_HINGE_XML: &str = r#"
 #[test]
 fn divergences_registry_parses_and_has_unique_ids() {
     let entries = parse_divergences_tsv(DIVERGENCES_TSV).expect("valid divergences.tsv");
-    assert!(!entries.is_empty());
+    assert_ne!(entries, [] as [mujoco_conformance::DivergenceEntry; 0]);
 }
 
 #[test]

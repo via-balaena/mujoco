@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Actuator operating length-range estimation via damped bidirectional closed-loop simulation
 //! (`mj_setLengthRange`, `src/engine/engine_lengthrange.h` and `src/engine/engine_lengthrange.c`
 //! port, including the `D-LENGTHRANGE-RESET` finite-option and monotonic-time safety fix).

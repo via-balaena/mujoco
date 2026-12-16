@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Deformable flex narrowphase collision functions for planes, primitives vs. 1D/2D/3D flex
 //! elements, interpolation cell-range sharing, and element-element pairs
 //! (`src/engine/engine_collision_flex.h` and `src/engine/engine_collision_flex.c` port).
@@ -5,6 +12,7 @@
 #![allow(
     clippy::manual_midpoint,
     clippy::many_single_char_names,
+    clippy::mut_mut,
     clippy::needless_range_loop,
     clippy::similar_names,
     clippy::too_many_arguments,

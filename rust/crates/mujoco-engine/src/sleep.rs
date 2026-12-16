@@ -1,3 +1,10 @@
+// Copyright 2021-2026 DeepMind Technologies Limited
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ported to Rust and adapted from MuJoCo (https://github.com/google-deepmind/mujoco).
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Kinematic-tree sleep/wake state machine and island sleep cycle queries (`src/engine/engine_sleep.c` port).
 
 use core::fmt;
@@ -931,7 +938,13 @@ fn subtree_sleep_state(model: &MjModel, data: &MjData, root_body: usize) -> Slee
     }
     let nbody = mjsize_usize(model.nbody);
     let mut has_asleep = false;
-    for b in (root_body + 1)..nbody {
+    for (b, &awake) in data
+        .body_awake
+        .iter()
+        .enumerate()
+        .take(nbody)
+        .skip(root_body + 1)
+    {
         let mut p = b;
         while p > root_body {
             p = idx(model.body_parentid[p]);
@@ -939,7 +952,7 @@ fn subtree_sleep_state(model: &MjModel, data: &MjData, root_body: usize) -> Slee
         if p != root_body {
             break;
         }
-        match decode_sleep_state(data.body_awake[b]) {
+        match decode_sleep_state(awake) {
             SleepState::Awake => return SleepState::Awake,
             SleepState::Asleep => has_asleep = true,
             SleepState::Static => {}

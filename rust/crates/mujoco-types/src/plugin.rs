@@ -1,3 +1,9 @@
+// Copyright 2026 Via Balaena
+// SPDX-License-Identifier: Apache-2.0
+//
+// Original pure-Rust implementation for the Pure-Rust MuJoCo workspace.
+// Not affiliated with or endorsed by Google DeepMind.
+
 //! Safe Rust extension seams (`SdfPlugin`, `ActuatorPlugin`, and per-model `ModelCallbacks`).
 //!
 //! Replaces C MuJoCo's process-global `mjcb_*` function pointers with thread-safe (`Send + Sync`),
